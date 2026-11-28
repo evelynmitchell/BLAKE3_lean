@@ -376,6 +376,41 @@ def x86_mutant_jobs():
     return out
 
 
+def counter_mutant_jobs():
+    """The counter kernels' group step, assembled wrong: the inductions over
+    every group count (prove_counter_*.prove_every) must reject each. Group
+    0 is right with any step; only the step from one group to the next
+    shows it."""
+    import prove_counter_aarch64 as ca
+    import prove_counter_x86 as cx
+    import prove_x86 as p
+    root = Path(tempfile.mkdtemp(prefix="counter-mutants-"))
+    out = []
+    for label, file, before, after, march in (
+            ("SME2", "blake3_counter_sme2_aarch64.S", "    add w6, w6, #16\n", "    add w6, w6, #17\n", "armv9-a+sme2"),
+            ("NEON", "blake3_counter_neon_aarch64.S", "    add w6, w6, #11\n", "    add w6, w6, #12\n", None)):
+        source = Path(p.ROOT_DIR, "c", file).read_text()
+        assert source.count(before) == 1, (label, source.count(before))
+        src, obj = root / (label + ".S"), root / (label + ".o")
+        src.write_text(source.replace(before, after))
+        subprocess.run([ca.CLANG, "-c", "--target=aarch64-linux-gnu"] + ([f"-march={march}"] if march else []) + [str(src), "-o", str(obj)], check=True)
+        name, lanes = ("blake3_servil_sme2_counter", 16) if label == "SME2" else ("blake3_servil_neon_p11_counter", 11)
+        out.append((f"counter mutant, {label}: the group's counter step", None,
+                    lambda obj=str(obj), name=name, lanes=lanes: ca.prove_every(obj, name, lanes, 12)))
+    source = Path(p.ROOT_DIR, "c", "blake3_counter_x86-64_unix.S").read_text()
+    for label, before, after, name, lanes in (
+            ("AVX-512", "    mov eax, 16\n", "    mov eax, 17\n", "blake3_servil_avx512_counter", 16),
+            ("AVX2", "    mov eax, 8\n", "    mov eax, 9\n", "blake3_servil_avx2_counter", 8)):
+        assert source.count(before) == 1, (label, source.count(before))
+        src, obj = root / (label + ".S"), root / (label + ".o")
+        src.write_text(source.replace(before, after))
+        subprocess.run([p.CLANG, "-c", "--target=x86_64-linux-gnu", str(src), "-o", str(obj)], check=True)
+        so = p.x86.link(str(obj))
+        out.append((f"counter mutant, {label}: the group's counter step", None,
+                    lambda so=so, name=name, lanes=lanes: cx.prove_every(so, name, lanes, 12)))
+    return out
+
+
 def x86_memory_positive(_):
     """The unmodified kernels at the memory mutants' entry alignment."""
     import prove_x86 as p
@@ -511,6 +546,9 @@ def main():
     for result in workers.each(x86_memory_positive, [None], 1, fork):
         print(f"x86 memory-mutant positive controls: proved {result}", flush=True)
     for line, failed in workers.each(run, x86_memory_mutant_jobs(), 2, fork):
+        print(line, flush=True)
+        failures += failed
+    for line, failed in workers.each(run, counter_mutant_jobs(), 2, fork):
         print(line, flush=True)
         failures += failed
     for line, failed in workers.each(run, chunk_root_mutant_jobs(), 2, fork):

@@ -17,10 +17,11 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
 import aarch64
+import induction
 import lean_spec as spec
 from aarch64 import Ptr, Region, Unproved
-from prove_hybrid import Setup, byte_symbols, same
-from z3 import BitVec, BitVecVal, ZeroExt, simplify
+from prove_hybrid import Setup, byte_symbols, same, check_abi
+from z3 import BitVec, BitVecVal, ZeroExt, Extract, simplify, ULE, UGE, ULT
 
 CLANG = next(c for c in ("clang-19", "clang-18", "clang-17", "clang") if shutil.which(c))
 
@@ -100,6 +101,85 @@ def prove_kernel(obj, name, lanes_per_group, counter_word, groups, is_sme2):
     return m.steps
 
 
+def prove_every(obj, name, lanes, counter_word):
+    """`name` at every group count from 2 to 2^40, by induction over its
+    group loop (1 to 3 have concrete proofs): group K's lane l hashes the
+    template with word `counter_word` set to base + lanes * K + l (32 bits,
+    wrapping), its output at out[32 (lanes K + l)..], and nothing else."""
+    from prove_sme2 import loop_head
+    g, k = BitVec("len_groups", 64), BitVec("len_k", 64)
+    raw_tmpl = byte_symbols("t_", 64)
+    key = byte_symbols("key", 32)
+    regions = {
+        "tmpl": Region("tmpl", 64, False, lambda o: raw_tmpl[o]),
+        "key": Region("key", 32, False, lambda o: key[o]),
+        "out": Region("out", g * (32 * lanes), True, None),
+    }
+    real = aarch64.disassemble
+    aarch64.disassemble = lambda o, a, b: real(o, a, b, llvm=True)
+    try:
+        s = Setup(obj, name, name + "_end", regions)
+    finally:
+        aarch64.disassemble = real
+    m = s.m
+    # The counter's base, flags and block length are public parameters, as
+    # the lengths are: their arithmetic is proved, not hash-normalized.
+    m.lengths = {"len_groups", "len_k", "base", "flags", "blen"}
+    m.assumptions = [UGE(g, 2), ULE(g, 1 << 40)]
+    base, flags, block_len = BitVec("base", 32), BitVec("flags", 8), BitVec("blen", 8)
+    m.x[0], m.x[1] = Ptr("tmpl", 0), Ptr("key", 0)
+    m.x[2] = ZeroExt(32, base) | BitVecVal(counter_word << 32, 64)
+    m.x[3] = ZeroExt(56, flags) | (ZeroExt(56, block_len) << 8)
+    m.x[4], m.x[5] = Ptr("out", 0), g
+    key_words = [simplify(w) for w in spec.words(key)]
+    tmpl_words = [simplify(w) for w in spec.words(raw_tmpl)]
+
+    def check_group(mach, kval):
+        out = mach.regions["out"]
+        kv = aarch64.as_bv(kval) if not isinstance(kval, int) else BitVecVal(kval, 64)
+        keys = set()
+        for lane in range(lanes):
+            msg = list(tmpl_words)
+            msg[counter_word] = base + Extract(31, 0, kv) * lanes + lane
+            want = spec.compress(key_words, msg, BitVecVal(0, 64), ZeroExt(24, block_len), ZeroExt(24, flags))[:8]
+            offs = [aarch64.key(kv * (32 * lanes) + 32 * lane + j) for j in range(32)]
+            keys.update(offs)
+            if any(o not in out.bytes for o in offs):
+                raise Unproved(f"{name}: group lane {lane} is not wholly written")
+            got = spec.words([out.bytes[o] for o in offs])
+            for wi in range(8):
+                if not same(got[wi], want[wi]):
+                    raise Unproved(f"{name} cw={counter_word}: group lane {lane} word {wi} differs")
+        if set(out.bytes) != keys:
+            raise Unproved(f"{name}: the group writes output bytes outside its own")
+
+    def concrete():
+        # Only to find the group loop's head: its outputs are not this proof's.
+        try:
+            prove_kernel(obj, name, lanes, counter_word, 3, name.startswith("blake3_servil_sme2"))
+        except Unproved:
+            pass
+    head = loop_head(obj, concrete, 2)
+    s0 = induction.snapshot(m) if head == s.entry else induction.run_to(m, s.entry, head)
+    if s0.regions["out"].bytes:
+        raise Unproved(f"{name}: output written before the group loop")
+    s1 = induction.run_to(induction.snapshot(s0), head, head)
+    check_group(s1, 0)
+    gen = induction.Generalized(s0, s1, k)
+    bad = induction.mismatches(s0, gen, BitVecVal(0, 64))
+    if bad:
+        raise Unproved(f"{name}: the initial state differs from the group invariant at {bad}")
+
+    def check(endm, how):
+        check_group(endm, k)
+        if how == "return":
+            if not aarch64.holds(endm, g == k + 1):
+                raise Unproved(f"{name}: a path leaves the group loop before the last group")
+            check_abi(endm)
+    kinds = induction.loop_step(gen, s0, k, list(s0.assumptions) + [ULT(k, g)], head, check)
+    return kinds
+
+
 def main():
     t0 = time.monotonic()
     sme2_obj = assemble("blake3_counter_sme2_aarch64.S", march="armv9-a+sme2")
@@ -123,6 +203,14 @@ def main():
             f"PROVED blake3_servil_neon_p11_counter cw={cw:2d} groups={groups} "
             f"({11 * groups:2d} symbolic lanes, {steps:5d} steps) in {time.monotonic() - tk:.2f}s"
         )
+
+    # Every group count, at every counter word the contract allows (0 to 15).
+    for obj, name, lanes in ((sme2_obj, "blake3_servil_sme2_counter", 16), (neon_obj, "blake3_servil_neon_p11_counter", 11)):
+        for cw in range(16):
+            tk = time.monotonic()
+            prove_every(obj, name, lanes, cw)
+            cases += 1
+            print(f"PROVED {name} cw={cw:2d} every group count (induction) in {time.monotonic() - tk:.2f}s", flush=True)
 
     print(f"prove_counter_aarch64: all {cases} cases proved in {time.monotonic() - t0:.2f}s")
 
