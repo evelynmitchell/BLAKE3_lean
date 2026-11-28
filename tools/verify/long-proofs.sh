@@ -62,6 +62,8 @@ rm -rf "$tree"
 git -C "$root" worktree prune
 git -C "$root" worktree add -q --detach "$tree" "$commit"
 status pending "running on $(uname -n)"
+# The times outlive the worktree: kept in the checkout's tmp/ (tools/timings.py).
+export BLAKE3_TIMINGS=${BLAKE3_TIMINGS:-"$root/tmp/timings.tsv"}
 cd "$tree"
 export ELAN_HOME=${ELAN_HOME:-"$HOME/.elan"}
 export PATH="$ELAN_HOME/bin:$PATH"
@@ -69,7 +71,8 @@ verdict=passed state=success
 run() {  # name, command...: its log in $logs/name.txt; a failure ends the run
 	name=$1; shift
 	[ "$state" = success ] || return 0
-	"$@" > "$logs/$name.txt" 2>&1 || { verdict="FAILED ($name)" state=failure; }
+	# Timed (tools/timings.py): its time and usual time end its log.
+	python3 tools/timings.py run "$name" -- "$@" > "$logs/$name.txt" 2>&1 || { verdict="FAILED ($name)" state=failure; }
 }
 run lean_spec python3 c2sp/BLAKE3/check.py
 # What ran the proofs, in the logs the status's hashes cover: the solver's
