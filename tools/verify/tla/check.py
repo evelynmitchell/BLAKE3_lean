@@ -21,7 +21,11 @@ compare. FileEnd.tla states b3sum's reads to a file's end (file_end.rs and
 its callers in main.rs, linux_pipe.rs and direct.rs) against every answer the
 kernel may give each read, the file growing as it is read: only a waiting
 read's 0 ends a file, no real failure is swallowed and none invented, and a
-buffer is promoted to streaming at SMALL_MEM_CAP.
+buffer is promoted to streaming at SMALL_MEM_CAP. RingReads.tla states one
+reading thread's io_uring (uring.rs) and the buffers its reads write
+(linux_pipe.rs's small files' slots and a large file's Rooms), with a panic
+at any step, aborting or unwinding: no buffer the kernel may still write is
+let go while the process runs, and every read ends.
 
 Then the models are checked against the code (trace validation): the
 Shuttle tests of finish.rs, waker.rs (both), park.rs (owed_wakes_cascade)
@@ -62,7 +66,7 @@ JAR_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 JAR_BLAKE3 = "36e4d95a99aa33dde9ff7b288bf3092f3dfbb26e450fc9758ee765cdb250ce38"
 
 # (model, its .cfg): each model module and its configuration.
-MODELS = ["Finish", "MCWaker", "MCWakerSwap", "MCPark", "MCParkLeave", "PipeRooms", "PipeTasks", "PipeStorage", "PipeSlots", "MCPipeSlotsOne", "PipeQueue", "MCPipeQueueFull", "PipeShort", "Turn", "FileEnd"]
+MODELS = ["Finish", "MCWaker", "MCWakerSwap", "MCPark", "MCParkLeave", "PipeRooms", "PipeTasks", "PipeStorage", "PipeSlots", "MCPipeSlotsOne", "PipeQueue", "MCPipeQueueFull", "PipeShort", "Turn", "FileEnd", "RingReads"]
 
 # (model, what the fault is, file, text to find once, its replacement, ...more
 # pairs of text and replacement for a fault that moves a step). The
@@ -144,6 +148,22 @@ CONTROLS = [
      "      start == IF inTurn THEN cursor[w] ELSE 1", "      start == 1"),
     ("Turn", "a turn's cursor stays on the slot it served", "Turn.tla",
      "cursor' = [cursor EXCEPT ![w] = (s % Sources) + 1]", "cursor' = [cursor EXCEPT ![w] = s]"),
+    ("RingReads", "b3sum_controls.py: a ring dropped with reads in flight stops the process (#442), removed", "RingReads.tla",
+     "[] Head(drops) = \"ring\" ->\n                  IF InFlight # {} THEN", "[] Head(drops) = \"ring\" ->\n                  IF FALSE THEN"),
+    ("RingReads", "the large loop has no AbortIfInFlight guard (its window drops with Rooms' reads in flight)", "RingReads.tla",
+     "<<\"guard\", \"window\">>", "<<\"window\">>"),
+    ("RingReads", "ColdRingState's slots are declared before its ring (they drop first)", "RingReads.tla",
+     "<<\"ring\", \"slots\">>", "<<\"slots\", \"ring\">>"),
+    ("RingReads", "wait_out_large_reads waits without entering (BLAKE3 #437: no CQE comes)", "RingReads.tla",
+     "WaitEnter == /\\ phase = \"waitout\" /\\ LargeInFlight # {}\n             /\\ Enter(1)",
+     "WaitEnter == /\\ phase = \"waitout\" /\\ LargeInFlight # {}\n             /\\ UNCHANGED <<kst, res, pushes, phase>>"),
+    ("RingReads", "the large loop returns without waiting out its Rooms' reads", "RingReads.tla",
+     "WaitDone == /\\ phase = \"waitout\" /\\ LargeInFlight = {}", "WaitDone == /\\ phase = \"waitout\""),
+    ("RingReads", "ColdRingState::finish keeps the ring before its reads are done", "RingReads.tla",
+     "FinishDone == /\\ phase = \"finish\" /\\ InFlight = {} /\\ deferred = {}", "FinishDone == /\\ phase = \"finish\""),
+    ("RingReads", "the large loop drops a small file's CQE instead of setting it aside", "RingReads.tla",
+     "THEN /\\ deferred' = deferred \\cup {b} /\\ kst' = [kst EXCEPT ![b] = \"none\"]",
+     "THEN /\\ deferred' = deferred /\\ kst' = [kst EXCEPT ![b] = \"none\"]"),
     ("FileEnd", "a read that may not wait ends the file with 0 (Linux 5.9 and 5.10 give 0 early)", "FileEnd.tla",
      "IF flags = \"wait\" THEN Done(\"hash\", at)", "IF TRUE THEN Done(\"hash\", at)"),
     ("FileEnd", "a probe the page cache refuses (EAGAIN, a sandbox's EPERM) fails the file", "FileEnd.tla",

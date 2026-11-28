@@ -1114,6 +1114,32 @@ it. Each answer the kernel gives is chosen afresh, so a kernel that
 repeats the early 0 at one offset forever is outside it as well. It is
 a model of the code, not checked against it (stage 5, #7).
 
+`tools/verify/tla/RingReads.tla` states one reading thread's `io_uring`
+(`uring.rs`) and the buffers its reads write (`linux_pipe.rs`): the small
+files' slots (`ColdRingState`) and a cold large file's window of Rooms
+(`stream_fd_into_rooms`), on one ring. The kernel takes queued reads when
+the thread enters, and, the ring set up with `IORING_SETUP_DEFER_TASKRUN`,
+completes them only while the thread enters to wait. A panic may come at
+any step: a shipped build (`panic = "abort"`) stops there, and a test
+build unwinds, each frame dropping its values in Rust's order (the large
+loop's `AbortIfInFlight` guard before its window; `ColdRingState`'s ring
+before its slots). TLC checks that while the process runs no buffer the
+kernel may still write is let go, that the ring is kept only with no read
+in flight, that every slot and Room is free when the thread is done (each
+file had its result), and that every thread ends. Seven planted faults
+each fail it: `b3sum_controls.py`'s ring dropped with reads in flight
+(#442) not stopping the process, the large loop without its guard,
+`ColdRingState`'s slots declared before its ring, the wait for the large
+file's last reads without entering the kernel (BLAKE3 #437), the large
+loop returning without that wait, `finish` keeping the ring before its
+reads are done, and a small file's completion dropped by the large loop.
+The first three only matter where a panic unwinds (the tests); the rest
+hold in shipped builds too. `b3sum_controls.py`'s failed `io_uring_enter`
+that stops the process (#409) is not one: with it made to unwind, the
+ring's own drop still stops the process while a read is in flight, and in
+shipped builds a panic aborts, so the model fails only with both taken
+away.
+
 The current tests use bounded scenarios and probabilistic schedule
 selection (`check_pct`), not exhaustive enumeration of arbitrary callers.
 Shuttle does not model all hardware weak-memory behaviors. A passing run
