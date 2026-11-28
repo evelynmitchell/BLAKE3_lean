@@ -57,8 +57,10 @@ a kernel was added with a bounded proof: G3 in the
 
 ## What closes them
 
-- **Gap 1:** prove the p and pn kernels at every block count, 1 to 16.
-  The harness takes it unchanged: all 160 cases prove (264 s on 4 CPUs).
+- **Gap 1, closed:** the p and pn kernels are proved at every block
+  count, 1 to 16 (`prove_hybrid.py`; the harness took it unchanged: the
+  160 cases prove in 264 s on 4 CPUs), and the kernels' header no longer
+  says a parent kernel takes one block.
 - **Gap 2:** the message kernel at one block proves for one group (0.5 s);
   the induction over group counts (`messages_every`) is to be extended to
   one-block messages, or the one-block calls kept to one group.
