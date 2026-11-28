@@ -1517,7 +1517,7 @@ HEADER = """\
 //               const uint32_t key[8], uint64_t counter,
 //               uint64_t packed_flags, uint8_t *out);
 // inputs[i] points at input i (n entries); blocks is in 1..=16 and the same
-// for every input (1 for p); input i uses counter + i (k) or counter (p);
+// for every input; input i uses counter + i (k) or counter (p);
 // packed_flags is flags | flags_start << 8 | flags_end << 16 | last_len << 24:
 // flags_start applies to the first block, flags_end to the last, and
 // last_len (0..=64) is the block length the last block records (earlier
