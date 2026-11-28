@@ -140,6 +140,10 @@ G3 and G4 stand as written.
 
 ## Findings from this run
 
+(Found later, by stage 6's inventory: calls into the kernels outside the
+shapes the proofs cover, contrary to the quality manual's claim at the
+time. See [`proof-coverage-gaps.md`](proof-coverage-gaps.md).)
+
 1. **The documented `b3sum` test command fails.** `QUALITY.md` and the
    quality manual gave
    `cargo nextest run --release --manifest-path b3sum/Cargo.toml --lib --tests`.
