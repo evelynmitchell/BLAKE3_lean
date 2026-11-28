@@ -1203,7 +1203,13 @@ these model tests are run with Shuttle's own scheduling.
   whole calls beside them), then set aside: they
   took most of the proofs' hours and tools, and mutation testing,
   coverage, and guard pages test that Rust well. The proofs keep to the
-  assembly, where tests reach least.
+  assembly, where tests reach least. Kani comes back for one narrower
+  job (stage 6 of `docs/validation-plan.md`, decided in #8): every
+  kernel's proof contract is first checked at its wrapper in every build
+  (#45), and Kani then proves, within a stated bound and with each
+  assembly kernel replaced by a stub that asserts that contract, that no
+  caller breaks it (#46). Its hours and tool upkeep are to be recorded
+  there, so this choice can be revisited on figures.
 - **Miri**: used until 0.8, on the portable Rust kernels, which users
   never ran; it cannot run assembly, so it went with them. It found
   bug 7 below.
