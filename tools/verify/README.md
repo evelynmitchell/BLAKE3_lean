@@ -58,7 +58,10 @@ all 16 values; the SME2 kernel with an integer lane
 group) for one and two groups, and the message kernel at every message length of 1 to 16
 blocks with the last block of any length. The chunk kernel at every group
 count up to 2^40 groups, its last group storing all 16 values, by
-induction over its group loop (`prove_sme2.py every`, 2 minutes), its
+induction over its group loop (`prove_sme2.py every`, 2 minutes), and
+the chunk kernel with a counter for each group (`chunks_at_every`, about
+6 minutes: a table of counters, each counter's bytes independent, its
+pointer kept on the stack from group to group), each its
 block loop by its own proof as the message kernel's (below): each
 lane's bytes are an array, so a group that read another group's chunk
 would compute other terms. The

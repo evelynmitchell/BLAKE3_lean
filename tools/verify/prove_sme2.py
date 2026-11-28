@@ -446,6 +446,8 @@ def cases(only):
     # The inductions: every and parents_every always (the contracts rest on
     # them); the rest when named.
     out += [("every", None, None), ("parents_every", None, None), ("xof_every", None, None)]
+    # The chunk kernel with a counter for each group, at every group count.
+    out.append(("chunks_at_every", None, None))
     # The message kernel at every group count and every length, in one
     # induction with its block loop by its own proof (prove_block_loop).
     # Each with the last group storing all 16 (0) or only its first 1 to 15
@@ -484,6 +486,11 @@ def prove_case(case):
             import prove_block_loop
             step = prove_block_loop.prove(OBJ, chunks=True)
             what = prove_block_loop.prove_every(OBJ, chunks=True)
+            return case, f"proved (the chunk kernel's block loop, {step}; {what}, the last group storing 16, {time.time() - t:.0f} s)"
+        elif name == "chunks_at_every":
+            import prove_block_loop
+            step = prove_block_loop.prove(OBJ, chunks=True)
+            what = prove_block_loop.prove_every(OBJ, chunks=True, at=True)
             return case, f"proved (the chunk kernel's block loop, {step}; {what}, the last group storing 16, {time.time() - t:.0f} s)"
         elif name == "messages1_every":
             import prove_block_loop

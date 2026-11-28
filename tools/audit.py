@@ -79,7 +79,7 @@ CHECKS = [
     check("herd_models", "Thread schedules", "python3 tools/verify/herd/check.py", ["cmd:git", "cmd:dune", "cmd:menhir"]),
     check("b3sum_controls", "b3sum I/O", "python3 tools/b3sum_controls.py", [NEXTEST], minutes=60),
     prove("prove_hybrid", "prove_hybrid.py", [ARM_AS]),
-    prove("prove_sme2", "prove_sme2.py chunks chunks_at messages parents xof chunks_x2 every parents_every xof_every "
+    prove("prove_sme2", "prove_sme2.py chunks chunks_at messages parents xof chunks_x2 every chunks_at_every parents_every xof_every "
           "messages_every messages1_every x2_every", [ARM_AS]),
     prove("prove_x86", "prove_x86.py", ["mem:24"], minutes=720),
     prove("prove_x86_loop", "prove_x86_loop.py"),
