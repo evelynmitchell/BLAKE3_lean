@@ -69,7 +69,10 @@ a kernel was added with a bounded proof: G3 in the
   the proved counts.
 - **Gap 5:** an induction over the kernels' group loops, as the SME2
   kernels have, or the calls cut into proved counts.
-- **Gap 6:** a harness that starts at `k1`.
+- **Gap 6, closed:** `k1` is proved from its own entry at every block
+  count, 1 to 16 (`prove_hybrid.py`, the k kernels' harness, which took
+  it unchanged: 16 cases), and `mutants.py` plants a fault in each of its
+  three instructions before `c1`, each rejected.
 
 Then each wrapper checks its kernel's contract in every build (#45), so
 a call outside what is proved stops before it runs, and

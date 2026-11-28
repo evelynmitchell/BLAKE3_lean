@@ -47,6 +47,22 @@ def mutants(code):
     return out
 
 
+def k1_mutants(code):
+    """k1's three instructions before c1: the input taken from the table's
+    second entry, the last block's pointer one block early, and the blocks
+    stepped at 32 bytes."""
+    out = []
+    def change(mnem, ops, new_ops, what):
+        a = next(a for a, (m, o) in sorted(code.items()) if m == mnem and o == ops)
+        c = dict(code)
+        c[a] = (mnem, new_ops)
+        out.append((f"{what} at {a:#x}", c))
+    change("ldr", ["x0", "[x0]"], ["x0", "[x0, #8]"], "the input read from the table's second entry")
+    change("sub", ["x6", "x1", "#0x1"], ["x6", "x1", "#0x2"], "the last block one block early")
+    change("add", ["x6", "x0", "x6", "lsl #6"], ["x6", "x0", "x6", "lsl #5"], "the blocks stepped at 32 bytes")
+    return out
+
+
 def xof1_mutants(code):
     """x1's high half, the part its output adds to k1's: a key word left
     out, and the last pair of words stored one word short."""
@@ -200,6 +216,9 @@ def jobs():
     for what, code in mutants(base):
         out.append((f"c1 mutant, {what}", code, lambda: prove_hybrid.prove_c1(obj, 3, False)))
     syms = aarch64.symbols(obj)
+    base = real(obj, syms["blake3_servil_hybrid_k1"], syms["blake3_servil_hybrid_k1_end"])
+    for what, code in k1_mutants(base):
+        out.append((f"k1 mutant, {what}", code, lambda: prove_hybrid.prove_table(obj, "blake3_servil_hybrid_k1", 1, 3, True)))
     for name, prove in (("k2", lambda: prove_hybrid.prove_table(obj, "blake3_servil_hybrid_k2", 2, 2, True)),
                         ("k7", lambda: prove_hybrid.prove_table(obj, "blake3_servil_hybrid_k7", 7, 2, True)),
                         ("q3", lambda: prove_hybrid.prove_partial(obj, 3, 3))):
