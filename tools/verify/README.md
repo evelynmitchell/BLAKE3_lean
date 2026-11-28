@@ -20,6 +20,10 @@ Commands:
     python3 tools/verify/isla_check.py                  # the NEON and integer models against Arm's specification (needs Isla)
     python3 tools/verify/prove_x86.py [CASE...]         # the x86-64 kernels: compressions, hash_many at fixed counts, xof_many, the chunk root, the partial pass and the wide kernels (390 cases; --representative: 203 of them)
     python3 tools/verify/prove_x86_loop.py              # hash_many at every input count, by induction (51 cases)
+    python3 tools/verify/prove_counter_aarch64.py       # the SME2 and NEON counter kernels: 0 to 3 groups, and every group count at every counter word by induction (about 20 minutes on 4 CPUs)
+    python3 tools/verify/prove_counter_x86.py           # the AVX-512 and AVX2 counter kernels, likewise (about 50 minutes on 4 CPUs)
+    python3 tools/verify/prove_packed_aarch64.py        # the SME2 and NEON packed kernels (16, 32, 48 bytes): 0 to 2 groups, and every group count by induction (about 7 minutes)
+    python3 tools/verify/prove_packed_x86.py            # the AVX-512 and AVX2 packed kernels, likewise (about 8 minutes)
     python3 tools/verify/prove_output.py                # 16 independent CV/root outputs; four fault controls
     python3 tools/verify/prove_output8.py               # 8 independent AVX2 CV/root outputs; four fault controls
     python3 tools/verify/cross_check_x86.py             # the x86-64 model against the CPU (needs an x86-64 CPU; AVX-512 forms need one with AVX-512)
