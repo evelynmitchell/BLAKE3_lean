@@ -496,9 +496,8 @@ harness's memory and calling-convention contract.
 The SME2 kernels in `c/blake3_sme2_aarch64.S` and
 `c/blake3_sme2_hybrid_aarch64.S` are proved at the 512-bit streaming
 vector length for one and two groups of sixteen chunks, the message
-kernel at every length of 1 to 16 blocks, and every kernel but the
-chunk kernel with a counter for each group (`chunks_at`) at every group
-count by induction over its group loop (`tools/verify/README.md`,
+kernel at every length of 1 to 16 blocks, and every kernel at every
+group count by induction over its group loop (`tools/verify/README.md`,
 "Induction"): the checker requires that each pass leads to the next
 within the loop's stated bound and that a progress rank falls without
 wrapping, and every group's input bytes are symbols of their own, so a
@@ -629,7 +628,7 @@ llvm-objdump 17 or later; details in [`tools/verify/README.md`](../tools/verify/
 
 ```sh
 python3 tools/verify/prove_hybrid.py   # every declared hybrid-kernel case
-python3 tools/verify/prove_sme2.py chunks chunks_at messages parents xof chunks_x2 every parents_every xof_every messages_every x2_every
+python3 tools/verify/prove_sme2.py chunks chunks_at messages parents xof chunks_x2 every chunks_at_every parents_every xof_every messages_every messages1_every x2_every
                                       # fixed-count cases and loop inductions
 python3 tools/verify/mutants.py        # wrong kernels, each rejected
 ```

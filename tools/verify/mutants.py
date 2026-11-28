@@ -297,6 +297,19 @@ def jobs():
         code[found[key]] = ins
         out.append((f"partial-store mutant, {what} at {found[key]:#x}", code,
                     lambda: prove_block_loop.prove_every(sobj, stored=7)))
+    # The chunk kernel with a counter for each group, at every group count
+    # (prove_block_loop.prove_every at): the counter table's step, and its
+    # next entry's pointer not kept, which only the step from one group to
+    # the next sees.
+    at_load = [a for a, (m, o) in sorted(sbase.items()) if m == "ldr" and o == ["x2", "[x8]", "#0x8"]]
+    at_keep = [a for a, (m, o) in sorted(sbase.items()) if m == "str" and o == ["x8", "[sp, #0x40]"]]
+    assert len(at_load) == 1 and len(at_keep) == 1, (at_load, at_keep)
+    for what, a, ins in (("the counter table's step", at_load[0], ("ldr", ["x2", "[x8]", "#0x10"])),
+                         ("the counter table's next entry not kept", at_keep[0], ("nop", []))):
+        code = dict(sbase)
+        code[a] = ins
+        out.append((f"counter-table mutant, {what} at {a:#x}", code,
+                    lambda: prove_block_loop.prove_every(sobj, chunks=True, at=True)))
     # The kernel with an integer lane (prove_hybrid_loop): the integer
     # chunk's pointer step in the loop and its table index, which the
     # loop's halves see; and the group loop's counter step, which only the

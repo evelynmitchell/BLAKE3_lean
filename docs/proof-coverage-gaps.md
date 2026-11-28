@@ -74,8 +74,12 @@ a kernel was added with a bounded proof: G3 in the
   no byte past them written (32 inductions, 103 s on 4 CPUs). Two mutants
   of the partial store are rejected (the count read from the wrong bits;
   the store loop's stride).
-- **Gap 4:** the chunks_at kernel at every group count (an induction, as
-  the chunk kernel has), or the calls kept to the proved counts.
+- **Gap 4, closed:** the chunks_at kernel is proved at every group count
+  (`prove_sme2.py chunks_at_every`: the chunk kernel's induction with a
+  counter table, each counter's bytes independent, about 6 minutes), its
+  last group storing all 16, as `hash_groups_at` always asks. Two mutants
+  are rejected: the counter table's step, and its next entry's pointer
+  not kept (every group would take the first counter).
 - **Gap 5:** an induction over the kernels' group loops, as the SME2
   kernels have, or the calls cut into proved counts.
 - **Gap 6, closed:** `k1` is proved from its own entry at every block
