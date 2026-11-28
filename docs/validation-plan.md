@@ -19,7 +19,7 @@ As of November 27, 2026. Each stage's tracker issue holds its detail.
 | 3, the thread protocols in TLA+ (#5) | done | `tools/verify/tla/`: the three handshakes, round-robin turns, and six models of the `Pipeline`, each with controls; the handshakes' models checked against Shuttle's schedules of the code (trace validation, #22). Left: trace validation of the `Pipeline` models and the waker's fast path (#31) |
 | 4, weak memory (#6) | done | `tools/verify/herd/`: the park, SME2, waker and finish handshakes and the finish line's outputs as litmus tests under RC11 (the language), the Arm model and x86-TSO (the instructions rustc emits), each outcome that loses a wake forbidden, and sixteen controls |
 | 5, `b3sum` in TLA+ (#7) | done | `tools/verify/tla/FileEnd.tla`: the reads to a file's end, four ways, against every answer the kernel may give while the file grows, with eight controls; `RingReads.tla`: the `io_uring` reads' buffers through submission, completion and a panic at any step, with seven |
-| 6, the kernels' callers (#8) | waiting on its decision | |
+| 6, the kernels' callers (#8) | decided: both | first every contract checked at its wrapper in every build (#45), then Kani over the wrappers and their callers, kernels stubbed (#46) |
 | 7, hax (#9) | open | |
 | 8, one kernel proof in Lean (#10) | open | |
 
@@ -204,6 +204,13 @@ Two ways to check it, and the issue asks which, if either:
   has, such as a contract violation found by review.
 
 **Size:** the first, about a week; the second, unknown.
+
+**Decided (#8):** both, the first before the second. The test-time check
+is made stronger: each clause is a compile-time assertion where it is on
+a constant and an assertion in every build at the handoff where it is on
+a value, so every call in every build either meets its contract or stops
+(#45). Kani then proves, within a bound, that no caller reaches a kernel's
+stub outside the same contract (#46).
 
 ### Stage 7 (experiment, time-boxed): Rust equal to the definition through hax
 
