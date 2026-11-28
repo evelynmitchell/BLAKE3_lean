@@ -285,6 +285,18 @@ def jobs():
         code[a] = ins
         out.append((f"one-block induction mutant, {what} at {a:#x}", code,
                     lambda: prove_block_loop.prove_every(sobj, one_block=True)))
+    # The message kernel's last group storing only some of its outputs, at
+    # every group count (prove_block_loop.prove_every stored): the count
+    # read from the wrong bits, and the store loop's stride.
+    found = {(m, tuple(o)): a for a, (m, o) in sorted(sbase.items()) if msgs <= a < msgs_end
+             and (m, tuple(o)) in (("lsr", ("w8", "w3", "#24")), ("add", ("x9", "x9", "#0x20")))}
+    assert len(found) == 2, found
+    for what, key, ins in (("the stored count read from the wrong bits", ("lsr", ("w8", "w3", "#24")), ("lsr", ["w8", "w3", "#25"])),
+                           ("the stored outputs' stride", ("add", ("x9", "x9", "#0x20")), ("add", ["x9", "x9", "#0x40"]))):
+        code = dict(sbase)
+        code[found[key]] = ins
+        out.append((f"partial-store mutant, {what} at {found[key]:#x}", code,
+                    lambda: prove_block_loop.prove_every(sobj, stored=7)))
     # The kernel with an integer lane (prove_hybrid_loop): the integer
     # chunk's pointer step in the loop and its table index, which the
     # loop's halves see; and the group loop's counter step, which only the

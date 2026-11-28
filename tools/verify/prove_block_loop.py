@@ -321,7 +321,7 @@ def prove_one_group(obj):
     return f"one group, every length from 2 to 16 blocks: {len(ends)} paths, each lane's output the last block's compression of its chain"
 
 
-def prove_every(obj, chunks=False, one_block=False):
+def prove_every(obj, chunks=False, one_block=False, stored=0):
     """The message kernel at every group count from 2 to 2^40 and every
     length from 3 to 16 blocks, in one induction over its group loop (as
     prove_sme2.prove_messages_every for one length at a time), the block
@@ -331,7 +331,9 @@ def prove_every(obj, chunks=False, one_block=False):
     lane and the group's chunk). With `one_block`, the message kernel's
     one-block messages: the block loop is skipped (x6 = 0), and each lane's
     output is its one block compressed from the key with the start and end
-    flags both."""
+    flags both. With `stored` (1 to 15), the message kernel's last group
+    stores only its first `stored` outputs (flags bits 24..31), and nothing
+    past them is written."""
     from z3 import If, BitVec as BV
     n = BitVecVal(16, 64) if chunks else BitVecVal(1, 64) if one_block else BitVec("len_blocks", 64)
     g, k = BitVec("len_groups", 64), BitVec("len_k", 64)
@@ -343,7 +345,7 @@ def prove_every(obj, chunks=False, one_block=False):
         r.symbolic_initial = True
         regions[f"lane{l}"] = r
     regions["key"] = Region("key", 32, False, lambda o: key[o])
-    regions["out"] = Region("out", g * 512, True, None)
+    regions["out"] = Region("out", g * 512 - 32 * (16 - stored) if stored else g * 512, True, None)
     def entry(offset):
         """Table byte `offset`: byte offset % 8 of the pointer to group
         offset / 128's chunk for lane (offset % 128) / 8."""
@@ -373,7 +375,7 @@ def prove_every(obj, chunks=False, one_block=False):
         m.x[3] = Concat(BitVec("junk", 32), BitVecVal(0, 8), end, start, flags)
         m.x[4], m.x[5] = Ptr("out", 0), g
     else:
-        m.x[3] = Concat(BitVecVal(0, 18), last_len, step, BitVecVal(0, 8), end, start, flags)
+        m.x[3] = Concat(BitVecVal(0, 18), last_len, step, BitVecVal(stored, 8), end, start, flags)
         m.x[4], m.x[5], m.x[6] = Ptr("out", 0), g, n
     # Each lane's chain, as a function of the group's chunk (an array, so
     # canon fingerprints it as it does the messages).
@@ -384,11 +386,11 @@ def prove_every(obj, chunks=False, one_block=False):
     m.summaries = {HEAD: summary(n, chains, lanes, key, group_base)}
     head = prove_sme2.loop_head(obj, (lambda: prove_sme2.prove_chunks(obj, 3, 0, False, check=False)) if chunks else (lambda: prove_sme2.prove_messages(obj, 3, 3, 0, check=False)), 2)
     length = BitVecVal(64, 32) if chunks else If(last_len == 0, BitVecVal(64, 32), ZeroExt(26, last_len))
-    def check_group(mach, kval):
+    def check_group(mach, kval, last=False):
         out = mach.regions["out"]
         keys = set()
         kv = aarch64.as_bv(kval) if not isinstance(kval, int) else BitVecVal(kval, 64)
-        for l in range(16):
+        for l in range(stored if last and stored else 16):
             c = counter + 16 * kv + l if chunks else counter + ZeroExt(56, step) * kv
             base = kv * 1024
             if one_block:
@@ -417,11 +419,11 @@ def prove_every(obj, chunks=False, one_block=False):
             raise Unproved("a path leaves the group loop before the last group")
         if aarch64.concrete(endm.x[0]) != 16:
             raise Unproved(f"returned {endm.x[0]}, not 16")
-        check_group(endm, k)
+        check_group(endm, k, last=True)
         prove_sme2.prove_hybrid.check_abi(endm)
     kinds = induction.loop_step(gen, s0, k, list(s0.assumptions) + [ULT(k, g)], head, check)
     what = ("the chunk kernel at every group count" if chunks else "every group count, one-block messages" if one_block
-            else "every group count and every length from 2 to 16 blocks")
+            else "every group count and every length from 2 to 16 blocks") + (f", the last group storing {stored}" if stored else "")
     return f"{what}: {kinds['head']} paths back to the group loop's head, {kinds['return']} out of it"
 
 

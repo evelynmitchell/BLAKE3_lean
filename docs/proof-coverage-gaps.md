@@ -68,9 +68,14 @@ a kernel was added with a bounded proof: G3 in the
   with three mutants rejected: a one-block message without the start
   flag, and the group loop's table and output steps. The kernel's header
   says it takes 1 to 16 blocks.
-- **Gaps 3 and 4:** the inductions extended (a partly stored last group
-  at any count; chunks_at at every group count), or the calls kept to
-  the proved counts.
+- **Gap 3, closed:** the message kernel's inductions over group counts
+  (`messages_every`, `messages1_every`) run at every stored count, all 16
+  and 1 to 15: the last group checked for its first `stored` outputs, and
+  no byte past them written (32 inductions, 103 s on 4 CPUs). Two mutants
+  of the partial store are rejected (the count read from the wrong bits;
+  the store loop's stride).
+- **Gap 4:** the chunks_at kernel at every group count (an induction, as
+  the chunk kernel has), or the calls kept to the proved counts.
 - **Gap 5:** an induction over the kernels' group loops, as the SME2
   kernels have, or the calls cut into proved counts.
 - **Gap 6, closed:** `k1` is proved from its own entry at every block

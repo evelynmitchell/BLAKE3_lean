@@ -448,10 +448,12 @@ def cases(only):
     out += [("every", None, None), ("parents_every", None, None), ("xof_every", None, None)]
     # The message kernel at every group count and every length, in one
     # induction with its block loop by its own proof (prove_block_loop).
-    out.append(("messages_every", None, None))
+    # Each with the last group storing all 16 (0) or only its first 1 to 15
+    # (hash_messages' count % 16); name:N names one.
+    out += [("messages_every", None, stored) for stored in range(16)]
     # The message kernel's one-block messages (its block loop skipped) at
-    # every group count.
-    out.append(("messages1_every", None, None))
+    # every group count, likewise.
+    out += [("messages1_every", None, stored) for stored in range(16)]
     # The kernel with an integer lane at every group count, likewise
     # (prove_hybrid_loop).
     out.append(("x2_every", None, None))
@@ -485,12 +487,12 @@ def prove_case(case):
             return case, f"proved (the chunk kernel's block loop, {step}; {what}, the last group storing 16, {time.time() - t:.0f} s)"
         elif name == "messages1_every":
             import prove_block_loop
-            what = prove_block_loop.prove_every(OBJ, one_block=True)
+            what = prove_block_loop.prove_every(OBJ, one_block=True, stored=arg)
             return case, f"proved (the message kernel at {what}, {time.time() - t:.0f} s)"
         elif name == "messages_every":
             import prove_block_loop
             step = prove_block_loop.prove(OBJ)
-            what = prove_block_loop.prove_every(OBJ)
+            what = prove_block_loop.prove_every(OBJ, stored=arg)
             return case, f"proved (the message kernel's block loop, {step}; the kernel at {what}, {time.time() - t:.0f} s)"
         elif name == "x2_every":
             import prove_hybrid_loop as hl
