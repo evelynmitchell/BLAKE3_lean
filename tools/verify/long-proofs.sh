@@ -80,7 +80,7 @@ run lean_vectors sh -c '(cd tools/verify/lean && lake build vectors && .lake/bui
 run generated sh -c 'python3 tools/gen_neon_hybrid.py | cmp - c/blake3_neon_hybrid_aarch64.S && python3 tools/gen_sme2_hybrid.py | cmp - c/blake3_sme2_hybrid_aarch64.S && python3 tools/gen_x86.py | cmp - c/blake3_partial_x86-64_unix.S && python3 tools/gen_output16.py | cmp - c/blake3_output16.S && python3 tools/gen_output8.py | cmp - c/blake3_output8.S && python3 tools/gen_output_sme2.py | cmp - c/blake3_output_sme2_aarch64.S && python3 tools/gen_output_neon.py | cmp - c/blake3_output_neon_aarch64.S && python3 tools/gen_packed_x86.py | cmp - c/blake3_packed_x86-64_unix.S && python3 tools/gen_packed_sme2.py | cmp - c/blake3_packed_sme2_aarch64.S && python3 tools/gen_packed_neon.py | cmp - c/blake3_packed_neon_aarch64.S && python3 tools/gen_counter_x86.py | cmp - c/blake3_counter_x86-64_unix.S && python3 tools/gen_counter_sme2.py | cmp - c/blake3_counter_sme2_aarch64.S && python3 tools/gen_counter_neon.py | cmp - c/blake3_counter_neon_aarch64.S'
 run helpers python3 -m unittest discover -s tools/verify -p 'test_*.py'
 run prove_hybrid python3 tools/verify/prove_hybrid.py
-run prove_sme2 python3 tools/verify/prove_sme2.py chunks chunks_at messages parents xof chunks_x2 every parents_every xof_every messages_every x2_every
+run prove_sme2 python3 tools/verify/prove_sme2.py chunks chunks_at messages parents xof chunks_x2 every parents_every xof_every messages_every messages1_every x2_every
 # Every kind prove_x86.py declares: the commit's own list, so a kernel a
 # commit adds is proved by the script that checks it, whichever commit's
 # copy of this script runs (October 25: the main line's copy named four kinds and

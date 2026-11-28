@@ -270,6 +270,21 @@ def jobs():
         code = dict(sbase)
         code[a] = ins
         out.append((f"block-loop mutant, {what} at {a:#x}", code, lambda prove=prove: prove(sobj)))
+    # The message kernel's one-block messages at every group count
+    # (prove_block_loop.prove_every one_block): the start flag their one
+    # block takes, and the group loop's table and output steps, which only
+    # the step from one group to the next sees.
+    one = [a for a, (m, o) in sorted(sbase.items()) if msgs <= a < msgs_end and m == "orr" and o == ["w16", "w16", "w11"]]
+    assert len(one) == 1, one
+    steps = {reg: next(a for a, (m, o) in sorted(sbase.items()) if msgs <= a < msgs_end and m == "add" and o == [reg, reg, imm])
+             for reg, imm in (("x0", "#0x80"), ("x4", "#0x200"))}
+    for what, a, ins in (("a one-block message without the start flag", one[0], ("nop", [])),
+                         ("the group loop's table step", steps["x0"], ("add", ["x0", "x0", "#0x88"])),
+                         ("the group loop's output step", steps["x4"], ("add", ["x4", "x4", "#0x1e0"]))):
+        code = dict(sbase)
+        code[a] = ins
+        out.append((f"one-block induction mutant, {what} at {a:#x}", code,
+                    lambda: prove_block_loop.prove_every(sobj, one_block=True)))
     # The kernel with an integer lane (prove_hybrid_loop): the integer
     # chunk's pointer step in the loop and its table index, which the
     # loop's halves see; and the group loop's counter step, which only the
