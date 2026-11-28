@@ -80,8 +80,15 @@ a kernel was added with a bounded proof: G3 in the
   last group storing all 16, as `hash_groups_at` always asks. Two mutants
   are rejected: the counter table's step, and its next entry's pointer
   not kept (every group would take the first counter).
-- **Gap 5:** an induction over the kernels' group loops, as the SME2
-  kernels have, or the calls cut into proved counts.
+- **Gap 5, closed:** the four counter kernels at every group count and
+  every counter word 0 to 15 (64 inductions), and the twelve packed
+  kernels at every group count (12), by induction over their group loops
+  (`prove_counter_*.py`, `prove_packed_*.py`). `induction.py` learned a
+  32-bit counter that wraps at its own width, and 4-byte words in memory
+  (a spilled 32-bit counter, a spilled vector of them), each seen
+  necessary. Eight mutants are rejected, each by its induction alone: a
+  counter kernel's group counter step on each ISA, and a packed kernel's
+  group input step on each.
 - **Gap 6, closed:** `k1` is proved from its own entry at every block
   count, 1 to 16 (`prove_hybrid.py`, the k kernels' harness, which took
   it unchanged: 16 cases), and `mutants.py` plants a fault in each of its
@@ -95,4 +102,7 @@ quality manual's sentence is restated until the last gap closes.
 Where the proof costs too much, the call is narrowed to what is proved
 instead, with its speed measured, as every library change is.
 
-This note is updated as each gap closes.
+All six are closed. The inventory found no other call outside the
+proofs; until `tools/contracts.py` (#45) pairs every contract clause with
+the wrapper check that enforces it, that rests on this inventory, and the
+wrapper checks are #45's next step.

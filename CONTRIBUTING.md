@@ -369,7 +369,11 @@ driver's contents. A commit with matching inputs reuses a passed run
 (`tmp/long-proofs/inputs/`); a Rust, build or page change never waits on
 the proofs. Each run's logs stay in `tmp/long-proofs/COMMIT-INPUTS/`, so
 another driver checking the same commit does not overwrite them. A failure there is fixed first, before the next change
-to a kernel. After a candidate lands, bench-hashes pins its contender to
+to a kernel. Each step's time ends its log and joins the machine's
+history (`tools/timings.py`, `tmp/timings.tsv`), as `tools/audit.py`'s
+checks do; a step past 1.2 times its usual time and 5 s more says it is
+slower. A long job started by hand is timed the same way:
+`python3 tools/jobs.py start NAME -- python3 tools/timings.py run NAME -- COMMAND...`. After a candidate lands, bench-hashes pins its contender to
 the new tip (`blake3-servil`'s `rev` in `Cargo.toml`, the full hash).
 The instrument, `clocks`, is bench-hashes' own, so a result's bench
 commit names it on both sides of a comparison. Pull requests are welcome against `next`; say in yours

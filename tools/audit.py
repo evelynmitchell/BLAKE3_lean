@@ -33,6 +33,8 @@ import subprocess
 import sys
 import time
 
+import timings
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 NEXTEST = "cmd:cargo-nextest"
@@ -143,13 +145,19 @@ def run_one(c, logs):
         "FAIL", int(time.monotonic() - start), f"exit {code}")
 
 
-def run(checks, logs, out=sys.stdout):
-    """Run `checks`, write logs/report.md, and return the exit status."""
+def run(checks, logs, out=sys.stdout, history=timings.HISTORY):
+    """Run `checks`, write logs/report.md, and return the exit status.
+    Each check's time goes to `history` (tools/timings.py); one slower
+    than its usual time on this machine says so in its note."""
     os.makedirs(logs, exist_ok=True)
     rows = []
     for c in checks:
         print(f"== {c['name']}: {c['command']}", file=out, flush=True)
         status, seconds, note = run_one(c, logs)
+        if status in ("PASS", "FAIL"):
+            usual, slower = timings.record(c["name"], seconds, status == "PASS", history)
+            if slower:
+                note = "; ".join(filter(None, [note, f"slower than usual ({usual:.0f} s on {timings.label()})"]))
         print(f"   {status} {note}".rstrip(), file=out, flush=True)
         rows.append((c, status, seconds, note))
     lines = ["| Check | Layer | Result | Time | Note |", "|---|---|---|---|---|"]

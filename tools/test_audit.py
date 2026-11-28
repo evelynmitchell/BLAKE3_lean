@@ -9,14 +9,25 @@ import unittest
 import audit
 
 
-def verdict(*checks):
+def verdict(*checks, history=None):
     with tempfile.TemporaryDirectory() as logs:
-        status = audit.run(list(checks), logs, out=io.StringIO())
+        status = audit.run(list(checks), logs, out=io.StringIO(), history=history or os.path.join(logs, "timings.tsv"))
         with open(os.path.join(logs, "report.md")) as f:
             return status, f.read()
 
 
 class Verdicts(unittest.TestCase):
+    def test_a_check_slower_than_usual_says_so_and_still_passes(self):
+        import timings
+        with tempfile.TemporaryDirectory() as d:
+            history = os.path.join(d, "timings.tsv")
+            for _ in range(5):
+                timings.record("slow", 0, True, history)
+            status, report = verdict(audit.check("slow", "L", "sleep 6"), history=history)
+        self.assertEqual(status, 0)
+        self.assertIn("| `slow` | L | PASS |", report)
+        self.assertIn("slower than usual", report)
+
     def test_every_check_passing_exits_0(self):
         status, report = verdict(audit.check("ok", "L", "true"))
         self.assertEqual(status, 0)

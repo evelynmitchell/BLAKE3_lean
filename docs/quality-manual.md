@@ -547,12 +547,15 @@ against the same definition, as far as these cases:
 - AVX-512 `xof_many`: 1 to 32 blocks, which is how the crate calls it
   (`ffi_avx512.rs` makes one call per 32 blocks of a longer output).
 
-Not every call the crate makes into an assembly kernel falls within
-these cases: [`proof-coverage-gaps.md`](proof-coverage-gaps.md) lists the
-calls outside them (the NEON parent kernels at more than one block, the
-SME2 message kernel at one, group counts past the proved ones, and
-others), where each came in, and what closes it (stage 6, #45). Until the
-last closes, those calls rest on the tests and the CPU cross-checks.
+Every call the crate makes into an assembly kernel falls within these
+cases, by the inventory of stage 6 (#45): it found six kinds of call
+outside them, each now proved
+([`proof-coverage-gaps.md`](proof-coverage-gaps.md): where each came in
+and how it closed). The counter and packed kernels
+(`prove_counter_*.py`, `prove_packed_*.py`) are proved at every group
+count by induction, the counter kernels at every counter word. That
+the calls stay within the proofs rests on that inventory until each
+wrapper checks its contract and `tools/contracts.py` pairs the two (#45).
 
 The Rust code (the dispatch, the tree walk, the `Hasher`, the pool, the
 batch APIs) is tested, and unproved.

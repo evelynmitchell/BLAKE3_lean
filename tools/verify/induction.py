@@ -15,7 +15,7 @@ import copy
 
 import canon
 
-from z3 import BitVec, BitVecVal, ZeroExt, Extract, Not, ULE, UGE, ULT, And, simplify, is_bv_value, is_bv, is_const, substitute, eq
+from z3 import BitVec, BitVecVal, ZeroExt, Extract, Not, ULE, UGE, ULT, And, simplify, is_bv_value, is_bv, is_const, substitute, eq, is_app_of, Z3_OP_ZERO_EXT
 import aarch64
 from aarch64 import Ptr, Unproved, Undecided
 
@@ -188,6 +188,21 @@ class Generalized:
                 if g is not None:
                     for i in range(8):
                         mem[off + i] = ("word", g, i)
+            # 4-byte words the 8-byte pass left unknown (a 32-bit counter
+            # spilled beside another value): a step at their own width.
+            for off in [o for o, b in mem.items() if b is None and isinstance(o, int) and o % 4 == 0]:
+                if any(mem.get(off + i, None) is not None for i in range(4)):
+                    continue
+                w0 = word(r0, off, 4)
+                if w0 is None:
+                    continue
+                w1 = word(r1, off, 4)
+                if w1 is None:
+                    continue
+                g = self.unify(w0, w1, wildcard=False)
+                if g is not None:
+                    for i in range(4):
+                        mem[off + i] = ("word", g, i)
             # The same reconstruction at symbolic offsets (an entry stack
             # whose residue is a length symbol): group the differing byte
             # keys by the constant differences of their offset terms.
@@ -210,6 +225,20 @@ class Generalized:
                 if g is not None:
                     for i in range(8):
                         mem[aarch64.key(base + i)] = ("word", g, i, base_key)
+                    continue
+                # Two 4-byte words (two 32-bit lanes of a spilled vector).
+                for half in (0, 4):
+                    at = simplify(base + half, som=True, bv_sort_ac=True)
+                    h0 = symbolic_word(r0, at, 4)
+                    if h0 is None:
+                        continue
+                    h1 = symbolic_word(r1, at, 4)
+                    if h1 is None:
+                        continue
+                    g = self.unify(h0, h1, wildcard=False)
+                    if g is not None:
+                        for i in range(4):
+                            mem[aarch64.key(at + i)] = ("word", g, i, aarch64.key(at))
 
     def forget(self, pos):
         """Make a position unknown in the invariant."""
@@ -233,7 +262,8 @@ class Generalized:
                     mem[off] = None
             if isinstance(pos[2], int):
                 for i in range(8):
-                    if pos[2] + i in mem:
+                    if pos[2] + i in mem and not (isinstance(mem[pos[2] + i], tuple) and mem[pos[2] + i][0] == "word"
+                                                  and pos[2] + i - mem[pos[2] + i][2] != pos[2]):
                         mem[pos[2] + i] = None
 
     def fresh(self, size):
@@ -262,6 +292,13 @@ class Generalized:
         d = constant_difference(a, b)
         if d is not None:
             return ("step", a, d)
+        # A narrower counter zero-extended (a 32-bit `add w6, w6, #16` read
+        # through x6): a step that wraps at its own width, not at 64 bits.
+        if (is_app_of(a, Z3_OP_ZERO_EXT) and is_app_of(b, Z3_OP_ZERO_EXT) and a.params() == b.params()
+                and not mixes(a.arg(0)) and not mixes(b.arg(0))):
+            d = constant_difference(a.arg(0), b.arg(0))
+            if d is not None:
+                return ("zstep", a.arg(0), d, a.params()[0])
         # A difference of parameters alone (a counter's step): the same each
         # iteration, if the step from K to K + 1 proves it.
         diff = simplify(b - a)
@@ -279,6 +316,9 @@ class Generalized:
                     a, d = g[1], g[2]
                     kk = kval if a.size() == 64 else Extract(a.size() - 1, 0, kval)
                     return simplify(a + kk * d, som=True, bv_sort_ac=True)
+                if g[0] == "zstep":
+                    inner, d, ext = g[1], g[2], g[3]
+                    return ZeroExt(ext, simplify(inner + Extract(inner.size() - 1, 0, kval) * d, som=True, bv_sort_ac=True))
                 if g[0] == "unknown":
                     return None
             # A caller can state a counter's halves directly in terms of
@@ -367,8 +407,16 @@ def aarch64_snapshot_blank(template):
     return m
 
 
-def word(r, off):
-    parts = [r.bytes.get(off + i) for i in range(8)]
+def width(g):
+    """The width in bits of a generalized value."""
+    if isinstance(g, tuple):
+        return {"ptr": lambda: 64, "step": lambda: g[1].size(), "zstep": lambda: g[1].size() + g[3],
+                "unknown": lambda: g[1]}[g[0]]()
+    return 64 if isinstance(g, Ptr) else g.size()
+
+
+def word(r, off, n=8):
+    parts = [r.bytes.get(off + i) for i in range(n)]
     if any(p is None for p in parts):
         return None
     if all(isinstance(p, tuple) for p in parts):
@@ -379,9 +427,9 @@ def word(r, off):
     return simplify(Concat(*reversed(parts)))
 
 
-def symbolic_word(r, base):
-    """The 8-byte word at a symbolic offset term, as word() at an int."""
-    parts = [r.bytes.get(aarch64.key(base + i)) for i in range(8)]
+def symbolic_word(r, base, n=8):
+    """The n-byte word at a symbolic offset term, as word() at an int."""
+    parts = [r.bytes.get(aarch64.key(base + i)) for i in range(n)]
     if any(p is None for p in parts):
         return None
     if all(isinstance(p, tuple) for p in parts):
@@ -490,7 +538,8 @@ def mismatches(m, g, kval):
             if off not in region.bytes or not agree(region.bytes[off], b):
                 bad.append(("mem", name, off))
         for off in {b[3] if len(b) > 3 else o - b[2] for o, b in mem.items() if isinstance(b, tuple) and b[0] == "word"}:
-            w = symbolic_word(region, region.offset_terms[off]) if isinstance(off, str) else word(region, off)
+            n = width(mem[off][1]) // 8
+            w = symbolic_word(region, region.offset_terms[off], n) if isinstance(off, str) else word(region, off, n)
             if w is None or not agree(w, inst(mem[off][1])):
                 bad.append(("word", name, off))
     return bad
