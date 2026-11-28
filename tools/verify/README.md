@@ -70,7 +70,8 @@ The extended-output kernel (`xof_every`, under a minute), and the message
 kernel at every group count and every length of 2 to 16 blocks in one
 induction (`messages_every`, about 2 minutes, `prove_block_loop.py`;
 one-block messages, which skip the block loop, in one of their own,
-`messages1_every`, seconds): its
+`messages1_every`, seconds; each at every count the last group stores,
+all 16 and 1 to 15, as `hash_messages` asks): its
 block loop is proved once, a pass for every pass K and every length (from
 any hash state, with block K in ZA, the standard's compression of block K,
 block K + 1 then in ZA), and the group loop's proof takes the loop by that
