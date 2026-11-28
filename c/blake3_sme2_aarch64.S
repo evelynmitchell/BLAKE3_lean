@@ -511,7 +511,7 @@
 /*
  * Two entry points share one body. The chunk kernel: sixteen blocks per
  * input, counters counter+lane per group, advanced by sixteen. The message
- * kernel (blake3_servil_sme2_hash16_messages_512, a seventh argument `blocks`, 2
+ * kernel (blake3_servil_sme2_hash16_messages_512, a seventh argument `blocks`, 1
  * to 16): `blocks` blocks per input, every lane's counter `counter`, for
  * many separate messages of whole blocks. x6 holds the last block's index
  * and x17 the counter step per lane.

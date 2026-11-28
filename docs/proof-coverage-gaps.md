@@ -61,15 +61,22 @@ a kernel was added with a bounded proof: G3 in the
   count, 1 to 16 (`prove_hybrid.py`; the harness took it unchanged: the
   160 cases prove in 264 s on 4 CPUs), and the kernels' header no longer
   says a parent kernel takes one block.
-- **Gap 2:** the message kernel at one block proves for one group (0.5 s);
-  the induction over group counts (`messages_every`) is to be extended to
-  one-block messages, or the one-block calls kept to one group.
+- **Gap 2, closed:** the message kernel is proved at one block for one
+  group (`prove_sme2.py messages`, now 1 to 16 blocks) and at every group
+  count (`messages1_every`: `prove_block_loop.prove_every` with the length
+  fixed at one, its block loop skipped as the kernel skips it, in 5 s),
+  with three mutants rejected: a one-block message without the start
+  flag, and the group loop's table and output steps. The kernel's header
+  says it takes 1 to 16 blocks.
 - **Gaps 3 and 4:** the inductions extended (a partly stored last group
   at any count; chunks_at at every group count), or the calls kept to
   the proved counts.
 - **Gap 5:** an induction over the kernels' group loops, as the SME2
   kernels have, or the calls cut into proved counts.
-- **Gap 6:** a harness that starts at `k1`.
+- **Gap 6, closed:** `k1` is proved from its own entry at every block
+  count, 1 to 16 (`prove_hybrid.py`, the k kernels' harness, which took
+  it unchanged: 16 cases), and `mutants.py` plants a fault in each of its
+  three instructions before `c1`, each rejected.
 
 Then each wrapper checks its kernel's contract in every build (#45), so
 a call outside what is proved stops before it runs, and

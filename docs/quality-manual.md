@@ -496,8 +496,9 @@ harness's memory and calling-convention contract.
 The SME2 kernels in `c/blake3_sme2_aarch64.S` and
 `c/blake3_sme2_hybrid_aarch64.S` are proved at the 512-bit streaming
 vector length for one and two groups of sixteen chunks, the message
-kernel at every length of 2 to 16 blocks, and every kernel at every
-group count by induction over its group loop (`tools/verify/README.md`,
+kernel at every length of 1 to 16 blocks, and every kernel but the
+chunk kernel with a counter for each group (`chunks_at`) at every group
+count by induction over its group loop (`tools/verify/README.md`,
 "Induction"): the checker requires that each pass leads to the next
 within the loop's stated bound and that a progress rank falls without
 wrapping, and every group's input bytes are symbols of their own, so a

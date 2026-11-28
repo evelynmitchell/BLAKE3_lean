@@ -6,8 +6,8 @@ input, key, counter, and flags value under its harness's contract.
 
 Commands:
 
-    python3 tools/verify/prove_hybrid.py [KERNEL...]   # c/blake3_neon_hybrid_aarch64.S: c1, k2-k10, p2-p9, q1-q9, l2-l9, kn, pn, x1, x4, x8 (707 cases, about 15 minutes on 4 CPUs)
-    python3 tools/verify/prove_sme2.py [KERNEL...]     # c/blake3_sme2_aarch64.S: chunks, chunks_at, messages, parents, xof, and the chunk and parent kernels at every group count (36 cases, minutes); c/blake3_sme2_hybrid_aarch64.S: chunks_x2 (2 cases, 2 min)
+    python3 tools/verify/prove_hybrid.py [KERNEL...]   # c/blake3_neon_hybrid_aarch64.S: c1, k1-k10, p2-p9, q1-q9, l2-l9, kn, pn, x1, x4, x8 (723 cases, about 15 minutes on 4 CPUs)
+    python3 tools/verify/prove_sme2.py [KERNEL...]     # c/blake3_sme2_aarch64.S: chunks, chunks_at, messages, parents, xof, and the chunk and parent kernels at every group count (37 cases, minutes); c/blake3_sme2_hybrid_aarch64.S: chunks_x2 (2 cases, 2 min)
     python3 tools/verify/prove_sme2.py xof_every messages_every x2_every  # the other kernels at every group count (x2_every about 12 minutes)
     python3 tools/verify/lean/emit.py                   # the definition, from the Lean specification, and the tree algorithms' proofs (Algorithms.lean) (needs Lean)
     (cd tools/verify/lean && lake build vectors && .lake/build/bin/vectors ../../../test_vectors/lean_vectors.json)  # the specification's own vectors, which the Rust tests read (needs Lean; seconds)
@@ -55,7 +55,7 @@ at the 512-bit streaming vector length (`cntw` = 16, which they check
 themselves), for one and two groups, the last group storing 1, 15, or
 all 16 values; the SME2 kernel with an integer lane
 (`c/blake3_sme2_hybrid_aarch64.S`: 16 SME2 lanes and 2 integer ones a
-group) for one and two groups, and the message kernel at every message length of 2 to 16
+group) for one and two groups, and the message kernel at every message length of 1 to 16
 blocks with the last block of any length. The chunk kernel at every group
 count up to 2^40 groups, its last group storing all 16 values, by
 induction over its group loop (`prove_sme2.py every`, 2 minutes), its
@@ -68,7 +68,9 @@ into ZA; the invariant states those bytes at group K's addresses and checks
 its initial state and successor.
 The extended-output kernel (`xof_every`, under a minute), and the message
 kernel at every group count and every length of 2 to 16 blocks in one
-induction (`messages_every`, about 2 minutes, `prove_block_loop.py`): its
+induction (`messages_every`, about 2 minutes, `prove_block_loop.py`;
+one-block messages, which skip the block loop, in one of their own,
+`messages1_every`, seconds): its
 block loop is proved once, a pass for every pass K and every length (from
 any hash state, with block K in ZA, the standard's compression of block K,
 block K + 1 then in ZA), and the group loop's proof takes the loop by that
@@ -292,6 +294,9 @@ Lessons the tools were built on:
   have ten controls, in vector-only and scalar/vector kernels: another
   lane's length or last pointer, omitted end flags, a reversed prefix/last
   switch and x18 overwritten. Their unmodified domains run beside them.
+  k1's three instructions before it falls into c1 have three: the input
+  read from the table's second entry, the last block one block early, and
+  the blocks stepped at 32 bytes.
   Only
   `Unproved` counts as a rejection; an exception inside the checker stops
   the run.
