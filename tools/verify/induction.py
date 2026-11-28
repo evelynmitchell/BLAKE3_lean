@@ -193,8 +193,11 @@ class Generalized:
             for off in [o for o, b in mem.items() if b is None and isinstance(o, int) and o % 4 == 0]:
                 if any(mem.get(off + i, None) is not None for i in range(4)):
                     continue
-                w0, w1 = word(r0, off, 4), word(r1, off, 4)
-                if w0 is None or w1 is None:
+                w0 = word(r0, off, 4)
+                if w0 is None:
+                    continue
+                w1 = word(r1, off, 4)
+                if w1 is None:
                     continue
                 g = self.unify(w0, w1, wildcard=False)
                 if g is not None:
@@ -226,8 +229,11 @@ class Generalized:
                 # Two 4-byte words (two 32-bit lanes of a spilled vector).
                 for half in (0, 4):
                     at = simplify(base + half, som=True, bv_sort_ac=True)
-                    h0, h1 = symbolic_word(r0, at, 4), symbolic_word(r1, at, 4)
-                    if h0 is None or h1 is None:
+                    h0 = symbolic_word(r0, at, 4)
+                    if h0 is None:
+                        continue
+                    h1 = symbolic_word(r1, at, 4)
+                    if h1 is None:
                         continue
                     g = self.unify(h0, h1, wildcard=False)
                     if g is not None:
