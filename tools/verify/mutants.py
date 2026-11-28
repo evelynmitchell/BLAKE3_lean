@@ -411,6 +411,41 @@ def counter_mutant_jobs():
     return out
 
 
+def packed_mutant_jobs():
+    """The packed kernels' group input step, assembled wrong: the inductions
+    over every group count (prove_packed_*.prove_every) must reject each."""
+    import prove_counter_aarch64 as ca
+    import prove_packed_aarch64 as pa
+    import prove_packed_x86 as px
+    import prove_x86 as p
+    root = Path(tempfile.mkdtemp(prefix="packed-mutants-"))
+    out = []
+    for label, file, before, after, march, name, nbytes, lanes, order in (
+            ("SME2 packed16", "blake3_packed_sme2_aarch64.S", "    add x0, x0, #256\n", "    add x0, x0, #240\n", "armv9-a+sme2",
+             "blake3_servil_sme2_packed16", 16, 16, pa.SME2_ORDER),
+            ("NEON packed16", "blake3_packed_neon_aarch64.S", "    add x30, x30, #176\n", "    add x30, x30, #160\n", None,
+             "blake3_servil_neon_p11_packed16", 16, 11, pa.NEON_ORDER)):
+        source = Path(p.ROOT_DIR, "c", file).read_text()
+        assert source.count(before) == 1, (label, source.count(before))
+        src, obj = root / (label.replace(" ", "_") + ".S"), root / (label.replace(" ", "_") + ".o")
+        src.write_text(source.replace(before, after))
+        subprocess.run([ca.CLANG, "-c", "--target=aarch64-linux-gnu"] + ([f"-march={march}"] if march else []) + [str(src), "-o", str(obj)], check=True)
+        out.append((f"packed mutant, {label}: the group's input step", None,
+                    lambda obj=str(obj), name=name, nbytes=nbytes, lanes=lanes, order=order: pa.prove_every(obj, name, nbytes, lanes, order)))
+    source = Path(p.ROOT_DIR, "c", "blake3_packed_x86-64_unix.S").read_text()
+    for label, before, after, name, lanes, nbytes in (
+            ("AVX2 packed16", "    add rdi, 128\n", "    add rdi, 112\n", "blake3_servil_avx2_packed16", 8, 16),
+            ("AVX-512 packed32", "    add rdi, 512\n", "    add rdi, 480\n", "blake3_servil_avx512_packed32", 16, 32)):
+        assert source.count(before) == 1, (label, source.count(before))
+        src, obj = root / (label.replace(" ", "_") + ".S"), root / (label.replace(" ", "_") + ".o")
+        src.write_text(source.replace(before, after))
+        subprocess.run([p.CLANG, "-c", "--target=x86_64-linux-gnu", str(src), "-o", str(obj)], check=True)
+        so = p.x86.link(str(obj))
+        out.append((f"packed mutant, {label}: the group's input step", None,
+                    lambda so=so, name=name, lanes=lanes, nbytes=nbytes: px.prove_every(so, name, lanes, nbytes)))
+    return out
+
+
 def x86_memory_positive(_):
     """The unmodified kernels at the memory mutants' entry alignment."""
     import prove_x86 as p
@@ -549,6 +584,9 @@ def main():
         print(line, flush=True)
         failures += failed
     for line, failed in workers.each(run, counter_mutant_jobs(), 2, fork):
+        print(line, flush=True)
+        failures += failed
+    for line, failed in workers.each(run, packed_mutant_jobs(), 2, fork):
         print(line, flush=True)
         failures += failed
     for line, failed in workers.each(run, chunk_root_mutant_jobs(), 2, fork):
