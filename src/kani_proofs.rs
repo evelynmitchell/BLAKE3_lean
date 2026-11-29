@@ -503,43 +503,352 @@ walk_harnesses! {
     walk_degree_32: 32;
 }
 
-/// PlatformKernels::chunks on `platform` for `whole` whole chunks and a
-/// partial one, at every partial length its dispatch tells apart: none,
-/// and 1 to 6, 9, 10, 13, 14 and 16 blocks (pair.rs and the partial pass
-/// choose by partial blocks past 1, 2, 4, 5, 9 and 13), each within the
-/// trait's terms (1 to degree chunks); every kernel it reaches stays in
-/// its contract, and it returns the count the trait promises. The first
-/// chunk's counter is any an input of at most 2^64 bytes can number.
-fn chunks_at(platform: Platform, whole: usize) {
-    static INPUT: [u8; 33 * CHUNK_LEN] = [0u8; 33 * CHUNK_LEN];
+/// PlatformKernels::chunks on `platform` at `whole` whole chunks and a
+/// partial one of `blocks` blocks (0: none; else its first byte only, the
+/// most bytes past a block boundary), within the trait's terms (1 to
+/// degree chunks): every kernel it reaches stays in its contract, and it
+/// returns the count the trait promises. The first chunk's counter is any
+/// an input of at most 2^64 bytes can number (2^54 chunks).
+fn chunks_at(platform: Platform, whole: usize, blocks: usize) {
+    static INPUT: [u8; 32 * CHUNK_LEN] = [0u8; 32 * CHUNK_LEN];
+    let len = whole * CHUNK_LEN + if blocks == 0 { 0 } else { (blocks - 1) * BLOCK_LEN + 1 };
     let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform };
     let counter: u64 = kani::any();
     kani::assume(counter <= 1 << 54);
-    for blocks in [0, 1, 2, 3, 4, 5, 6, 9, 10, 13, 14, 16] {
-        let len = whole * CHUNK_LEN + if blocks == 0 { 0 } else { (blocks - 1) * BLOCK_LEN + 1 };
-        if len == 0 || len > platform.simd_degree() * CHUNK_LEN {
-            continue;
-        }
-        let mut out = [[0u8; OUT_LEN]; 32];
-        let n = crate::tree::Kernels::chunks(&k, &INPUT[..len], counter, &mut out);
-        assert_eq!(n, len.div_ceil(CHUNK_LEN), "chunks returns its chunk count");
-    }
+    let mut out = [[0u8; OUT_LEN]; 32];
+    let n = crate::tree::Kernels::chunks(&k, &INPUT[..len], counter, &mut out);
+    assert_eq!(n, len.div_ceil(CHUNK_LEN), "chunks returns its chunk count");
 }
 
-x86_harness! {
-    fn avx512_chunks_8() {
-        chunks_at(Platform::AVX512, 8);
-    }
+macro_rules! chunks_harnesses {
+    ($($name:ident: $platform:expr, $whole:expr, $blocks:expr;)*) => {
+        $(x86_harness! {
+            fn $name() {
+                chunks_at($platform, $whole, $blocks);
+            }
+        })*
+    };
 }
 
-x86_harness! {
-    fn avx512_chunks_8_single() {
-        static INPUT: [u8; 8 * CHUNK_LEN] = [0u8; 8 * CHUNK_LEN];
-        let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform: Platform::AVX512 };
-        let counter: u64 = kani::any();
-        kani::assume(counter <= 1 << 54);
-        let mut out = [[0u8; OUT_LEN]; 32];
-        let n = crate::tree::Kernels::chunks(&k, &INPUT[..], counter, &mut out);
-        assert_eq!(n, 8);
-    }
+// One harness a shape (several calls in one harness grow superlinearly:
+// one call 6.6 s, three 154 s, twelve out of memory). The whole-chunk
+// counts are those the dispatch tells apart: every count up to a degree on
+// SSE4.1 and AVX2; on AVX-512, up to 9 (pair.rs at 1, the partial pass's 4,
+// 8 and 16 lanes), 15 to 17 and 31 and 32 (the widths hash_many_rounded
+// rounds to). The partial lengths, by blocks: none, and 1 to 6, 9, 10, 13,
+// 14 and 16 (pair.rs and the partial pass choose past 1, 2, 4, 5, 9 and
+// 13). Pairs past the platform's degree are not the trait's calls.
+chunks_harnesses! {
+    sse41_chunks_0_1: Platform::SSE41, 0, 1;
+    sse41_chunks_0_2: Platform::SSE41, 0, 2;
+    sse41_chunks_0_3: Platform::SSE41, 0, 3;
+    sse41_chunks_0_4: Platform::SSE41, 0, 4;
+    sse41_chunks_0_5: Platform::SSE41, 0, 5;
+    sse41_chunks_0_6: Platform::SSE41, 0, 6;
+    sse41_chunks_0_9: Platform::SSE41, 0, 9;
+    sse41_chunks_0_10: Platform::SSE41, 0, 10;
+    sse41_chunks_0_13: Platform::SSE41, 0, 13;
+    sse41_chunks_0_14: Platform::SSE41, 0, 14;
+    sse41_chunks_0_16: Platform::SSE41, 0, 16;
+    sse41_chunks_1_0: Platform::SSE41, 1, 0;
+    sse41_chunks_1_1: Platform::SSE41, 1, 1;
+    sse41_chunks_1_2: Platform::SSE41, 1, 2;
+    sse41_chunks_1_3: Platform::SSE41, 1, 3;
+    sse41_chunks_1_4: Platform::SSE41, 1, 4;
+    sse41_chunks_1_5: Platform::SSE41, 1, 5;
+    sse41_chunks_1_6: Platform::SSE41, 1, 6;
+    sse41_chunks_1_9: Platform::SSE41, 1, 9;
+    sse41_chunks_1_10: Platform::SSE41, 1, 10;
+    sse41_chunks_1_13: Platform::SSE41, 1, 13;
+    sse41_chunks_1_14: Platform::SSE41, 1, 14;
+    sse41_chunks_1_16: Platform::SSE41, 1, 16;
+    sse41_chunks_2_0: Platform::SSE41, 2, 0;
+    sse41_chunks_2_1: Platform::SSE41, 2, 1;
+    sse41_chunks_2_2: Platform::SSE41, 2, 2;
+    sse41_chunks_2_3: Platform::SSE41, 2, 3;
+    sse41_chunks_2_4: Platform::SSE41, 2, 4;
+    sse41_chunks_2_5: Platform::SSE41, 2, 5;
+    sse41_chunks_2_6: Platform::SSE41, 2, 6;
+    sse41_chunks_2_9: Platform::SSE41, 2, 9;
+    sse41_chunks_2_10: Platform::SSE41, 2, 10;
+    sse41_chunks_2_13: Platform::SSE41, 2, 13;
+    sse41_chunks_2_14: Platform::SSE41, 2, 14;
+    sse41_chunks_2_16: Platform::SSE41, 2, 16;
+    sse41_chunks_3_0: Platform::SSE41, 3, 0;
+    sse41_chunks_3_1: Platform::SSE41, 3, 1;
+    sse41_chunks_3_2: Platform::SSE41, 3, 2;
+    sse41_chunks_3_3: Platform::SSE41, 3, 3;
+    sse41_chunks_3_4: Platform::SSE41, 3, 4;
+    sse41_chunks_3_5: Platform::SSE41, 3, 5;
+    sse41_chunks_3_6: Platform::SSE41, 3, 6;
+    sse41_chunks_3_9: Platform::SSE41, 3, 9;
+    sse41_chunks_3_10: Platform::SSE41, 3, 10;
+    sse41_chunks_3_13: Platform::SSE41, 3, 13;
+    sse41_chunks_3_14: Platform::SSE41, 3, 14;
+    sse41_chunks_3_16: Platform::SSE41, 3, 16;
+    sse41_chunks_4_0: Platform::SSE41, 4, 0;
+    avx2_chunks_0_1: Platform::AVX2, 0, 1;
+    avx2_chunks_0_2: Platform::AVX2, 0, 2;
+    avx2_chunks_0_3: Platform::AVX2, 0, 3;
+    avx2_chunks_0_4: Platform::AVX2, 0, 4;
+    avx2_chunks_0_5: Platform::AVX2, 0, 5;
+    avx2_chunks_0_6: Platform::AVX2, 0, 6;
+    avx2_chunks_0_9: Platform::AVX2, 0, 9;
+    avx2_chunks_0_10: Platform::AVX2, 0, 10;
+    avx2_chunks_0_13: Platform::AVX2, 0, 13;
+    avx2_chunks_0_14: Platform::AVX2, 0, 14;
+    avx2_chunks_0_16: Platform::AVX2, 0, 16;
+    avx2_chunks_1_0: Platform::AVX2, 1, 0;
+    avx2_chunks_1_1: Platform::AVX2, 1, 1;
+    avx2_chunks_1_2: Platform::AVX2, 1, 2;
+    avx2_chunks_1_3: Platform::AVX2, 1, 3;
+    avx2_chunks_1_4: Platform::AVX2, 1, 4;
+    avx2_chunks_1_5: Platform::AVX2, 1, 5;
+    avx2_chunks_1_6: Platform::AVX2, 1, 6;
+    avx2_chunks_1_9: Platform::AVX2, 1, 9;
+    avx2_chunks_1_10: Platform::AVX2, 1, 10;
+    avx2_chunks_1_13: Platform::AVX2, 1, 13;
+    avx2_chunks_1_14: Platform::AVX2, 1, 14;
+    avx2_chunks_1_16: Platform::AVX2, 1, 16;
+    avx2_chunks_2_0: Platform::AVX2, 2, 0;
+    avx2_chunks_2_1: Platform::AVX2, 2, 1;
+    avx2_chunks_2_2: Platform::AVX2, 2, 2;
+    avx2_chunks_2_3: Platform::AVX2, 2, 3;
+    avx2_chunks_2_4: Platform::AVX2, 2, 4;
+    avx2_chunks_2_5: Platform::AVX2, 2, 5;
+    avx2_chunks_2_6: Platform::AVX2, 2, 6;
+    avx2_chunks_2_9: Platform::AVX2, 2, 9;
+    avx2_chunks_2_10: Platform::AVX2, 2, 10;
+    avx2_chunks_2_13: Platform::AVX2, 2, 13;
+    avx2_chunks_2_14: Platform::AVX2, 2, 14;
+    avx2_chunks_2_16: Platform::AVX2, 2, 16;
+    avx2_chunks_3_0: Platform::AVX2, 3, 0;
+    avx2_chunks_3_1: Platform::AVX2, 3, 1;
+    avx2_chunks_3_2: Platform::AVX2, 3, 2;
+    avx2_chunks_3_3: Platform::AVX2, 3, 3;
+    avx2_chunks_3_4: Platform::AVX2, 3, 4;
+    avx2_chunks_3_5: Platform::AVX2, 3, 5;
+    avx2_chunks_3_6: Platform::AVX2, 3, 6;
+    avx2_chunks_3_9: Platform::AVX2, 3, 9;
+    avx2_chunks_3_10: Platform::AVX2, 3, 10;
+    avx2_chunks_3_13: Platform::AVX2, 3, 13;
+    avx2_chunks_3_14: Platform::AVX2, 3, 14;
+    avx2_chunks_3_16: Platform::AVX2, 3, 16;
+    avx2_chunks_4_0: Platform::AVX2, 4, 0;
+    avx2_chunks_4_1: Platform::AVX2, 4, 1;
+    avx2_chunks_4_2: Platform::AVX2, 4, 2;
+    avx2_chunks_4_3: Platform::AVX2, 4, 3;
+    avx2_chunks_4_4: Platform::AVX2, 4, 4;
+    avx2_chunks_4_5: Platform::AVX2, 4, 5;
+    avx2_chunks_4_6: Platform::AVX2, 4, 6;
+    avx2_chunks_4_9: Platform::AVX2, 4, 9;
+    avx2_chunks_4_10: Platform::AVX2, 4, 10;
+    avx2_chunks_4_13: Platform::AVX2, 4, 13;
+    avx2_chunks_4_14: Platform::AVX2, 4, 14;
+    avx2_chunks_4_16: Platform::AVX2, 4, 16;
+    avx2_chunks_5_0: Platform::AVX2, 5, 0;
+    avx2_chunks_5_1: Platform::AVX2, 5, 1;
+    avx2_chunks_5_2: Platform::AVX2, 5, 2;
+    avx2_chunks_5_3: Platform::AVX2, 5, 3;
+    avx2_chunks_5_4: Platform::AVX2, 5, 4;
+    avx2_chunks_5_5: Platform::AVX2, 5, 5;
+    avx2_chunks_5_6: Platform::AVX2, 5, 6;
+    avx2_chunks_5_9: Platform::AVX2, 5, 9;
+    avx2_chunks_5_10: Platform::AVX2, 5, 10;
+    avx2_chunks_5_13: Platform::AVX2, 5, 13;
+    avx2_chunks_5_14: Platform::AVX2, 5, 14;
+    avx2_chunks_5_16: Platform::AVX2, 5, 16;
+    avx2_chunks_6_0: Platform::AVX2, 6, 0;
+    avx2_chunks_6_1: Platform::AVX2, 6, 1;
+    avx2_chunks_6_2: Platform::AVX2, 6, 2;
+    avx2_chunks_6_3: Platform::AVX2, 6, 3;
+    avx2_chunks_6_4: Platform::AVX2, 6, 4;
+    avx2_chunks_6_5: Platform::AVX2, 6, 5;
+    avx2_chunks_6_6: Platform::AVX2, 6, 6;
+    avx2_chunks_6_9: Platform::AVX2, 6, 9;
+    avx2_chunks_6_10: Platform::AVX2, 6, 10;
+    avx2_chunks_6_13: Platform::AVX2, 6, 13;
+    avx2_chunks_6_14: Platform::AVX2, 6, 14;
+    avx2_chunks_6_16: Platform::AVX2, 6, 16;
+    avx2_chunks_7_0: Platform::AVX2, 7, 0;
+    avx2_chunks_7_1: Platform::AVX2, 7, 1;
+    avx2_chunks_7_2: Platform::AVX2, 7, 2;
+    avx2_chunks_7_3: Platform::AVX2, 7, 3;
+    avx2_chunks_7_4: Platform::AVX2, 7, 4;
+    avx2_chunks_7_5: Platform::AVX2, 7, 5;
+    avx2_chunks_7_6: Platform::AVX2, 7, 6;
+    avx2_chunks_7_9: Platform::AVX2, 7, 9;
+    avx2_chunks_7_10: Platform::AVX2, 7, 10;
+    avx2_chunks_7_13: Platform::AVX2, 7, 13;
+    avx2_chunks_7_14: Platform::AVX2, 7, 14;
+    avx2_chunks_7_16: Platform::AVX2, 7, 16;
+    avx2_chunks_8_0: Platform::AVX2, 8, 0;
+    avx512_chunks_0_1: Platform::AVX512, 0, 1;
+    avx512_chunks_0_2: Platform::AVX512, 0, 2;
+    avx512_chunks_0_3: Platform::AVX512, 0, 3;
+    avx512_chunks_0_4: Platform::AVX512, 0, 4;
+    avx512_chunks_0_5: Platform::AVX512, 0, 5;
+    avx512_chunks_0_6: Platform::AVX512, 0, 6;
+    avx512_chunks_0_9: Platform::AVX512, 0, 9;
+    avx512_chunks_0_10: Platform::AVX512, 0, 10;
+    avx512_chunks_0_13: Platform::AVX512, 0, 13;
+    avx512_chunks_0_14: Platform::AVX512, 0, 14;
+    avx512_chunks_0_16: Platform::AVX512, 0, 16;
+    avx512_chunks_1_0: Platform::AVX512, 1, 0;
+    avx512_chunks_1_1: Platform::AVX512, 1, 1;
+    avx512_chunks_1_2: Platform::AVX512, 1, 2;
+    avx512_chunks_1_3: Platform::AVX512, 1, 3;
+    avx512_chunks_1_4: Platform::AVX512, 1, 4;
+    avx512_chunks_1_5: Platform::AVX512, 1, 5;
+    avx512_chunks_1_6: Platform::AVX512, 1, 6;
+    avx512_chunks_1_9: Platform::AVX512, 1, 9;
+    avx512_chunks_1_10: Platform::AVX512, 1, 10;
+    avx512_chunks_1_13: Platform::AVX512, 1, 13;
+    avx512_chunks_1_14: Platform::AVX512, 1, 14;
+    avx512_chunks_1_16: Platform::AVX512, 1, 16;
+    avx512_chunks_2_0: Platform::AVX512, 2, 0;
+    avx512_chunks_2_1: Platform::AVX512, 2, 1;
+    avx512_chunks_2_2: Platform::AVX512, 2, 2;
+    avx512_chunks_2_3: Platform::AVX512, 2, 3;
+    avx512_chunks_2_4: Platform::AVX512, 2, 4;
+    avx512_chunks_2_5: Platform::AVX512, 2, 5;
+    avx512_chunks_2_6: Platform::AVX512, 2, 6;
+    avx512_chunks_2_9: Platform::AVX512, 2, 9;
+    avx512_chunks_2_10: Platform::AVX512, 2, 10;
+    avx512_chunks_2_13: Platform::AVX512, 2, 13;
+    avx512_chunks_2_14: Platform::AVX512, 2, 14;
+    avx512_chunks_2_16: Platform::AVX512, 2, 16;
+    avx512_chunks_3_0: Platform::AVX512, 3, 0;
+    avx512_chunks_3_1: Platform::AVX512, 3, 1;
+    avx512_chunks_3_2: Platform::AVX512, 3, 2;
+    avx512_chunks_3_3: Platform::AVX512, 3, 3;
+    avx512_chunks_3_4: Platform::AVX512, 3, 4;
+    avx512_chunks_3_5: Platform::AVX512, 3, 5;
+    avx512_chunks_3_6: Platform::AVX512, 3, 6;
+    avx512_chunks_3_9: Platform::AVX512, 3, 9;
+    avx512_chunks_3_10: Platform::AVX512, 3, 10;
+    avx512_chunks_3_13: Platform::AVX512, 3, 13;
+    avx512_chunks_3_14: Platform::AVX512, 3, 14;
+    avx512_chunks_3_16: Platform::AVX512, 3, 16;
+    avx512_chunks_4_0: Platform::AVX512, 4, 0;
+    avx512_chunks_4_1: Platform::AVX512, 4, 1;
+    avx512_chunks_4_2: Platform::AVX512, 4, 2;
+    avx512_chunks_4_3: Platform::AVX512, 4, 3;
+    avx512_chunks_4_4: Platform::AVX512, 4, 4;
+    avx512_chunks_4_5: Platform::AVX512, 4, 5;
+    avx512_chunks_4_6: Platform::AVX512, 4, 6;
+    avx512_chunks_4_9: Platform::AVX512, 4, 9;
+    avx512_chunks_4_10: Platform::AVX512, 4, 10;
+    avx512_chunks_4_13: Platform::AVX512, 4, 13;
+    avx512_chunks_4_14: Platform::AVX512, 4, 14;
+    avx512_chunks_4_16: Platform::AVX512, 4, 16;
+    avx512_chunks_5_0: Platform::AVX512, 5, 0;
+    avx512_chunks_5_1: Platform::AVX512, 5, 1;
+    avx512_chunks_5_2: Platform::AVX512, 5, 2;
+    avx512_chunks_5_3: Platform::AVX512, 5, 3;
+    avx512_chunks_5_4: Platform::AVX512, 5, 4;
+    avx512_chunks_5_5: Platform::AVX512, 5, 5;
+    avx512_chunks_5_6: Platform::AVX512, 5, 6;
+    avx512_chunks_5_9: Platform::AVX512, 5, 9;
+    avx512_chunks_5_10: Platform::AVX512, 5, 10;
+    avx512_chunks_5_13: Platform::AVX512, 5, 13;
+    avx512_chunks_5_14: Platform::AVX512, 5, 14;
+    avx512_chunks_5_16: Platform::AVX512, 5, 16;
+    avx512_chunks_6_0: Platform::AVX512, 6, 0;
+    avx512_chunks_6_1: Platform::AVX512, 6, 1;
+    avx512_chunks_6_2: Platform::AVX512, 6, 2;
+    avx512_chunks_6_3: Platform::AVX512, 6, 3;
+    avx512_chunks_6_4: Platform::AVX512, 6, 4;
+    avx512_chunks_6_5: Platform::AVX512, 6, 5;
+    avx512_chunks_6_6: Platform::AVX512, 6, 6;
+    avx512_chunks_6_9: Platform::AVX512, 6, 9;
+    avx512_chunks_6_10: Platform::AVX512, 6, 10;
+    avx512_chunks_6_13: Platform::AVX512, 6, 13;
+    avx512_chunks_6_14: Platform::AVX512, 6, 14;
+    avx512_chunks_6_16: Platform::AVX512, 6, 16;
+    avx512_chunks_7_0: Platform::AVX512, 7, 0;
+    avx512_chunks_7_1: Platform::AVX512, 7, 1;
+    avx512_chunks_7_2: Platform::AVX512, 7, 2;
+    avx512_chunks_7_3: Platform::AVX512, 7, 3;
+    avx512_chunks_7_4: Platform::AVX512, 7, 4;
+    avx512_chunks_7_5: Platform::AVX512, 7, 5;
+    avx512_chunks_7_6: Platform::AVX512, 7, 6;
+    avx512_chunks_7_9: Platform::AVX512, 7, 9;
+    avx512_chunks_7_10: Platform::AVX512, 7, 10;
+    avx512_chunks_7_13: Platform::AVX512, 7, 13;
+    avx512_chunks_7_14: Platform::AVX512, 7, 14;
+    avx512_chunks_7_16: Platform::AVX512, 7, 16;
+    avx512_chunks_8_0: Platform::AVX512, 8, 0;
+    avx512_chunks_8_1: Platform::AVX512, 8, 1;
+    avx512_chunks_8_2: Platform::AVX512, 8, 2;
+    avx512_chunks_8_3: Platform::AVX512, 8, 3;
+    avx512_chunks_8_4: Platform::AVX512, 8, 4;
+    avx512_chunks_8_5: Platform::AVX512, 8, 5;
+    avx512_chunks_8_6: Platform::AVX512, 8, 6;
+    avx512_chunks_8_9: Platform::AVX512, 8, 9;
+    avx512_chunks_8_10: Platform::AVX512, 8, 10;
+    avx512_chunks_8_13: Platform::AVX512, 8, 13;
+    avx512_chunks_8_14: Platform::AVX512, 8, 14;
+    avx512_chunks_8_16: Platform::AVX512, 8, 16;
+    avx512_chunks_9_0: Platform::AVX512, 9, 0;
+    avx512_chunks_9_1: Platform::AVX512, 9, 1;
+    avx512_chunks_9_2: Platform::AVX512, 9, 2;
+    avx512_chunks_9_3: Platform::AVX512, 9, 3;
+    avx512_chunks_9_4: Platform::AVX512, 9, 4;
+    avx512_chunks_9_5: Platform::AVX512, 9, 5;
+    avx512_chunks_9_6: Platform::AVX512, 9, 6;
+    avx512_chunks_9_9: Platform::AVX512, 9, 9;
+    avx512_chunks_9_10: Platform::AVX512, 9, 10;
+    avx512_chunks_9_13: Platform::AVX512, 9, 13;
+    avx512_chunks_9_14: Platform::AVX512, 9, 14;
+    avx512_chunks_9_16: Platform::AVX512, 9, 16;
+    avx512_chunks_15_0: Platform::AVX512, 15, 0;
+    avx512_chunks_15_1: Platform::AVX512, 15, 1;
+    avx512_chunks_15_2: Platform::AVX512, 15, 2;
+    avx512_chunks_15_3: Platform::AVX512, 15, 3;
+    avx512_chunks_15_4: Platform::AVX512, 15, 4;
+    avx512_chunks_15_5: Platform::AVX512, 15, 5;
+    avx512_chunks_15_6: Platform::AVX512, 15, 6;
+    avx512_chunks_15_9: Platform::AVX512, 15, 9;
+    avx512_chunks_15_10: Platform::AVX512, 15, 10;
+    avx512_chunks_15_13: Platform::AVX512, 15, 13;
+    avx512_chunks_15_14: Platform::AVX512, 15, 14;
+    avx512_chunks_15_16: Platform::AVX512, 15, 16;
+    avx512_chunks_16_0: Platform::AVX512, 16, 0;
+    avx512_chunks_16_1: Platform::AVX512, 16, 1;
+    avx512_chunks_16_2: Platform::AVX512, 16, 2;
+    avx512_chunks_16_3: Platform::AVX512, 16, 3;
+    avx512_chunks_16_4: Platform::AVX512, 16, 4;
+    avx512_chunks_16_5: Platform::AVX512, 16, 5;
+    avx512_chunks_16_6: Platform::AVX512, 16, 6;
+    avx512_chunks_16_9: Platform::AVX512, 16, 9;
+    avx512_chunks_16_10: Platform::AVX512, 16, 10;
+    avx512_chunks_16_13: Platform::AVX512, 16, 13;
+    avx512_chunks_16_14: Platform::AVX512, 16, 14;
+    avx512_chunks_16_16: Platform::AVX512, 16, 16;
+    avx512_chunks_17_0: Platform::AVX512, 17, 0;
+    avx512_chunks_17_1: Platform::AVX512, 17, 1;
+    avx512_chunks_17_2: Platform::AVX512, 17, 2;
+    avx512_chunks_17_3: Platform::AVX512, 17, 3;
+    avx512_chunks_17_4: Platform::AVX512, 17, 4;
+    avx512_chunks_17_5: Platform::AVX512, 17, 5;
+    avx512_chunks_17_6: Platform::AVX512, 17, 6;
+    avx512_chunks_17_9: Platform::AVX512, 17, 9;
+    avx512_chunks_17_10: Platform::AVX512, 17, 10;
+    avx512_chunks_17_13: Platform::AVX512, 17, 13;
+    avx512_chunks_17_14: Platform::AVX512, 17, 14;
+    avx512_chunks_17_16: Platform::AVX512, 17, 16;
+    avx512_chunks_31_0: Platform::AVX512, 31, 0;
+    avx512_chunks_31_1: Platform::AVX512, 31, 1;
+    avx512_chunks_31_2: Platform::AVX512, 31, 2;
+    avx512_chunks_31_3: Platform::AVX512, 31, 3;
+    avx512_chunks_31_4: Platform::AVX512, 31, 4;
+    avx512_chunks_31_5: Platform::AVX512, 31, 5;
+    avx512_chunks_31_6: Platform::AVX512, 31, 6;
+    avx512_chunks_31_9: Platform::AVX512, 31, 9;
+    avx512_chunks_31_10: Platform::AVX512, 31, 10;
+    avx512_chunks_31_13: Platform::AVX512, 31, 13;
+    avx512_chunks_31_14: Platform::AVX512, 31, 14;
+    avx512_chunks_31_16: Platform::AVX512, 31, 16;
+    avx512_chunks_32_0: Platform::AVX512, 32, 0;
 }
