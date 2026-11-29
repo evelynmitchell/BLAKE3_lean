@@ -531,3 +531,15 @@ x86_harness! {
         chunks_at(Platform::AVX512, 8);
     }
 }
+
+x86_harness! {
+    fn avx512_chunks_8_single() {
+        static INPUT: [u8; 8 * CHUNK_LEN] = [0u8; 8 * CHUNK_LEN];
+        let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform: Platform::AVX512 };
+        let counter: u64 = kani::any();
+        kani::assume(counter <= 1 << 54);
+        let mut out = [[0u8; OUT_LEN]; 32];
+        let n = crate::tree::Kernels::chunks(&k, &INPUT[..], counter, &mut out);
+        assert_eq!(n, 8);
+    }
+}
