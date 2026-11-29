@@ -35,6 +35,7 @@ crate, at a pinned version, and no network use but those downloads.
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -45,6 +46,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import blake3_ref  # noqa: E402
+import timings  # noqa: E402
 
 VERSION = "0.68.0"
 BUNDLE = f"kani-{VERSION}-x86_64-unknown-linux-gnu.tar.gz"
@@ -109,6 +111,18 @@ def kani(env, tree, harness=None):
     return r.returncode == 0, r.stdout + r.stderr
 
 
+def harness_times(out):
+    """Each harness's verification time and verdict from Kani's output:
+    [(name, seconds, passed)], in the order Kani checked them."""
+    found = []
+    for block in re.split(r"^Checking harness ", out, flags=re.M)[1:]:
+        name = block.split("...", 1)[0].strip()
+        seconds = re.search(r"^Verification Time: ([0-9.]+)s", block, re.M)
+        if seconds:
+            found.append((name, float(seconds.group(1)), "VERIFICATION:- SUCCESSFUL" in block))
+    return found
+
+
 def copy_tree(to):
     """The repository's tracked files and its lockfile, as the working tree has them, into `to`."""
     files = subprocess.run(["git", "-C", ROOT, "ls-files", "-z"], capture_output=True, check=True).stdout.split(b"\0")
@@ -133,6 +147,11 @@ def main():
     passed, out = kani(env, ROOT)
     summary = [line for line in out.splitlines() if line.startswith("Complete - ")]
     print("check.py: harnesses:", summary[-1] if summary else "no summary")
+    # Each harness's own time, kept and compared as every check's is
+    # (tools/timings.py): a harness that slows is said, not hidden in the total.
+    for name, seconds, ok in harness_times(out):
+        usual, slower = timings.record("kani:" + name.removeprefix("kani_proofs::"), seconds, ok)
+        print(timings.verdict("kani:" + name.removeprefix("kani_proofs::"), seconds, usual, slower))
     failed = 0 if passed else 1
     if not passed:
         print(out[-4000:], file=sys.stderr)
