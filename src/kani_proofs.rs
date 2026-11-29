@@ -116,7 +116,10 @@ unsafe extern "C" fn xof_many(cv: *const u32, block: *const u8, _block_len: u8, 
     unsafe {
         reads(cv.cast(), 32);
         reads(block, BLOCK_LEN);
-        writes(out, blocks * BLOCK_LEN);
+        for i in 0..blocks {
+            // Sound: a stub's write, which Kani checks is in bounds.
+            out.add(i * BLOCK_LEN).cast::<[u8; BLOCK_LEN]>().write_unaligned(kani::any());
+        }
     }
 }
 
@@ -178,9 +181,9 @@ x86_harness! {
     }
 }
 
-/// Platform::hash_many on each platform, up to `MAX` inputs of `N` bytes,
+/// Platform::hash_many on `platform`, up to `MAX` inputs of `N` bytes,
 /// any counter, flags and increment its own precondition admits.
-fn dispatch<const N: usize, const MAX: usize>() {
+fn dispatch<const N: usize, const MAX: usize>(platform: Platform) {
     let data = [[0u8; N]; MAX];
     let n: usize = kani::any();
     kani::assume(n <= MAX);
@@ -189,38 +192,63 @@ fn dispatch<const N: usize, const MAX: usize>() {
     // The dispatch's own precondition, which its callers' harnesses meet.
     kani::assume(!increment.yes() || N == CHUNK_LEN);
     let mut out = [[0u8; OUT_LEN]; MAX];
-    any_platform().hash_many(&inputs[..n], IV, kani::any(), increment, kani::any(), kani::any(), kani::any(), out[..n].as_flattened_mut());
+    platform.hash_many(&inputs[..n], IV, kani::any(), increment, kani::any(), kani::any(), kani::any(), out[..n].as_flattened_mut());
 }
 
+// Each platform's bound is the smallest count past every branch on count
+// it has: two groups and one more on SSE4.1 (4 lanes) and AVX2 (8); on
+// AVX-512, the wide kernels' 32 and one more. Block counts 1, 15 and 16:
+// a block, the most below a chunk, and a whole chunk (incrementing).
+macro_rules! dispatch_harnesses {
+    ($($name:ident: $platform:expr, $n:expr, $max:expr;)*) => {
+        $(x86_harness! {
+            fn $name() {
+                dispatch::<{ $n }, { $max }>($platform);
+            }
+        })*
+    };
+}
+
+dispatch_harnesses! {
+    sse41_one_block: Platform::SSE41, BLOCK_LEN, 9;
+    sse41_fifteen_blocks: Platform::SSE41, 15 * BLOCK_LEN, 9;
+    sse41_whole_chunks: Platform::SSE41, CHUNK_LEN, 9;
+    avx2_one_block: Platform::AVX2, BLOCK_LEN, 17;
+    avx2_fifteen_blocks: Platform::AVX2, 15 * BLOCK_LEN, 17;
+    avx2_whole_chunks: Platform::AVX2, CHUNK_LEN, 17;
+    avx512_one_block: Platform::AVX512, BLOCK_LEN, 33;
+    avx512_fifteen_blocks: Platform::AVX512, 15 * BLOCK_LEN, 33;
+    avx512_whole_chunks: Platform::AVX512, CHUNK_LEN, 33;
+}
+
+/// Platform::xof_many on `platform`, up to `MAX` blocks.
+fn extended<const MAX: usize>(platform: Platform) {
+    let mut out = [[0u8; BLOCK_LEN]; MAX];
+    let blocks: usize = kani::any();
+    kani::assume(blocks <= MAX);
+    // Its caller's counter (OutputReader::fill): a byte position over 64,
+    // so at most 2^58, and the output asserted to fit before 2^64 bytes.
+    let counter: u64 = kani::any();
+    kani::assume(counter <= u64::MAX / BLOCK_LEN as u64);
+    platform.xof_many(IV, &[0u8; BLOCK_LEN], kani::any(), counter, kani::any(), out[..blocks].as_flattened_mut());
+}
+
+// SSE4.1 and AVX2 compress one block at a time: three blocks are every
+// shape. AVX-512 calls its kernel for up to 32: one more needs a second call.
 x86_harness! {
-    /// One block, up to 33 inputs: past two groups of the widest kernel
-    /// and past the wide kernels' 32 (the shapes that branch on count).
-    fn dispatch_one_block() {
-        dispatch::<BLOCK_LEN, 33>();
+    fn sse41_extended_output() {
+        extended::<3>(Platform::SSE41);
     }
 }
 
 x86_harness! {
-    /// Whole chunks, up to 33 inputs: incrementing, and the wide kernels' 32.
-    fn dispatch_whole_chunks() {
-        dispatch::<CHUNK_LEN, 33>();
+    fn avx2_extended_output() {
+        extended::<3>(Platform::AVX2);
     }
 }
 
 x86_harness! {
-    /// Fifteen blocks, the largest block count below a chunk.
-    fn dispatch_fifteen_blocks() {
-        dispatch::<{ 15 * BLOCK_LEN }, 17>();
-    }
-}
-
-x86_harness! {
-    /// Extended output of up to 65 blocks on each platform: past two
-    /// calls of the AVX-512 kernel's 32.
-    fn extended_output() {
-        let mut out = [0u8; 65 * BLOCK_LEN];
-        let blocks: usize = kani::any();
-        kani::assume(blocks <= 65);
-        any_platform().xof_many(IV, &[0u8; BLOCK_LEN], kani::any(), kani::any(), kani::any(), &mut out[..blocks * BLOCK_LEN]);
+    fn avx512_extended_output() {
+        extended::<33>(Platform::AVX512);
     }
 }
