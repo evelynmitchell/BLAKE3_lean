@@ -229,6 +229,8 @@ extern crate std;
 mod lifecycle_counts;
 #[cfg(all(test, feature = "std"))]
 mod contract_tests;
+#[cfg(kani)]
+mod kani_proofs;
 #[cfg(test)]
 mod test;
 #[cfg(test)]
