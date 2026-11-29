@@ -7,7 +7,7 @@ input, key, counter, and flags value under its harness's contract.
 Commands:
 
     python3 tools/verify/prove_hybrid.py [KERNEL...]   # c/blake3_neon_hybrid_aarch64.S: c1, k1-k10, p2-p9, q1-q9, l2-l9, kn, pn, x1, x4, x8 (723 cases, about 15 minutes on 4 CPUs)
-    python3 tools/verify/prove_sme2.py [KERNEL...]     # c/blake3_sme2_aarch64.S: chunks, chunks_at, messages, parents, xof, and the chunk and parent kernels at every group count (37 cases, minutes); c/blake3_sme2_hybrid_aarch64.S: chunks_x2 (2 cases, 2 min)
+    python3 tools/verify/prove_sme2.py [KERNEL...]     # c/blake3_sme2_aarch64.S: chunks, chunks_at, messages (one group at every length and stored count), parents, xof, and the chunk and parent kernels at every group count (277 cases, minutes); c/blake3_sme2_hybrid_aarch64.S: chunks_x2 (2 cases, 2 min)
     python3 tools/verify/prove_sme2.py xof_every messages_every x2_every  # the other kernels at every group count (x2_every about 12 minutes)
     python3 tools/verify/lean/emit.py                   # the definition, from the Lean specification, and the tree algorithms' proofs (Algorithms.lean) (needs Lean)
     (cd tools/verify/lean && lake build vectors && .lake/build/bin/vectors ../../../test_vectors/lean_vectors.json)  # the specification's own vectors, which the Rust tests read (needs Lean; seconds)
@@ -19,9 +19,10 @@ Commands:
     python3 -m unittest discover -s tools/verify -p 'test_*.py'  # proof helpers and fail-stop worker controls
     python3 tools/verify/isla_check.py                  # the NEON and integer models against Arm's specification (needs Isla)
     python3 tools/verify/prove_x86.py [CASE...]         # the x86-64 kernels: compressions, hash_many at fixed counts, xof_many, the chunk root, the partial pass and the wide kernels (390 cases; --representative: 203 of them)
+    python3 tools/contracts.py                          # each proof's contract, clause by clause, beside the wrapper check that enforces it and the test that sees it fail
     python3 tools/verify/prove_x86_loop.py              # hash_many at every input count, by induction (51 cases)
-    python3 tools/verify/prove_counter_aarch64.py       # the SME2 and NEON counter kernels: 0 to 3 groups, and every group count at every counter word by induction (about 20 minutes on 4 CPUs)
-    python3 tools/verify/prove_counter_x86.py           # the AVX-512 and AVX2 counter kernels, likewise (about 50 minutes on 4 CPUs)
+    python3 tools/verify/prove_counter_aarch64.py       # the SME2 and NEON counter kernels: 0 to 3 groups, one group at every counter word, and every group count at every counter word by induction (about 8 minutes on 4 CPUs)
+    python3 tools/verify/prove_counter_x86.py           # the AVX-512 and AVX2 counter kernels, likewise (about 11 minutes on 4 CPUs)
     python3 tools/verify/prove_packed_aarch64.py        # the SME2 and NEON packed kernels (16, 32, 48 bytes): 0 to 2 groups, and every group count by induction (about 7 minutes)
     python3 tools/verify/prove_packed_x86.py            # the AVX-512 and AVX2 packed kernels, likewise (about 8 minutes)
     python3 tools/verify/prove_output.py                # 16 independent CV/root outputs; four fault controls

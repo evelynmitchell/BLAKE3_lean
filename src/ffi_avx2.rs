@@ -1,4 +1,4 @@
-use crate::{BLOCK_LEN, CVWords, IncrementCounter, OUT_LEN};
+use crate::{BLOCK_LEN, CHUNK_LEN, CVWords, IncrementCounter, OUT_LEN};
 
 // Note that there is no AVX2 implementation of compress_in_place or
 // compress_xof.
@@ -14,7 +14,12 @@ pub unsafe fn hash_many<const N: usize>(
     flags_end: u8,
     out: &mut [u8],
 ) {
-    const { assert!(N > 0 && N % BLOCK_LEN == 0, "hash_many inputs are whole blocks") };
+    // The proofs cover 1 to 16 blocks (prove_x86.py, prove_x86_loop.py; #45).
+    const { assert!(N > 0 && N <= CHUNK_LEN && N % BLOCK_LEN == 0, "hash_many inputs are 1 to 16 whole blocks") };
+    assert!(
+        !increment_counter.yes() || crate::proved_increment(N / BLOCK_LEN, inputs.len(), 8),
+        "incrementing counters outside the proofs"
+    );
     // Sound: caller verified AVX2 support; `inputs` holds valid `N`-byte pointers and `out` is checked below to hold `inputs.len() * OUT_LEN` bytes.
     unsafe {
         // The Rust hash_many implementations do bounds checking on the `out`

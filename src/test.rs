@@ -685,6 +685,9 @@ fn test_pair_hash_many_blocks_every_platform() {
         let blocks = N / crate::BLOCK_LEN;
         for count in 1..=5usize {
             for increment in [false, true] {
+                if increment && !crate::proved_increment(blocks, count, 8) {
+                    continue; // outside the proofs: the assembly's wrappers stop it (#45)
+                }
                 let inputs: Vec<&[u8; N]> = (0..count).map(|i| input[i * 61..][..N].try_into().unwrap()).collect();
                 let ptrs: Vec<*const u8> = inputs.iter().map(|x| x.as_ptr()).collect();
                 let mut first: Option<Vec<u8>> = None;
@@ -718,7 +721,7 @@ fn test_pair_hash_many_blocks_every_platform() {
     case::<{ 2 * crate::BLOCK_LEN }>(&mut golden, &input);
     case::<{ 3 * crate::BLOCK_LEN }>(&mut golden, &input);
     case::<{ crate::CHUNK_LEN }>(&mut golden, &input);
-    golden.check(0xad2b2ab90bb1e3b5);
+    golden.check(0x15ca74c29babe4ed); // incrementing only where proved (#45)
 }
 
 #[test]

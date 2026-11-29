@@ -95,6 +95,17 @@ pub(crate) unsafe fn hash_many_blocks(
     out: &mut [u8],
 ) {
     assert!(inputs.len() <= out.len() / OUT_LEN && (1..=CHUNK_LEN / BLOCK_LEN).contains(&blocks));
+    // Incrementing counters only where the assembly is proved for them (#45).
+    let width = match platform {
+        #[cfg(blake3_avx512_ffi)]
+        Platform::AVX512 => 16,
+        _ => 8,
+    };
+    assert!(
+        !increment || !takes_platform(platform) || crate::proved_increment(blocks, inputs.len(), width),
+        "incrementing counters at {blocks} blocks and {} inputs: outside the proofs",
+        inputs.len()
+    );
     #[cfg(all(test, feature = "std"))]
     let _ = BLOCKS_CALLS.try_with(|c| c.borrow_mut().push((blocks, inputs.len())));
     #[cfg(all(test, feature = "std"))]

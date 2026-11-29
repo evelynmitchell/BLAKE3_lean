@@ -68,6 +68,7 @@ CHECKS = [
     check("proof_helpers", "Machine-code proofs (Z3)", "python3 -m unittest discover -s tools/verify -p 'test_*.py'",
           ["py:z3"]),
     check("unsafe_reasons", "unsafe Rust", "python3 tools/unsafe_reasons.py"),
+    check("contracts", "Machine-code proofs (Z3)", "python3 tools/contracts.py"),
     check("core_tests", "Rust tests", "cargo nextest run --release --lib --tests", [NEXTEST]),
     check("threads_tests", "Rust tests", "cargo nextest run --release", [NEXTEST], cwd="threads"),
     check("test_vectors", "Rust tests", "cargo nextest run --release --manifest-path test_vectors/Cargo.toml", [NEXTEST]),

@@ -16,6 +16,7 @@ use crate::{CHUNK_END, CHUNK_START, CVWords, OUT_LEN, ROOT, platform::Platform};
 ///
 /// Requires `input.len() == len * outputs.len()`.
 pub(crate) fn hash_packed_groups(input: &[u8], len: usize, key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform) -> usize {
+    assert!(matches!(len, 16 | 32 | 48) && Some(input.len()) == len.checked_mul(outputs.len()), "messages of 16, 32 or 48 bytes, each with its output");
     let root_flags = u32::from(flags | CHUNK_START | CHUNK_END | ROOT);
     let mut done = 0usize;
 
@@ -34,7 +35,7 @@ pub(crate) fn hash_packed_groups(input: &[u8], len: usize, key: &CVWords, flags:
             // `16 * groups` 32-byte slots. The kernel checks SVL == 16 via
             // `rdsvl` before touching ZA/streaming state and returns the live
             // SVL; only when it returns 16 were the outputs written.
-            let svl = unsafe { kernel(input.as_ptr(), key.as_ptr(), root_flags, outputs.as_mut_ptr().cast(), groups as u64) };
+            let svl = unsafe { kernel(input.as_ptr(), key.as_ptr(), root_flags, outputs.as_mut_ptr().cast(), crate::proved_groups(groups)) };
             if svl == 16 {
                 done += groups * 16;
             }
@@ -68,7 +69,7 @@ pub(crate) fn hash_packed_groups(input: &[u8], len: usize, key: &CVWords, flags:
             // bytes and `outputs[done..]` has at least `11 * groups` writable
             // 32-byte slots.
             unsafe {
-                kernel(input[done * len..].as_ptr(), groups as u64, key.as_ptr(), root_flags, outputs[done..].as_mut_ptr().cast());
+                kernel(input[done * len..].as_ptr(), crate::proved_groups(groups), key.as_ptr(), root_flags, outputs[done..].as_mut_ptr().cast());
             }
             done += groups * 11;
         }
@@ -89,7 +90,7 @@ pub(crate) fn hash_packed_groups(input: &[u8], len: usize, key: &CVWords, flags:
             // least `16 * groups * len` readable bytes and `outputs` holds at
             // least `16 * groups` writable 32-byte slots.
             unsafe {
-                kernel(input.as_ptr(), groups as u64, key.as_ptr(), root_flags, outputs.as_mut_ptr().cast());
+                kernel(input.as_ptr(), crate::proved_groups(groups), key.as_ptr(), root_flags, outputs.as_mut_ptr().cast());
             }
             done += groups * 16;
         }
@@ -125,7 +126,7 @@ pub(crate) fn hash_packed_groups(input: &[u8], len: usize, key: &CVWords, flags:
             // bytes and `outputs[done..]` holds at least `8 * groups` writable
             // 32-byte slots.
             unsafe {
-                kernel(input[done * len..].as_ptr(), groups as u64, key.as_ptr(), root_flags, outputs[done..].as_mut_ptr().cast());
+                kernel(input[done * len..].as_ptr(), crate::proved_groups(groups), key.as_ptr(), root_flags, outputs[done..].as_mut_ptr().cast());
             }
             done += groups * 8;
         }

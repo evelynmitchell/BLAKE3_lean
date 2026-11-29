@@ -180,13 +180,19 @@ def prove_every(obj, name, lanes, counter_word):
     return kinds
 
 
+# Groups 0, 1 at every counter word (the induction in prove_every starts
+# at two groups, so one group is proved here), 2 and 3 at boundary and
+# interior words.
+ONE_GROUP_EVERY_WORD = [(0, 0)] + [(w, 1) for w in range(16)] + [(0, 2), (12, 2), (15, 2), (12, 3)]
+
+
 def main():
     t0 = time.monotonic()
     sme2_obj = assemble("blake3_counter_sme2_aarch64.S", march="armv9-a+sme2")
     neon_obj = assemble("blake3_counter_neon_aarch64.S")
     cases = 0
 
-    for cw, groups in [(0, 0), (0, 1), (8, 1), (12, 1), (15, 1), (0, 2), (12, 2), (15, 2), (12, 3)]:
+    for cw, groups in ONE_GROUP_EVERY_WORD:
         tk = time.monotonic()
         steps = prove_kernel(sme2_obj, "blake3_servil_sme2_counter", 16, cw, groups, True)
         cases += 1
@@ -195,7 +201,7 @@ def main():
             f"({16 * groups:2d} symbolic lanes, {steps:5d} steps) in {time.monotonic() - tk:.2f}s"
         )
 
-    for cw, groups in [(0, 0), (0, 1), (8, 1), (12, 1), (15, 1), (0, 2), (12, 2), (15, 2), (12, 3)]:
+    for cw, groups in ONE_GROUP_EVERY_WORD:
         tk = time.monotonic()
         steps = prove_kernel(neon_obj, "blake3_servil_neon_p11_counter", 11, cw, groups, False)
         cases += 1

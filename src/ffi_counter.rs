@@ -83,7 +83,7 @@ fn hash_counter_groups(
             // `TPIDR2_EL0` reserved bytes before touching ZA/streaming state
             // and returns 16 only when all `16 * groups` digests were written.
             let svl =
-                unsafe { kernel(tmpl_words.as_ptr(), key.as_ptr(), base_and_word(start, counter_word), flags_and_len, out.as_mut_ptr().cast(), groups as u64) };
+                unsafe { kernel(tmpl_words.as_ptr(), key.as_ptr(), base_and_word(start, counter_word), flags_and_len, out.as_mut_ptr().cast(), crate::proved_groups(groups)) };
             if svl == 16 {
                 done += groups * 16;
             }
@@ -114,7 +114,7 @@ fn hash_counter_groups(
             // readable `u32` words, `counter_word < 16`, and `out[done..]`
             // holds at least `11 * groups` writable 32-byte slots.
             unsafe {
-                kernel(tmpl_words.as_ptr(), key.as_ptr(), base_and_word(cur, counter_word), flags_and_len, out[done..].as_mut_ptr().cast(), groups as u64);
+                kernel(tmpl_words.as_ptr(), key.as_ptr(), base_and_word(cur, counter_word), flags_and_len, out[done..].as_mut_ptr().cast(), crate::proved_groups(groups));
             }
             done += groups * 11;
         }
@@ -132,7 +132,7 @@ fn hash_counter_groups(
             // words, `counter_word < 16`, and `out` holds at least
             // `16 * groups` writable 32-byte slots.
             unsafe {
-                kernel(tmpl_words.as_ptr(), groups as u64, key.as_ptr(), base_and_word(start, counter_word), flags_and_len, out.as_mut_ptr().cast());
+                kernel(tmpl_words.as_ptr(), crate::proved_groups(groups), key.as_ptr(), base_and_word(start, counter_word), flags_and_len, out.as_mut_ptr().cast());
             }
             done += groups * 16;
         }
@@ -160,7 +160,7 @@ fn hash_counter_groups(
             // readable `u32` words, `counter_word < 16`, and `out[done..]`
             // holds at least `8 * groups` writable 32-byte slots.
             unsafe {
-                kernel(tmpl_words.as_ptr(), groups as u64, key.as_ptr(), base_and_word(cur, counter_word), flags_and_len, out[done..].as_mut_ptr().cast());
+                kernel(tmpl_words.as_ptr(), crate::proved_groups(groups), key.as_ptr(), base_and_word(cur, counter_word), flags_and_len, out[done..].as_mut_ptr().cast());
             }
             done += groups * 8;
         }

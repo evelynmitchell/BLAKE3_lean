@@ -43,19 +43,30 @@ unsafe extern "C" {
 /// flags of a whole one-chunk root (CHUNK_START, CHUNK_END and ROOT with
 /// the mode's). The caller checks `len <= BLOCK_LEN` for the batch.
 pub(crate) fn packed<'a>(block: &'a [u8; BLOCK_LEN], key: &'a [u32; 8], len: u8, flags: u8) -> Input<'a> {
-    Input { block, cv: key, len, flags: flags | CHUNK_START | CHUNK_END | ROOT }
+    Input::new(block, key, len, flags | CHUNK_START | CHUNK_END | ROOT)
 }
 
 /// Final block descriptor for a multi-block message inside chunk 0 whose
 /// preceding full blocks already compressed into `cv`.
 pub(crate) fn final_block<'a>(block: &'a [u8; BLOCK_LEN], cv: &'a [u32; 8], len: u8, flags: u8) -> Input<'a> {
-    Input { block, cv, len, flags: flags | CHUNK_END | ROOT }
+    Input::new(block, cv, len, flags | CHUNK_END | ROOT)
 }
 
 /// Arbitrary counter-zero final block descriptor (for variable-length items in
 /// `hash_each`, where `k == 0` includes `CHUNK_START` and `k > 0` does not).
 pub(crate) fn item_last<'a>(block: &'a [u8; BLOCK_LEN], cv: &'a [u32; 8], len: u8, flags: u8) -> Input<'a> {
-    Input { block, cv, len, flags }
+    Input::new(block, cv, len, flags)
+}
+
+impl<'a> Input<'a> {
+    /// A descriptor, its length a block at most: the output kernels are
+    /// proved for lanes of 0 to 64 bytes (prove_output.py, prove_output8.py;
+    /// #45).
+    #[inline(always)]
+    fn new(block: &'a [u8; BLOCK_LEN], cv: &'a [u32; 8], len: u8, flags: u8) -> Self {
+        assert!(usize::from(len) <= BLOCK_LEN, "a descriptor of {len} bytes: a block at most");
+        Input { block, cv, len, flags }
+    }
 }
 
 /// Padded lane count for a `<= 16`-item prefix bucket in `each::by_blocks_at_once`:
@@ -241,14 +252,11 @@ pub(crate) fn input(hasher: &Hasher) -> Option<Input<'_>> {
     let staged = hasher.staged_len();
     if staged == 0 {
         let (block, cv, len, flags) = c.output_parts();
-        return Some(Input { block, cv, len, flags: flags | ROOT });
+        return Some(Input::new(block, cv, len, flags | ROOT));
     }
     // Staged bytes behind a chunk state that holds none: the whole message.
-    (staged <= BLOCK_LEN && c.count() == 0).then(|| Input {
-        block: hasher.stage_first_block(),
-        cv: c.cv(),
-        len: staged.to_le_bytes()[0],
-        flags: hasher.domain().flags() | CHUNK_START | CHUNK_END | ROOT,
+    (staged <= BLOCK_LEN && c.count() == 0).then(|| {
+        Input::new(hasher.stage_first_block(), c.cv(), staged.to_le_bytes()[0], hasher.domain().flags() | CHUNK_START | CHUNK_END | ROOT)
     })
 }
 
@@ -329,12 +337,12 @@ fn held_groups_in<const N: usize>(hashers: &mut [Hasher], held: &[usize], platfo
         let input = |j: usize| {
             let h = &hashers[held[j / per_message]];
             let domain = h.domain();
-            Input {
-                block: level.as_flattened()[j * BLOCK_LEN..(j + 1) * BLOCK_LEN].try_into().unwrap(),
-                cv: domain.key(),
-                len: u8::try_from(BLOCK_LEN).unwrap(),
-                flags: domain.flags() | crate::PARENT,
-            }
+            Input::new(
+                level.as_flattened()[j * BLOCK_LEN..(j + 1) * BLOCK_LEN].try_into().unwrap(),
+                domain.key(),
+                u8::try_from(BLOCK_LEN).unwrap(),
+                domain.flags() | crate::PARENT,
+            )
         };
         let mut full = count / width * width;
         for base in (0..full).step_by(width) {
