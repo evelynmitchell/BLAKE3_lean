@@ -30,6 +30,40 @@ pub struct Params<const W: usize> {
     snap: [[u32; W]; 8],
 }
 
+/// The partial pass's stubs for the Kani harnesses (src/kani_proofs.rs),
+/// here for `Params`'s fields: the contract its proof takes (prove_x86.py
+/// `partial`): the partial chunk's last block 0 to 15 (`last` is 64 times
+/// it), every lane's message a whole chunk; then the values it writes, any
+/// Kani chooses.
+#[cfg(kani)]
+pub(crate) mod kani_stubs {
+    use super::Params;
+
+    unsafe fn partial<const W: usize>(params: *mut Params<W>) {
+        // Sound: the wrapper hands its own `Params`, valid for the call.
+        let p = unsafe { &mut *params };
+        assert!(p.last[0] % 64 == 0 && p.last[0] / 64 <= 15, "partial: the last block 0 to 15");
+        for &msg in &p.msg {
+            // Sound: a stub's reads, which Kani checks are in bounds.
+            let _ = unsafe { (msg.read_volatile(), msg.add(crate::CHUNK_LEN - 1).read_volatile()) };
+        }
+        p.h = kani::any();
+        p.snap = kani::any();
+    }
+
+    pub(crate) unsafe extern "C" fn partial4(params: *mut Params<4>) {
+        unsafe { partial(params) }
+    }
+
+    pub(crate) unsafe extern "C" fn partial8(params: *mut Params<8>) {
+        unsafe { partial(params) }
+    }
+
+    pub(crate) unsafe extern "C" fn partial16(params: *mut Params<16>) {
+        unsafe { partial(params) }
+    }
+}
+
 unsafe extern "C" {
     fn blake3_servil_partial_sse41(params: *mut Params<4>);
     fn blake3_servil_partial_avx2(params: *mut Params<8>);

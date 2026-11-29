@@ -155,6 +155,11 @@ macro_rules! x86_harness {
         #[kani::stub(crate::avx512_32::blake3_servil_avx512_p16, p16)]
         #[kani::stub(crate::chunk_root::ffi::blake3_servil_sse41_chunk_root, chunk_root)]
         #[kani::stub(crate::chunk_root::ffi::blake3_servil_avx512_chunk_root, chunk_root)]
+        #[kani::stub(crate::ffi_partial::blake3_servil_partial_sse41, crate::ffi_partial::kani_stubs::partial4)]
+        #[kani::stub(crate::ffi_partial::blake3_servil_partial_avx2, crate::ffi_partial::kani_stubs::partial8)]
+        #[kani::stub(crate::ffi_partial::blake3_servil_partial_avx512_4, crate::ffi_partial::kani_stubs::partial4)]
+        #[kani::stub(crate::ffi_partial::blake3_servil_partial_avx512_8, crate::ffi_partial::kani_stubs::partial8)]
+        #[kani::stub(crate::ffi_partial::blake3_servil_partial_avx512_16, crate::ffi_partial::kani_stubs::partial16)]
         $(#[$meta])*
         fn $name() $body
     };
@@ -299,6 +304,34 @@ x86_harness! {
     fn avx512_extended_output() {
         for blocks in [0, 1, 31, 32, 33] {
             extended_exactly(blocks);
+        }
+    }
+}
+
+/// tree::hash, the one-shot walk every whole-input hash takes, on
+/// `platform` at exactly `len` bytes of input.
+fn tree_at(platform: Platform, len: usize) {
+    let input = [0u8; TREE_MAX];
+    let k = crate::tree::PlatformKernels { key: IV, flags: kani::any(), platform };
+    let _ = crate::tree::hash(&k, &input[..len]);
+}
+
+// Every shape tree::hash and the chunk step take, by length: none, a byte,
+// a block and one more, a chunk and one more (the chunk root, then the
+// pair of a whole chunk and a partial one), two chunks and one more, the
+// partial pass's shapes, a whole SIMD degree of chunks and one more, and
+// past two degrees (the walk below the root's children). With a degree of
+// 4 on SSE4.1 and 8 on AVX2; AVX-512's 16 is at TREE_MAX.
+const TREE_MAX: usize = 33 * CHUNK_LEN + 1;
+const TREE_LENGTHS: [usize; 16] = [
+    0, 1, BLOCK_LEN, BLOCK_LEN + 1, CHUNK_LEN, CHUNK_LEN + 1, 2 * CHUNK_LEN, 2 * CHUNK_LEN + 1, 3 * CHUNK_LEN + 1,
+    4 * CHUNK_LEN, 4 * CHUNK_LEN + 1, 8 * CHUNK_LEN + 1, 9 * CHUNK_LEN + 1, 16 * CHUNK_LEN + 1, 17 * CHUNK_LEN + 1, TREE_MAX,
+];
+
+x86_harness! {
+    fn sse41_tree() {
+        for len in TREE_LENGTHS {
+            tree_at(Platform::SSE41, len);
         }
     }
 }
