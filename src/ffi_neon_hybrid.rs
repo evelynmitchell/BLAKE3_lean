@@ -672,7 +672,7 @@ pub fn sha3_detected() -> bool {
 /// The kernel uses only integer instructions. Unsafe because `blocks` must
 /// hold `count * 64` readable bytes and `count` must be in 1..=16.
 pub unsafe fn compress_blocks(cv: &mut CVWords, blocks: *const u8, count: usize, counter: u64, flags: u8, flags_start: u8) {
-    debug_assert!((1..=16).contains(&count));
+    assert!((1..=16).contains(&count), "c1 is proved for 1 to 16 blocks");
     let packed = flags as u64 | (flags_start as u64) << 8 | (BLOCK_LEN as u64) << 24;
     // The kernel reads the whole key in its prologue and stores the output
     // at its end, so `cv` serves as both: the output words land in place,
@@ -736,7 +736,7 @@ pub unsafe fn hash_chunk(
     flags_end: u8,
     out: &mut [u8; OUT_LEN],
 ) {
-    debug_assert!((1..=16).contains(&blocks));
+    assert!((1..=16).contains(&blocks), "c1 is proved for 1 to 16 blocks");
     debug_assert!(last_len as usize <= BLOCK_LEN);
     let packed = flags as u64 | (flags_start as u64) << 8 | (flags_end as u64) << 16 | (last_len as u64) << 24;
     // Sound: caller guarantees `(blocks - 1) * 64` readable bytes at `input` and `blocks` in 1..=16; `last`, `key`, and `out` are valid references.

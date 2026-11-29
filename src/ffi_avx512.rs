@@ -1,4 +1,4 @@
-use crate::{BLOCK_LEN, CVWords, IncrementCounter, OUT_LEN};
+use crate::{BLOCK_LEN, CHUNK_LEN, CVWords, IncrementCounter, OUT_LEN};
 
 // Unsafe because this may only be called on platforms supporting AVX-512.
 pub unsafe fn compress_in_place(cv: &mut CVWords, block: &[u8; BLOCK_LEN], block_len: u8, counter: u64, flags: u8) {
@@ -27,7 +27,12 @@ pub unsafe fn hash_many<const N: usize>(
     flags_end: u8,
     out: &mut [u8],
 ) {
-    const { assert!(N > 0 && N % BLOCK_LEN == 0, "hash_many inputs are whole blocks") };
+    // The proofs cover 1 to 16 blocks (prove_x86.py, prove_x86_loop.py; #45).
+    const { assert!(N > 0 && N <= CHUNK_LEN && N % BLOCK_LEN == 0, "hash_many inputs are 1 to 16 whole blocks") };
+    assert!(
+        !increment_counter.yes() || crate::proved_increment(N / BLOCK_LEN, inputs.len(), 16),
+        "incrementing counters outside the proofs"
+    );
     // Sound: caller verified AVX-512F+VL support; `inputs` holds valid `N`-byte pointers and `out` is checked below to hold `inputs.len() * OUT_LEN` bytes.
     unsafe {
         // The Rust hash_many implementations do bounds checking on the `out`
@@ -235,6 +240,9 @@ mod test {
         let wide = crate::platform::wide_avx512();
         for increment in [IncrementCounter::No, IncrementCounter::Yes] {
             for n in [0, 1, 15, 16, 17, 32, 33] {
+                if increment.yes() && !crate::proved_increment(1, n, 16) {
+                    continue; // outside the proofs: the wrapper stops it (test_increment_outside_the_proofs_stops)
+                }
                 let mut out = std::vec![0xa5u8; n * OUT_LEN + 1];
                 crate::RAN_ENTRIES.with(|r| r.borrow_mut().clear());
                 unsafe { hash_many(&inputs[..n], crate::IV, counter, increment, flags, 0, 0, &mut out) };

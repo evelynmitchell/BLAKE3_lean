@@ -137,7 +137,7 @@ pub unsafe fn hash_many<const N: usize>(
                 counter,
                 flags as u64 | (flags_start as u64) << 8 | (flags_end as u64) << 16,
                 out.as_mut_ptr(),
-                full_groups as u64,
+                crate::proved_groups(full_groups),
                 blocks as u64,
             )
         };
@@ -172,7 +172,7 @@ pub unsafe fn hash_many<const N: usize>(
                     buf[i * BLOCK_LEN..][..BLOCK_LEN].copy_from_slice(&input[..]);
                 }
                 // Sound: caller verified SME2 support; `buf` holds `groups * GROUP` contiguous 64-byte blocks and `out` has room for all groups.
-                let lanes = unsafe { kernel(buf.as_ptr(), key.as_ptr(), counter, packed_flags, out[group * GROUP * OUT_LEN..].as_mut_ptr(), groups as u64) };
+                let lanes = unsafe { kernel(buf.as_ptr(), key.as_ptr(), counter, packed_flags, out[group * GROUP * OUT_LEN..].as_mut_ptr(), crate::proved_groups(groups)) };
                 if !svl_ok(lanes) {
                     break;
                 }
@@ -182,7 +182,7 @@ pub unsafe fn hash_many<const N: usize>(
             done = group * GROUP;
         } else {
             // Sound: caller verified SME2 support; `inputs` holds `full_groups * GROUP` valid chunk pointers and `out` has matching room.
-            let lanes = unsafe { kernel(inputs.as_ptr() as *const u8, key.as_ptr(), counter, packed_flags, out.as_mut_ptr(), full_groups as u64) };
+            let lanes = unsafe { kernel(inputs.as_ptr() as *const u8, key.as_ptr(), counter, packed_flags, out.as_mut_ptr(), crate::proved_groups(full_groups)) };
             if svl_ok(lanes) {
                 crate::ran_kernel(kernel as *const ());
                 done = count;
@@ -250,7 +250,7 @@ pub unsafe fn hash_block_run(run: &[u8], key: &CVWords, flags: u8, out: &mut [u8
         // Sound: the kernel reads `full_groups * GROUP` blocks from the run's
         // first byte, through the run's own pointer, and writes as many values
         // from `out`'s first byte; the assertion above found both that long.
-        let lanes = unsafe { ffi::blake3_servil_sme2_hash16_parents_512(run.as_ptr(), key.as_ptr(), 0, flags as u32, out.as_mut_ptr(), full_groups as u64) };
+        let lanes = unsafe { ffi::blake3_servil_sme2_hash16_parents_512(run.as_ptr(), key.as_ptr(), 0, flags as u32, out.as_mut_ptr(), crate::proved_groups(full_groups)) };
         if svl_ok(lanes) {
             crate::ran_kernel(ffi::blake3_servil_sme2_hash16_parents_512 as *const ());
             done = full_groups * GROUP;
@@ -307,7 +307,7 @@ pub unsafe fn hash_messages<const N: usize>(lanes: &[&[u8; N]], key: &CVWords, f
             0,
             flags as u64 | (flags_start as u64) << 8 | (flags_end as u64) << 16 | stored << 24 | ((last_len % BLOCK_LEN) as u64) << 40,
             out.as_mut_ptr(),
-            (lanes.len() / GROUP) as u64,
+            crate::proved_groups(lanes.len() / GROUP),
             blocks as u64,
         )
     };
@@ -337,7 +337,7 @@ pub unsafe fn hash_groups_at(chunks: &[&[u8; CHUNK_LEN]], counters: &[u64], key:
             counters.as_ptr(),
             flags as u32 | (flags_start as u32) << 8 | (flags_end as u32) << 16,
             out.as_mut_ptr(),
-            counters.len() as u64,
+            crate::proved_groups(counters.len()),
         )
     };
     if svl_ok(lanes) {
@@ -437,7 +437,7 @@ pub unsafe fn hash_chunked_messages(lanes: &[*const u8; GROUP], len: usize, key:
             if nodes % 2 == 1 {
                 core::ptr::copy_nonoverlapping(cv(nodes - 1, 0), cv(parents, 0), GROUP * OUT_LEN);
             }
-            let n = ffi::blake3_servil_sme2_hash16_parents_512(pairs, key.as_ptr(), 0, (flags | PARENT) as u32, cvs, parents as u64);
+            let n = ffi::blake3_servil_sme2_hash16_parents_512(pairs, key.as_ptr(), 0, (flags | PARENT) as u32, cvs, crate::proved_groups(parents));
             if !svl_ok(n) {
                 return hash_chunked_messages_neon(lanes, len, key, flags, out);
             }
@@ -743,11 +743,11 @@ unsafe fn walk_in(
     let chunk_flags = flags as u32 | (crate::CHUNK_START as u32) << 8 | (crate::CHUNK_END as u32) << 16;
     let lane_groups = 8 * (n / 144);
     let plain_groups = (n - HYBRID_GROUP * lane_groups) / GROUP;
-    debug_assert_eq!(HYBRID_GROUP * lane_groups + GROUP * plain_groups, n);
+    assert_eq!(HYBRID_GROUP * lane_groups + GROUP * plain_groups, n, "the walk's groups cover its chunks");
     // Sound: caller verified SME2 support; `table`, `src`, `dst`, and `out` all satisfy `scratch_layout` bounds and non-overlap.
     unsafe {
         if lane_groups > 0 {
-            let lanes = ffi::blake3_servil_sme2x2_hash_chunks_512(table, key.as_ptr(), chunk_counter, chunk_flags, src, lane_groups as u64);
+            let lanes = ffi::blake3_servil_sme2x2_hash_chunks_512(table, key.as_ptr(), chunk_counter, chunk_flags, src, crate::proved_groups(lane_groups));
             if !svl_ok(lanes) {
                 return walk_in_neon(input, key, chunk_counter, flags, keep, out, n, base, scratch_len);
             }
@@ -760,7 +760,7 @@ unsafe fn walk_in(
             chunk_counter + done as u64,
             chunk_flags,
             src.add(done * OUT_LEN),
-            plain_groups as u64,
+            crate::proved_groups(plain_groups),
         );
         if !svl_ok(lanes) {
             return walk_in_neon(input, key, chunk_counter, flags, keep, out, n, base, scratch_len);
@@ -779,7 +779,7 @@ unsafe fn walk_in(
         while count > keep {
             let parents = count / 2;
             let groups = parents.div_ceil(GROUP);
-            let lanes = ffi::blake3_servil_sme2_hash16_parents_512(src, key.as_ptr(), 0, (flags | crate::PARENT) as u32, dst, groups as u64);
+            let lanes = ffi::blake3_servil_sme2_hash16_parents_512(src, key.as_ptr(), 0, (flags | crate::PARENT) as u32, dst, crate::proved_groups(groups));
             if !svl_ok(lanes) {
                 return walk_in_neon(input, key, chunk_counter, flags, keep, out, n, base, scratch_len);
             }
@@ -984,7 +984,7 @@ pub unsafe fn xof_many(cv: &CVWords, block: &[u8; crate::BLOCK_LEN], block_len: 
     // Sound: `out` holds `groups` groups of sixteen blocks, and the caller
     // found SME2.
     let lanes = unsafe {
-        ffi::blake3_servil_sme2_xof16_512(cv.as_ptr(), block.as_ptr(), counter, flags as u64 | (block_len as u64) << 8, out.as_mut_ptr(), groups as u64)
+        ffi::blake3_servil_sme2_xof16_512(cv.as_ptr(), block.as_ptr(), counter, flags as u64 | (block_len as u64) << 8, out.as_mut_ptr(), crate::proved_groups(groups))
     };
     if svl_ok(lanes) {
         crate::ran_kernel(ffi::blake3_servil_sme2_xof16_512 as *const ());

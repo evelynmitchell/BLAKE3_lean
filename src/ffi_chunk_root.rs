@@ -13,7 +13,7 @@ use core::mem::MaybeUninit;
 /// Requires SSE4.1, and AVX-512F and AVX-512VL with `avx512`.
 #[inline(always)]
 pub(crate) unsafe fn chunk_root(avx512: bool, input: &[u8], key: &CVWords, flags: u8) -> [u8; OUT_LEN] {
-    assert!(input.len() <= CHUNK_LEN, "one chunk or less");
+    assert!(input.len() <= CHUNK_LEN && flags & crate::CHUNK_START == 0, "one chunk or less, its flags without CHUNK_START");
     let blocks = input.len() / BLOCK_LEN;
     if blocks == 0 || input.len() % BLOCK_LEN != 0 {
         // Sound: caller verified SSE4.1 (and AVX-512 if `avx512`) and `input.len() <= CHUNK_LEN` above.
@@ -85,7 +85,8 @@ pub(crate) unsafe fn pad_block(dst: *mut u8, src: *const u8, n: usize) {
 /// Requires `platform`'s instructions.
 #[inline(always)]
 pub(crate) unsafe fn block_root(platform: crate::platform::Platform, block: &[u8; BLOCK_LEN], n: usize, key: &CVWords, flags: u8) -> [u8; OUT_LEN] {
-    debug_assert!(n <= BLOCK_LEN && block[n..].iter().all(|&b| b == 0), "a block zero-padded past its {n} bytes");
+    assert!(n <= BLOCK_LEN && flags & crate::CHUNK_START == 0, "a block or less, its flags without CHUNK_START");
+    debug_assert!(block[n..].iter().all(|&b| b == 0), "a block zero-padded past its {n} bytes");
     // Sound: no whole block before the last; `block` is 64 readable bytes.
     // The AVX-512 kernel where the platform is that; else the SSE4.1 one, which every x86-64 platform has.
     unsafe { call(matches!(platform, crate::platform::Platform::AVX512), &[], key, block.as_ptr(), flags as u64 | (n as u64) << 8) }

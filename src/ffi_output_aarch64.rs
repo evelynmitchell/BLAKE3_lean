@@ -22,6 +22,17 @@ const _: () = {
     assert!(core::mem::offset_of!(Input<'static>, flags) == 17);
 };
 
+impl<'a> Input<'a> {
+    /// A descriptor, its length a block at most, as BLAKE3's block length
+    /// is (`output8` is proved for a lane of any length,
+    /// prove_output_aarch64.py; the x86-64 kernels for 0 to 64 bytes).
+    #[inline(always)]
+    pub(crate) fn new(block: &'a [u8; BLOCK_LEN], cv: &'a [u32; 8], len: u8, flags: u8) -> Self {
+        assert!(usize::from(len) <= BLOCK_LEN, "a descriptor of {len} bytes: a block at most");
+        Input { block, cv, len, flags }
+    }
+}
+
 unsafe extern "C" {
     fn blake3_servil_neon_output8(inputs: *const Input<'_>, out: *mut u8, groups: u64);
 }
@@ -58,15 +69,11 @@ pub(crate) fn input(hasher: &Hasher) -> Option<Input<'_>> {
     let staged = hasher.staged_len();
     if staged == 0 {
         let (block, cv, len, flags) = c.output_parts();
-        return Some(Input { block, cv, len, flags: flags + ROOT });
+        return Some(Input::new(block, cv, len, flags + ROOT));
     }
     const WHOLE_ROOT_FLAGS: u8 = CHUNK_START + CHUNK_END + ROOT;
-    (staged <= BLOCK_LEN && c.count() == 0).then(|| Input {
-        block: hasher.stage_first_block(),
-        cv: c.cv(),
-        len: staged.to_le_bytes()[0],
-        flags: hasher.domain().flags() + WHOLE_ROOT_FLAGS,
-    })
+    (staged <= BLOCK_LEN && c.count() == 0)
+        .then(|| Input::new(hasher.stage_first_block(), c.cv(), staged.to_le_bytes()[0], hasher.domain().flags() + WHOLE_ROOT_FLAGS))
 }
 
 /// Hash all full 8-lane NEON groups of independent counter-zero compressions
@@ -78,6 +85,7 @@ pub(crate) fn input(hasher: &Hasher) -> Option<Input<'_>> {
 pub(crate) fn hash_groups_arm(inputs: &[Input<'_>], out: &mut [[u8; OUT_LEN]]) -> usize {
     assert_eq!(inputs.len(), out.len(), "one output per descriptor");
     let groups = inputs.len() / 8;
+    assert!(groups <= 16, "output8 is proved for up to 16 groups");
     if groups > 0 {
         crate::ran_kernel(blake3_servil_neon_output8 as *const ());
         // Sound: `blake3_neon` guarantees AArch64 NEON; `inputs` holds
@@ -188,12 +196,12 @@ fn held_groups_in<const S: usize, const MAX_PARENTS: usize>(hashers: &mut [Hashe
         for j in 0..count {
             let h = &hashers[held[j / per_message]];
             let domain = h.domain();
-            inputs.push(Input {
-                block: level.as_flattened()[j * BLOCK_LEN..(j + 1) * BLOCK_LEN].try_into().unwrap(),
-                cv: domain.key(),
-                len: u8::try_from(BLOCK_LEN).unwrap(),
-                flags: domain.flags() + crate::PARENT,
-            });
+            inputs.push(Input::new(
+                level.as_flattened()[j * BLOCK_LEN..(j + 1) * BLOCK_LEN].try_into().unwrap(),
+                domain.key(),
+                u8::try_from(BLOCK_LEN).unwrap(),
+                domain.flags() + crate::PARENT,
+            ));
         }
         let done = hash_groups_arm(inputs.as_slice(), &mut next[..count]);
         for j in done..count {
