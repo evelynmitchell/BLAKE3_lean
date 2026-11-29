@@ -196,9 +196,9 @@ fn dispatch<const N: usize, const MAX: usize>(platform: Platform) {
 }
 
 // Each platform's bound is the smallest count past every branch on count
-// it has: two groups and one more on SSE4.1 (4 lanes) and AVX2 (8); on
-// AVX-512, the wide kernels' 32 and one more. Block counts 1, 15 and 16:
-// a block, the most below a chunk, and a whole chunk (incrementing).
+// it has: two groups and one more on SSE4.1 (4 lanes) and AVX2 (8), any
+// count up to it. Block counts 1, 15 and 16: a block, the most below a
+// chunk, and a whole chunk (incrementing). AVX-512 below.
 macro_rules! dispatch_harnesses {
     ($($name:ident: $platform:expr, $n:expr, $max:expr;)*) => {
         $(x86_harness! {
@@ -216,9 +216,45 @@ dispatch_harnesses! {
     avx2_one_block: Platform::AVX2, BLOCK_LEN, 17;
     avx2_fifteen_blocks: Platform::AVX2, 15 * BLOCK_LEN, 17;
     avx2_whole_chunks: Platform::AVX2, CHUNK_LEN, 17;
-    avx512_one_block: Platform::AVX512, BLOCK_LEN, 33;
-    avx512_fifteen_blocks: Platform::AVX512, 15 * BLOCK_LEN, 33;
-    avx512_whole_chunks: Platform::AVX512, CHUNK_LEN, 33;
+}
+
+/// Platform::hash_many on AVX-512 at exactly `n` inputs of `N` bytes.
+fn dispatch_exactly<const N: usize>(n: usize) {
+    let data = [[0u8; N]; 33];
+    let inputs: [&[u8; N]; 33] = core::array::from_fn(|i| &data[i]);
+    let increment = if kani::any() { IncrementCounter::Yes } else { IncrementCounter::No };
+    kani::assume(!increment.yes() || N == CHUNK_LEN);
+    let mut out = [[0u8; OUT_LEN]; 33];
+    Platform::AVX512.hash_many(&inputs[..n], IV, kani::any(), increment, kani::any(), kani::any(), kani::any(), out[..n].as_flattened_mut());
+}
+
+// AVX-512's wrapper branches on the count by its wide kernels' 32 (whole
+// chunks) and 16 (parents), and the remainder for the older kernel: these
+// counts are every shape, each with any counter, flags, increment and CPU.
+const AVX512_COUNTS: [usize; 8] = [0, 1, 15, 16, 17, 31, 32, 33];
+
+x86_harness! {
+    fn avx512_one_block() {
+        for n in AVX512_COUNTS {
+            dispatch_exactly::<BLOCK_LEN>(n);
+        }
+    }
+}
+
+x86_harness! {
+    fn avx512_fifteen_blocks() {
+        for n in AVX512_COUNTS {
+            dispatch_exactly::<{ 15 * BLOCK_LEN }>(n);
+        }
+    }
+}
+
+x86_harness! {
+    fn avx512_whole_chunks() {
+        for n in AVX512_COUNTS {
+            dispatch_exactly::<CHUNK_LEN>(n);
+        }
+    }
 }
 
 /// Platform::xof_many on `platform`, up to `MAX` blocks.
@@ -247,8 +283,21 @@ x86_harness! {
     }
 }
 
+/// Platform::xof_many on AVX-512 at exactly `blocks` blocks.
+fn extended_exactly(blocks: usize) {
+    let mut out = [[0u8; BLOCK_LEN]; 33];
+    let counter: u64 = kani::any();
+    kani::assume(counter <= u64::MAX / BLOCK_LEN as u64);
+    Platform::AVX512.xof_many(IV, &[0u8; BLOCK_LEN], kani::any(), counter, kani::any(), out[..blocks].as_flattened_mut());
+}
+
+// AVX-512's wrapper branches on the count only by its kernel's 32 blocks
+// a call and the remainder: none, one, the most below a call, a call, and
+// one past it are every shape (each with any counter, flags and CPU).
 x86_harness! {
     fn avx512_extended_output() {
-        extended::<33>(Platform::AVX512);
+        for blocks in [0, 1, 31, 32, 33] {
+            extended_exactly(blocks);
+        }
     }
 }
