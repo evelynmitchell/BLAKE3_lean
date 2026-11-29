@@ -27,9 +27,9 @@ unsafe extern "C" fn hash_many_sse41(
 ) {
     assert!((1..=CHUNK_LEN / BLOCK_LEN).contains(&blocks), "hash_many_sse41: 1 to 16 blocks");
     assert!(!increment_counter || crate::proved_increment(blocks, num_inputs, 4), "hash_many_sse41: incrementing outside the proofs");
-    for i in 0..num_inputs * OUT_LEN {
+    for i in 0..num_inputs {
         // Sound: the wrapper checked that `out` holds `num_inputs` outputs.
-        unsafe { *out.add(i) = kani::any() };
+        unsafe { out.add(i * OUT_LEN).cast::<[u8; OUT_LEN]>().write_unaligned(kani::any()) };
     }
 }
 
@@ -50,6 +50,7 @@ fn dispatch<const N: usize>() {
 
 #[cfg(blake3_sse41_ffi)]
 #[kani::proof]
+#[kani::unwind(7)]
 #[kani::stub(crate::sse41::ffi::blake3_servil_hash_many_sse41, hash_many_sse41)]
 fn dispatch_sse41_one_block() {
     dispatch::<BLOCK_LEN>();
@@ -57,6 +58,7 @@ fn dispatch_sse41_one_block() {
 
 #[cfg(blake3_sse41_ffi)]
 #[kani::proof]
+#[kani::unwind(7)]
 #[kani::stub(crate::sse41::ffi::blake3_servil_hash_many_sse41, hash_many_sse41)]
 fn dispatch_sse41_whole_chunks() {
     dispatch::<CHUNK_LEN>();
