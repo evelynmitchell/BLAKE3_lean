@@ -1,65 +1,226 @@
 //! Kani harnesses (#46): no input within each harness's bound reaches an
 //! assembly kernel outside its proof's contract. Each kernel is replaced
 //! by a stub that asserts that contract, with the predicates its wrapper
-//! checks (`proved_increment`, `proved_groups`): each clause is written
-//! once. A stub writes nondeterministic outputs of the kernel's size, so
-//! what follows the call is explored for every value it could return.
-//! Run by `tools/verify/kani/check.py`.
+//! checks (`proved_increment`, `proved_groups`), so each clause is written
+//! once; reads the first and last byte of every region the kernel reads,
+//! so Kani checks each pointer reaches as far as the kernel would; and
+//! writes nondeterministic outputs over every byte it would write, so what
+//! follows the call is explored for every value it could return. The CPU's
+//! features are any Kani chooses (`x86_features`). Run by
+//! `tools/verify/kani/check.py`.
+
+#![allow(clippy::too_many_arguments)]
 
 use crate::platform::Platform;
-use crate::{BLOCK_LEN, CHUNK_LEN, IV, IncrementCounter, OUT_LEN};
+use crate::{BLOCK_LEN, CHUNK_LEN, CHUNK_START, IV, IncrementCounter, OUT_LEN};
 
-/// SSE4.1 `hash_many`'s contract (prove_x86.py, prove_x86_loop.py): 1 to
-/// 16 blocks, incrementing counters in the proved shapes; then each
-/// output written.
-#[cfg(blake3_sse41_ffi)]
-unsafe extern "C" fn hash_many_sse41(
-    _inputs: *const *const u8,
-    num_inputs: usize,
-    blocks: usize,
-    _key: *const u32,
-    _counter: u64,
-    increment_counter: bool,
-    _flags: u8,
-    _flags_start: u8,
-    _flags_end: u8,
-    out: *mut u8,
-) {
-    assert!((1..=CHUNK_LEN / BLOCK_LEN).contains(&blocks), "hash_many_sse41: 1 to 16 blocks");
-    assert!(!increment_counter || crate::proved_increment(blocks, num_inputs, 4), "hash_many_sse41: incrementing outside the proofs");
-    for i in 0..num_inputs {
-        // Sound: the wrapper checked that `out` holds `num_inputs` outputs.
-        unsafe { out.add(i * OUT_LEN).cast::<[u8; OUT_LEN]>().write_unaligned(kani::any()) };
+/// Kani checks that `p` reaches `len` bytes (one object holds them: its
+/// first and last byte are in bounds).
+unsafe fn reads(p: *const u8, len: usize) {
+    if len > 0 {
+        // Sound: a stub's read, which Kani checks is in bounds.
+        let _ = unsafe { (p.read_volatile(), p.add(len - 1).read_volatile()) };
     }
 }
 
-/// Platform::hash_many on SSE4.1, for up to five inputs of `N` bytes, any
-/// counter, flags and increment its own precondition admits.
-#[cfg(blake3_sse41_ffi)]
-fn dispatch<const N: usize>() {
-    let data = [[0u8; N]; 5];
+/// Nondeterministic bytes over `len` bytes at `p`, a 32-byte output at a time.
+unsafe fn writes(p: *mut u8, len: usize) {
+    assert!(len % OUT_LEN == 0);
+    for i in 0..len / OUT_LEN {
+        // Sound: a stub's write, which Kani checks is in bounds.
+        unsafe { p.add(i * OUT_LEN).cast::<[u8; OUT_LEN]>().write_unaligned(kani::any()) };
+    }
+}
+
+/// Any CPU: every feature byte but 0 (which means not yet read).
+fn x86_features() -> u8 {
+    let features: u8 = kani::any();
+    kani::assume(features != 0);
+    features
+}
+
+/// One compression (prove_x86.py `compress`): any length, counter and flags.
+unsafe extern "C" fn compress_in_place(cv: *mut u32, block: *const u8, _block_len: u8, _counter: u64, _flags: u8) {
+    unsafe {
+        reads(block, BLOCK_LEN);
+        cv.cast::<[u32; 8]>().write_unaligned(kani::any());
+    }
+}
+
+/// One compression's 64-byte output (prove_x86.py `xof`).
+unsafe extern "C" fn compress_xof(cv: *const u32, block: *const u8, _block_len: u8, _counter: u64, _flags: u8, out: *mut u8) {
+    unsafe {
+        reads(cv.cast(), 32);
+        reads(block, BLOCK_LEN);
+        writes(out, 2 * OUT_LEN);
+    }
+}
+
+/// `hash_many` (prove_x86.py, prove_x86_loop.py) on a kernel `width` lanes
+/// wide: 1 to 16 blocks, incrementing counters in the proved shapes, each
+/// input `blocks` blocks long.
+unsafe fn hash_many(width: usize, inputs: *const *const u8, n: usize, blocks: usize, increment: bool, out: *mut u8) {
+    assert!((1..=CHUNK_LEN / BLOCK_LEN).contains(&blocks), "hash_many: 1 to 16 blocks");
+    assert!(!increment || crate::proved_increment(blocks, n, width), "hash_many: incrementing outside the proofs");
+    for i in 0..n {
+        unsafe { reads(*inputs.add(i), blocks * BLOCK_LEN) };
+    }
+    unsafe { writes(out, n * OUT_LEN) };
+}
+
+unsafe extern "C" fn hash_many_sse41(
+    inputs: *const *const u8, n: usize, blocks: usize, _key: *const u32, _counter: u64, increment: bool, _flags: u8, _start: u8,
+    _end: u8, out: *mut u8,
+) {
+    unsafe { hash_many(4, inputs, n, blocks, increment, out) }
+}
+
+unsafe extern "C" fn hash_many_avx2(
+    inputs: *const *const u8, n: usize, blocks: usize, _key: *const u32, _counter: u64, increment: bool, _flags: u8, _start: u8,
+    _end: u8, out: *mut u8,
+) {
+    unsafe { hash_many(8, inputs, n, blocks, increment, out) }
+}
+
+unsafe extern "C" fn hash_many_avx512(
+    inputs: *const *const u8, n: usize, blocks: usize, _key: *const u32, _counter: u64, increment: bool, _flags: u8, _start: u8,
+    _end: u8, out: *mut u8,
+) {
+    unsafe { hash_many(16, inputs, n, blocks, increment, out) }
+}
+
+/// The wide kernels (prove_x86.py `wide`): `n` inputs of 1 to 16 blocks.
+unsafe fn wide(n: usize, inputs: *const *const u8, blocks: u64, out: *mut u8) {
+    assert!((1..=16).contains(&blocks), "wide kernel: 1 to 16 blocks");
+    for i in 0..n {
+        unsafe { reads(*inputs.add(i), blocks as usize * BLOCK_LEN) };
+    }
+    unsafe { writes(out, n * OUT_LEN) };
+}
+
+unsafe extern "C" fn k32(inputs: *const *const u8, blocks: u64, _key: *const u32, _counter: u64, _flags: u64, out: *mut u8) {
+    unsafe { wide(32, inputs, blocks, out) }
+}
+
+unsafe extern "C" fn p32(inputs: *const *const u8, blocks: u64, _key: *const u32, _counter: u64, _flags: u64, out: *mut u8) {
+    unsafe { wide(32, inputs, blocks, out) }
+}
+
+unsafe extern "C" fn p16(inputs: *const *const u8, blocks: u64, _key: *const u32, _counter: u64, _flags: u64, out: *mut u8) {
+    unsafe { wide(16, inputs, blocks, out) }
+}
+
+/// AVX-512 `xof_many` (prove_x86.py `xof_many`): 1 to 32 blocks.
+unsafe extern "C" fn xof_many(cv: *const u32, block: *const u8, _block_len: u8, _counter: u64, _flags: u8, out: *mut u8, blocks: usize) {
+    assert!((1..=32).contains(&blocks), "xof_many: 1 to 32 blocks");
+    unsafe {
+        reads(cv.cast(), 32);
+        reads(block, BLOCK_LEN);
+        writes(out, blocks * BLOCK_LEN);
+    }
+}
+
+/// The chunk root (prove_x86.py `chunk_root`): `whole` 0 to 15 blocks
+/// before the last, no CHUNK_START in the flags (`flags & 0xFE`).
+unsafe extern "C" fn chunk_root(input: *const u8, _key: *const u32, last: *const u8, packed: u64, out: *mut u8) {
+    let whole = (packed >> 16) as usize;
+    assert!(whole <= 15, "chunk_root: 0 to 15 whole blocks before the last");
+    assert!(packed as u8 & CHUNK_START == 0, "chunk_root: no CHUNK_START in the flags");
+    unsafe {
+        reads(input, whole * BLOCK_LEN);
+        reads(last, BLOCK_LEN);
+        writes(out, OUT_LEN);
+    }
+}
+
+/// Every x86-64 kernel `Platform` reaches, and the CPU's features.
+macro_rules! x86_harness {
+    ($(#[$meta:meta])* fn $name:ident() $body:block) => {
+        #[kani::proof]
+        #[kani::unwind(34)]
+        #[kani::stub(crate::platform::x86_features, x86_features)]
+        #[kani::stub(crate::sse41::ffi::blake3_servil_compress_in_place_sse41, compress_in_place)]
+        #[kani::stub(crate::sse41::ffi::blake3_servil_compress_xof_sse41, compress_xof)]
+        #[kani::stub(crate::sse41::ffi::blake3_servil_hash_many_sse41, hash_many_sse41)]
+        #[kani::stub(crate::avx2::ffi::blake3_servil_hash_many_avx2, hash_many_avx2)]
+        #[kani::stub(crate::avx512::ffi::blake3_servil_compress_in_place_avx512, compress_in_place)]
+        #[kani::stub(crate::avx512::ffi::blake3_servil_compress_xof_avx512, compress_xof)]
+        #[kani::stub(crate::avx512::ffi::blake3_servil_hash_many_avx512, hash_many_avx512)]
+        #[kani::stub(crate::avx512::ffi::blake3_servil_xof_many_avx512, xof_many)]
+        #[kani::stub(crate::avx512_32::blake3_servil_avx512_k32, k32)]
+        #[kani::stub(crate::avx512_32::blake3_servil_avx512_p32, p32)]
+        #[kani::stub(crate::avx512_32::blake3_servil_avx512_p16, p16)]
+        #[kani::stub(crate::chunk_root::ffi::blake3_servil_sse41_chunk_root, chunk_root)]
+        #[kani::stub(crate::chunk_root::ffi::blake3_servil_avx512_chunk_root, chunk_root)]
+        $(#[$meta])*
+        fn $name() $body
+    };
+}
+
+/// Each x86-64 platform.
+fn any_platform() -> Platform {
+    match kani::any::<u8>() % 3 {
+        0 => Platform::SSE41,
+        1 => Platform::AVX2,
+        _ => Platform::AVX512,
+    }
+}
+
+x86_harness! {
+    /// One compression in place and its 64-byte output, on each platform,
+    /// with any length, counter and flags.
+    fn compress() {
+        let platform = any_platform();
+        let mut cv = *IV;
+        let block = [0u8; BLOCK_LEN];
+        platform.compress_in_place(&mut cv, &block, kani::any(), kani::any(), kani::any());
+        let _ = platform.compress_xof(&cv, &block, kani::any(), kani::any(), kani::any());
+    }
+}
+
+/// Platform::hash_many on each platform, up to `MAX` inputs of `N` bytes,
+/// any counter, flags and increment its own precondition admits.
+fn dispatch<const N: usize, const MAX: usize>() {
+    let data = [[0u8; N]; MAX];
     let n: usize = kani::any();
-    kani::assume(n <= data.len());
-    let inputs: [&[u8; N]; 5] = core::array::from_fn(|i| &data[i]);
+    kani::assume(n <= MAX);
+    let inputs: [&[u8; N]; MAX] = core::array::from_fn(|i| &data[i]);
     let increment = if kani::any() { IncrementCounter::Yes } else { IncrementCounter::No };
     // The dispatch's own precondition, which its callers' harnesses meet.
     kani::assume(!increment.yes() || N == CHUNK_LEN);
-    let mut out = [0u8; 5 * OUT_LEN];
-    Platform::SSE41.hash_many(&inputs[..n], IV, kani::any(), increment, kani::any(), kani::any(), kani::any(), &mut out[..n * OUT_LEN]);
+    let mut out = [[0u8; OUT_LEN]; MAX];
+    any_platform().hash_many(&inputs[..n], IV, kani::any(), increment, kani::any(), kani::any(), kani::any(), out[..n].as_flattened_mut());
 }
 
-#[cfg(blake3_sse41_ffi)]
-#[kani::proof]
-#[kani::unwind(7)]
-#[kani::stub(crate::sse41::ffi::blake3_servil_hash_many_sse41, hash_many_sse41)]
-fn dispatch_sse41_one_block() {
-    dispatch::<BLOCK_LEN>();
+x86_harness! {
+    /// One block, up to 33 inputs: past two groups of the widest kernel
+    /// and past the wide kernels' 32 (the shapes that branch on count).
+    fn dispatch_one_block() {
+        dispatch::<BLOCK_LEN, 33>();
+    }
 }
 
-#[cfg(blake3_sse41_ffi)]
-#[kani::proof]
-#[kani::unwind(7)]
-#[kani::stub(crate::sse41::ffi::blake3_servil_hash_many_sse41, hash_many_sse41)]
-fn dispatch_sse41_whole_chunks() {
-    dispatch::<CHUNK_LEN>();
+x86_harness! {
+    /// Whole chunks, up to 33 inputs: incrementing, and the wide kernels' 32.
+    fn dispatch_whole_chunks() {
+        dispatch::<CHUNK_LEN, 33>();
+    }
+}
+
+x86_harness! {
+    /// Fifteen blocks, the largest block count below a chunk.
+    fn dispatch_fifteen_blocks() {
+        dispatch::<{ 15 * BLOCK_LEN }, 17>();
+    }
+}
+
+x86_harness! {
+    /// Extended output of up to 65 blocks on each platform: past two
+    /// calls of the AVX-512 kernel's 32.
+    fn extended_output() {
+        let mut out = [0u8; 65 * BLOCK_LEN];
+        let blocks: usize = kani::any();
+        kani::assume(blocks <= 65);
+        any_platform().xof_many(IV, &[0u8; BLOCK_LEN], kani::any(), kani::any(), kani::any(), &mut out[..blocks * BLOCK_LEN]);
+    }
 }
