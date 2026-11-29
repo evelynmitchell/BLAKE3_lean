@@ -410,3 +410,120 @@ tree_harnesses! {
     avx512_tree_seventeen_chunks_and_byte: Platform::AVX512, 17 * CHUNK_LEN + 1;
     avx512_tree_most: Platform::AVX512, TREE_MAX;
 }
+
+/// A stand-in for the kernels below tree::hash: it asserts what the
+/// `Kernels` trait asks of each call the walk makes, and returns what the
+/// trait promises, with chaining values Kani chooses. With it, the walk
+/// is proved to keep every call inside those terms at every degree and
+/// length; the kernel harnesses above prove `PlatformKernels` keeps its
+/// kernels' contracts for every call inside them (#46).
+struct Terms {
+    degree: usize,
+}
+
+impl crate::tree::Kernels for Terms {
+    fn degree(&self) -> usize {
+        self.degree
+    }
+
+    fn chunks(&self, input: &[u8], _counter: u64, out: &mut [crate::tree::Cv]) -> usize {
+        let n = input.len().div_ceil(CHUNK_LEN);
+        assert!((1..=self.degree).contains(&n), "chunks: 1 to degree chunks");
+        assert!(out.len() >= n, "chunks: room for each value");
+        for cv in &mut out[..n] {
+            *cv = kani::any();
+        }
+        n
+    }
+
+    fn parents(&self, children: &[crate::tree::Cv], out: &mut [crate::tree::Cv]) -> usize {
+        let n = children.len().div_ceil(2);
+        assert!((2..=2 * self.degree).contains(&children.len()), "parents: 2 to 2 degree children");
+        assert!(out.len() >= n, "parents: room for each value");
+        for cv in &mut out[..n] {
+            *cv = kani::any();
+        }
+        n
+    }
+
+    fn subtree(&self, _input: &[u8], _ahead: usize, _counter: u64, _out: &mut [crate::tree::Cv]) -> Option<usize> {
+        None
+    }
+
+    fn children(&self, _input: &[u8], _ahead: usize, _counter: u64) -> Option<[crate::tree::Cv; 2]> {
+        None
+    }
+
+    fn chunk_root(&self, input: &[u8]) -> crate::tree::Cv {
+        assert!(input.len() <= CHUNK_LEN, "chunk_root: a chunk or less");
+        kani::any()
+    }
+
+    fn parent_root(&self, _children: &[crate::tree::Cv; 2]) -> crate::tree::Cv {
+        kani::any()
+    }
+}
+
+// tree::hash over the stand-in at each degree the trait allows, at every
+// length where the walk splits differently: none, a byte, a chunk and one
+// more, a degree of chunks and one more (the first split), two degrees and
+// one more (the root's children each walking their own), three and four
+// degrees and one more (an uneven right side, and the next power of two),
+// and lengths that end mid-chunk. Each length is concrete: with the length
+// left open, CBMC unrolls the walk's recursion to the unwind bound on every
+// path, and degree 2 alone ran past ten minutes.
+fn walk_at(degree: usize, len: usize) {
+    const LEN: usize = 4 * 32 * CHUNK_LEN + 1;
+    static INPUT: [u8; LEN] = [0u8; LEN];
+    let _ = crate::tree::hash(&Terms { degree }, &INPUT[..len]);
+}
+
+fn walk(degree: usize) {
+    let d = degree * CHUNK_LEN;
+    for len in [0, 1, CHUNK_LEN, CHUNK_LEN + 1, 2 * CHUNK_LEN + 5, d, d + 1, d + CHUNK_LEN + 1, 2 * d, 2 * d + 1, 3 * d + 1, 4 * d, 4 * d + 1] {
+        walk_at(degree, len);
+    }
+}
+
+macro_rules! walk_harnesses {
+    ($($name:ident: $degree:expr;)*) => {
+        $(#[kani::proof]
+        #[kani::unwind(66)]
+        fn $name() {
+            walk($degree);
+        })*
+    };
+}
+
+walk_harnesses! {
+    walk_degree_2: 2;
+    walk_degree_4: 4;
+    walk_degree_8: 8;
+    walk_degree_16: 16;
+    walk_degree_32: 32;
+}
+
+/// PlatformKernels::chunks on `platform` for `whole` whole chunks and a
+/// partial one of any length (none included), within the trait's terms
+/// (1 to degree chunks): every kernel it reaches stays in its contract,
+/// and it returns the count the trait promises. The first chunk's counter
+/// is any an input of at most 2^64 bytes can number.
+fn chunks_at(platform: Platform, whole: usize) {
+    static INPUT: [u8; 32 * CHUNK_LEN] = [0u8; 32 * CHUNK_LEN];
+    let partial: usize = kani::any();
+    kani::assume(partial < CHUNK_LEN);
+    let len = whole * CHUNK_LEN + partial;
+    kani::assume(len >= 1 && len <= platform.simd_degree() * CHUNK_LEN);
+    let counter: u64 = kani::any();
+    kani::assume(counter <= 1 << 54);
+    let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform };
+    let mut out = [[0u8; OUT_LEN]; 32];
+    let n = crate::tree::Kernels::chunks(&k, &INPUT[..len], counter, &mut out);
+    assert_eq!(n, len.div_ceil(CHUNK_LEN), "chunks returns its chunk count");
+}
+
+x86_harness! {
+    fn avx512_chunks_8() {
+        chunks_at(Platform::AVX512, 8);
+    }
+}
