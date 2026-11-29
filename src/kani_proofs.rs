@@ -321,17 +321,35 @@ fn tree_at(platform: Platform, len: usize) {
 // pair of a whole chunk and a partial one), two chunks and one more, the
 // partial pass's shapes, a whole SIMD degree of chunks and one more, and
 // past two degrees (the walk below the root's children). With a degree of
-// 4 on SSE4.1 and 8 on AVX2; AVX-512's 16 is at TREE_MAX.
+// 4 on SSE4.1 and 8 on AVX2; AVX-512's 16 is at TREE_MAX. One harness a
+// length: together their models outgrow the memory CBMC has.
 const TREE_MAX: usize = 33 * CHUNK_LEN + 1;
-const TREE_LENGTHS: [usize; 16] = [
-    0, 1, BLOCK_LEN, BLOCK_LEN + 1, CHUNK_LEN, CHUNK_LEN + 1, 2 * CHUNK_LEN, 2 * CHUNK_LEN + 1, 3 * CHUNK_LEN + 1,
-    4 * CHUNK_LEN, 4 * CHUNK_LEN + 1, 8 * CHUNK_LEN + 1, 9 * CHUNK_LEN + 1, 16 * CHUNK_LEN + 1, 17 * CHUNK_LEN + 1, TREE_MAX,
-];
 
-x86_harness! {
-    fn sse41_tree() {
-        for len in TREE_LENGTHS {
-            tree_at(Platform::SSE41, len);
-        }
-    }
+macro_rules! tree_harnesses {
+    ($platform:expr; $($name:ident: $len:expr;)*) => {
+        $(x86_harness! {
+            fn $name() {
+                tree_at($platform, $len);
+            }
+        })*
+    };
+}
+
+tree_harnesses! { Platform::SSE41;
+    sse41_tree_empty: 0;
+    sse41_tree_byte: 1;
+    sse41_tree_block: BLOCK_LEN;
+    sse41_tree_block_and_byte: BLOCK_LEN + 1;
+    sse41_tree_chunk: CHUNK_LEN;
+    sse41_tree_chunk_and_byte: CHUNK_LEN + 1;
+    sse41_tree_two_chunks: 2 * CHUNK_LEN;
+    sse41_tree_two_chunks_and_byte: 2 * CHUNK_LEN + 1;
+    sse41_tree_three_chunks_and_byte: 3 * CHUNK_LEN + 1;
+    sse41_tree_degree: 4 * CHUNK_LEN;
+    sse41_tree_degree_and_byte: 4 * CHUNK_LEN + 1;
+    sse41_tree_two_degrees_and_byte: 8 * CHUNK_LEN + 1;
+    sse41_tree_nine_chunks_and_byte: 9 * CHUNK_LEN + 1;
+    sse41_tree_sixteen_chunks_and_byte: 16 * CHUNK_LEN + 1;
+    sse41_tree_seventeen_chunks_and_byte: 17 * CHUNK_LEN + 1;
+    sse41_tree_most: TREE_MAX;
 }
