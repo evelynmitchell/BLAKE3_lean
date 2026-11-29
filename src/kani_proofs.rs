@@ -308,11 +308,24 @@ x86_harness! {
     }
 }
 
+/// A mode's flags, as its callers pass them (`Domain`: plain, keyed, and
+/// the key derived from a context; `context_key` hashes the context with
+/// its own). Any other byte is no caller's: CHUNK_START in particular,
+/// which chunk_root's check stops (#45), the kernel setting it itself.
+fn mode_flags() -> u8 {
+    match kani::any::<u8>() % 4 {
+        0 => 0,
+        1 => crate::KEYED_HASH,
+        2 => crate::DERIVE_KEY_CONTEXT,
+        _ => crate::DERIVE_KEY_MATERIAL,
+    }
+}
+
 /// tree::hash, the one-shot walk every whole-input hash takes, on
 /// `platform` at exactly `len` bytes of input.
 fn tree_at(platform: Platform, len: usize) {
     let input = [0u8; TREE_MAX];
-    let k = crate::tree::PlatformKernels { key: IV, flags: kani::any(), platform };
+    let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform };
     let _ = crate::tree::hash(&k, &input[..len]);
 }
 
