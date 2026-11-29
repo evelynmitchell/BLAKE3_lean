@@ -143,9 +143,9 @@ class GeneralizationTests(unittest.TestCase):
         second.bytes = {i: BitVec(f"result{i}", 8) for i in range(8)}
         states = [SimpleNamespace(x={}, v={}, regions={"out": r}) for r in (first, second)]
         word = induction.word
-        def reconstruct(region, offset):
+        def reconstruct(region, offset, n=8):
             self.assertIs(region, first, "an absent first word cannot yield an invariant")
-            return word(region, offset)
+            return word(region, offset, n)
         with patch.object(induction, "word", side_effect=reconstruct):
             g = induction.Generalized(*states, BitVec("len_k", 64))
         self.assertEqual(g.mem["out"], {i: None for i in range(8)})
