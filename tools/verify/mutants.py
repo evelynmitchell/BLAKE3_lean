@@ -408,6 +408,18 @@ def counter_mutant_jobs():
         so = p.x86.link(str(obj))
         out.append((f"counter mutant, {label}: the group's counter step", None,
                     lambda so=so, name=name, lanes=lanes: cx.prove_every(so, name, lanes, 12)))
+    # One group returning with nothing written: right at zero groups and at
+    # two or more (the inductions start at two), so only the one-group
+    # cases reject it.
+    before = "    test rsi, rsi\n    jz .L_blake3_servil_avx512_counter_done\n"
+    after = "    cmp rsi, 1\n    jbe .L_blake3_servil_avx512_counter_done\n"
+    assert source.count(before) == 1, source.count(before)
+    src, obj = root / "AVX-512-one.S", root / "AVX-512-one.o"
+    src.write_text(source.replace(before, after))
+    subprocess.run([p.CLANG, "-c", "--target=x86_64-linux-gnu", str(src), "-o", str(obj)], check=True)
+    so = p.x86.link(str(obj))
+    out.append(("counter mutant, AVX-512: one group returns at once", None,
+                lambda so=so: cx.prove_kernel(so, "blake3_servil_avx512_counter", 16, 5, 1)))
     return out
 
 

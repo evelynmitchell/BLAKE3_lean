@@ -5,7 +5,8 @@ into an assembly kernel, on x86-64 and on AArch64, falls within these
 cases": the shapes the Z3 proofs cover. That was not true. Working on
 stage 6 of the [validation plan](validation-plan.md) (#45), an inventory
 of every kernel's proof contract against its callers found six kinds of
-call that no proof covers. Each is listed here with where it came in, and
+call that no proof covers, and #45's inventory of every contract clause
+found two more (7 and 8), both at one group. Each is listed here with where it came in, and
 what closes it.
 
 No wrong digest is known. The tests and the CPU cross-checks run these
@@ -25,6 +26,8 @@ in a claim that said otherwise.
 | 4 | SME2 chunk kernel with a counter for each group (`hash16_chunks_at_512`) | 1 and 2 groups | up to 16 groups (`each.rs`, `hash_groups_at`) | `48419267`, 2026-10-05 | `285ecf0c` |
 | 5 | The counter kernels (`hash_counter_range`, four ISAs) and packed kernels (`Packed<16/32/48>`, four ISAs) | 0 to 3 groups at listed counter words (counter); 0 to 2 groups (packed) | `out.len() / 16` groups, any count | `846ca533` and `36402294`, 2026-11-24 | the same commits |
 | 6 | NEON `k1`: three instructions before it falls into `c1` | not run by any harness (`prove_hybrid.py` starts at `c1`) | every one-lane plan | `3959107e`, 2026-09-21 | `1c5fb27a` |
+| 7 | The counter kernels at one group | AVX-512: never; AVX2 at counter words 0, 7, 12, 15; SME2 and NEON at 0, 8, 12, 15 | one group at any word 0 to 15 (`hash_counter_range`: 16 to 31, 11 to 21 or 8 to 15 outputs) | `846ca533`, 2026-11-24 | the same commit |
+| 8 | SME2 message kernel, one group partly stored | 5 blocks storing 1 or 15 | 1 to 16 blocks, storing 1 to 15 (`many.rs` `hash_run_padded`'s 11 to 15 one-block messages; its padded tail; `each.rs`) | with gap 2 | `285ecf0c` |
 
 ## How they came in
 
@@ -54,6 +57,14 @@ with `3ccc0f10` (2026-10-25), which extended the x86-64 proofs to
 calls with the proofs, so nothing failed when a caller left them, or when
 a kernel was added with a bounded proof: G3 in the
 [audit](validation-audit.md), which is what stage 6 is for.
+
+**Inductions start at two groups.** Every induction over a group loop
+assumes at least two groups (`UGE(g, 2)`): it runs one group from the
+loop's head back to it, and with one group that run returns instead. One
+group is left to the concrete cases, and gaps 3 and 5 were closed by
+inductions without checking that the concrete cases cover one group at
+every shape. They did not: gaps 7 and 8, which the notes for gaps 3 and
+5 called closed.
 
 ## What closes them
 
@@ -89,20 +100,28 @@ a kernel was added with a bounded proof: G3 in the
   necessary. Eight mutants are rejected, each by its induction alone: a
   counter kernel's group counter step on each ISA, and a packed kernel's
   group input step on each.
+- **Gap 7, closed:** each counter kernel is proved at one group at every
+  counter word, 0 to 15 (`prove_counter_*.py`, 0.3 to 0.7 s a case). A
+  mutant of the AVX-512 kernel that returns at one group with nothing
+  written passes every earlier AVX-512 case (0, 2 and 3 groups, and the
+  induction) and is rejected by the one-group cases (`mutants.py`).
+- **Gap 8, closed:** the message kernel is proved at one group at every
+  length, 1 to 16 blocks, and every stored count, 0 to 15 (`prove_sme2.py
+  messages`, 256 cases). The two partial-store mutants are rejected at
+  one group too.
 - **Gap 6, closed:** `k1` is proved from its own entry at every block
   count, 1 to 16 (`prove_hybrid.py`, the k kernels' harness, which took
   it unchanged: 16 cases), and `mutants.py` plants a fault in each of its
   three instructions before `c1`, each rejected.
 
-Then each wrapper checks its kernel's contract in every build (#45), so
-a call outside what is proved stops before it runs, and
-`tools/contracts.py` pairs each contract clause with its check. The
-quality manual's sentence is restated until the last gap closes.
-
-Where the proof costs too much, the call is narrowed to what is proved
-instead, with its speed measured, as every library change is.
-
-All six are closed. The inventory found no other call outside the
-proofs; until `tools/contracts.py` (#45) pairs every contract clause with
-the wrapper check that enforces it, that rests on this inventory, and the
-wrapper checks are #45's next step.
+All eight are closed. Each wrapper now checks its kernel's contract in
+every build (#45), so a call outside what is proved stops before the
+kernel runs, and `tools/contracts.py` pairs each clause of each proof's
+contract with the check that enforces it and the test that sees that
+check fail (`src/contract_tests.rs`). It fails when a check or the
+proof's statement of its clause is gone, so a caller or a kernel that
+leaves the proofs fails a test or the audit, not a reading. Where a
+check's clause was looser than its proof, the check now states the
+proof's: x86-64 `hash_many` and `pair.rs` increment counters only in the
+shapes proved (`proved_increment`), and two tests that made other calls
+make only those.

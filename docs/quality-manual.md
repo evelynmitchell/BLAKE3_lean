@@ -548,14 +548,17 @@ against the same definition, as far as these cases:
   (`ffi_avx512.rs` makes one call per 32 blocks of a longer output).
 
 Every call the crate makes into an assembly kernel falls within these
-cases, by the inventory of stage 6 (#45): it found six kinds of call
-outside them, each now proved
+cases, by the inventories of stage 6 (#45): they found eight kinds of
+call outside them, each now proved
 ([`proof-coverage-gaps.md`](proof-coverage-gaps.md): where each came in
 and how it closed). The counter and packed kernels
 (`prove_counter_*.py`, `prove_packed_*.py`) are proved at every group
-count by induction, the counter kernels at every counter word. That
-the calls stay within the proofs rests on that inventory until each
-wrapper checks its contract and `tools/contracts.py` pairs the two (#45).
+count by induction (from two groups, and one group by its own cases),
+the counter kernels at every counter word. Each wrapper checks its
+kernel's contract in every build, so a call outside the proofs stops
+before the kernel runs, and `tools/contracts.py` pairs each clause with
+its check and with a test that sees the check fail (#45). That no caller
+reaches a failing check is tested, not proved (#46).
 
 The Rust code (the dispatch, the tree walk, the `Hasher`, the pool, the
 batch APIs) is tested, and unproved.

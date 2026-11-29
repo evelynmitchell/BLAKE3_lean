@@ -436,10 +436,11 @@ def cases(only):
     for groups in (1, 2):
         for stored in (0, 1, 15):
             out += [("chunks", groups, stored), ("chunks_at", groups, stored)]
+    # The message kernel at one group, every length and every stored count
+    # (the inductions below start at two groups).
     for blocks in range(1, 17):
-        out.append(("messages", 1, (blocks, 0)))
-    for stored in (1, 15):
-        out.append(("messages", 1, (5, stored)))
+        for stored in range(16):
+            out.append(("messages", 1, (blocks, stored)))
     out.append(("messages", 2, (3, 7)))
     out += [("parents", 1, None), ("parents", 2, None), ("xof", 1, None), ("xof", 2, None)]
     out += [("chunks_x2", 1, None), ("chunks_x2", 2, None)]
