@@ -339,7 +339,7 @@ fn tree_at(platform: Platform, len: usize) {
 const TREE_MAX: usize = 33 * CHUNK_LEN + 1;
 
 macro_rules! tree_harnesses {
-    ($platform:expr; $($name:ident: $len:expr;)*) => {
+    ($($name:ident: $platform:expr, $len:expr;)*) => {
         $(x86_harness! {
             fn $name() {
                 tree_at($platform, $len);
@@ -348,21 +348,65 @@ macro_rules! tree_harnesses {
     };
 }
 
-tree_harnesses! { Platform::SSE41;
-    sse41_tree_empty: 0;
-    sse41_tree_byte: 1;
-    sse41_tree_block: BLOCK_LEN;
-    sse41_tree_block_and_byte: BLOCK_LEN + 1;
-    sse41_tree_chunk: CHUNK_LEN;
-    sse41_tree_chunk_and_byte: CHUNK_LEN + 1;
-    sse41_tree_two_chunks: 2 * CHUNK_LEN;
-    sse41_tree_two_chunks_and_byte: 2 * CHUNK_LEN + 1;
-    sse41_tree_three_chunks_and_byte: 3 * CHUNK_LEN + 1;
-    sse41_tree_degree: 4 * CHUNK_LEN;
-    sse41_tree_degree_and_byte: 4 * CHUNK_LEN + 1;
-    sse41_tree_two_degrees_and_byte: 8 * CHUNK_LEN + 1;
-    sse41_tree_nine_chunks_and_byte: 9 * CHUNK_LEN + 1;
-    sse41_tree_sixteen_chunks_and_byte: 16 * CHUNK_LEN + 1;
-    sse41_tree_seventeen_chunks_and_byte: 17 * CHUNK_LEN + 1;
-    sse41_tree_most: TREE_MAX;
+// The partial pass's shapes are 3 whole chunks and a partial one (4
+// lanes), 5 to 7 (8 lanes), and 8 to 15 (16 lanes); the rest are the
+// walk's: a chunk, two, a degree, two degrees, and past them.
+tree_harnesses! {
+    sse41_tree_empty: Platform::SSE41, 0;
+    sse41_tree_byte: Platform::SSE41, 1;
+    sse41_tree_block: Platform::SSE41, BLOCK_LEN;
+    sse41_tree_block_and_byte: Platform::SSE41, BLOCK_LEN + 1;
+    sse41_tree_chunk: Platform::SSE41, CHUNK_LEN;
+    sse41_tree_chunk_and_byte: Platform::SSE41, CHUNK_LEN + 1;
+    sse41_tree_two_chunks: Platform::SSE41, 2 * CHUNK_LEN;
+    sse41_tree_two_chunks_and_byte: Platform::SSE41, 2 * CHUNK_LEN + 1;
+    sse41_tree_three_chunks_and_byte: Platform::SSE41, 3 * CHUNK_LEN + 1;
+    sse41_tree_four_chunks: Platform::SSE41, 4 * CHUNK_LEN;
+    sse41_tree_four_chunks_and_byte: Platform::SSE41, 4 * CHUNK_LEN + 1;
+    sse41_tree_five_chunks_and_byte: Platform::SSE41, 5 * CHUNK_LEN + 1;
+    sse41_tree_seven_chunks_and_byte: Platform::SSE41, 7 * CHUNK_LEN + 1;
+    sse41_tree_eight_chunks_and_byte: Platform::SSE41, 8 * CHUNK_LEN + 1;
+    sse41_tree_nine_chunks_and_byte: Platform::SSE41, 9 * CHUNK_LEN + 1;
+    sse41_tree_fifteen_chunks_and_byte: Platform::SSE41, 15 * CHUNK_LEN + 1;
+    sse41_tree_sixteen_chunks_and_byte: Platform::SSE41, 16 * CHUNK_LEN + 1;
+    sse41_tree_seventeen_chunks_and_byte: Platform::SSE41, 17 * CHUNK_LEN + 1;
+    sse41_tree_most: Platform::SSE41, TREE_MAX;
+    avx2_tree_empty: Platform::AVX2, 0;
+    avx2_tree_byte: Platform::AVX2, 1;
+    avx2_tree_block: Platform::AVX2, BLOCK_LEN;
+    avx2_tree_block_and_byte: Platform::AVX2, BLOCK_LEN + 1;
+    avx2_tree_chunk: Platform::AVX2, CHUNK_LEN;
+    avx2_tree_chunk_and_byte: Platform::AVX2, CHUNK_LEN + 1;
+    avx2_tree_two_chunks: Platform::AVX2, 2 * CHUNK_LEN;
+    avx2_tree_two_chunks_and_byte: Platform::AVX2, 2 * CHUNK_LEN + 1;
+    avx2_tree_three_chunks_and_byte: Platform::AVX2, 3 * CHUNK_LEN + 1;
+    avx2_tree_four_chunks: Platform::AVX2, 4 * CHUNK_LEN;
+    avx2_tree_four_chunks_and_byte: Platform::AVX2, 4 * CHUNK_LEN + 1;
+    avx2_tree_five_chunks_and_byte: Platform::AVX2, 5 * CHUNK_LEN + 1;
+    avx2_tree_seven_chunks_and_byte: Platform::AVX2, 7 * CHUNK_LEN + 1;
+    avx2_tree_eight_chunks_and_byte: Platform::AVX2, 8 * CHUNK_LEN + 1;
+    avx2_tree_nine_chunks_and_byte: Platform::AVX2, 9 * CHUNK_LEN + 1;
+    avx2_tree_fifteen_chunks_and_byte: Platform::AVX2, 15 * CHUNK_LEN + 1;
+    avx2_tree_sixteen_chunks_and_byte: Platform::AVX2, 16 * CHUNK_LEN + 1;
+    avx2_tree_seventeen_chunks_and_byte: Platform::AVX2, 17 * CHUNK_LEN + 1;
+    avx2_tree_most: Platform::AVX2, TREE_MAX;
+    avx512_tree_empty: Platform::AVX512, 0;
+    avx512_tree_byte: Platform::AVX512, 1;
+    avx512_tree_block: Platform::AVX512, BLOCK_LEN;
+    avx512_tree_block_and_byte: Platform::AVX512, BLOCK_LEN + 1;
+    avx512_tree_chunk: Platform::AVX512, CHUNK_LEN;
+    avx512_tree_chunk_and_byte: Platform::AVX512, CHUNK_LEN + 1;
+    avx512_tree_two_chunks: Platform::AVX512, 2 * CHUNK_LEN;
+    avx512_tree_two_chunks_and_byte: Platform::AVX512, 2 * CHUNK_LEN + 1;
+    avx512_tree_three_chunks_and_byte: Platform::AVX512, 3 * CHUNK_LEN + 1;
+    avx512_tree_four_chunks: Platform::AVX512, 4 * CHUNK_LEN;
+    avx512_tree_four_chunks_and_byte: Platform::AVX512, 4 * CHUNK_LEN + 1;
+    avx512_tree_five_chunks_and_byte: Platform::AVX512, 5 * CHUNK_LEN + 1;
+    avx512_tree_seven_chunks_and_byte: Platform::AVX512, 7 * CHUNK_LEN + 1;
+    avx512_tree_eight_chunks_and_byte: Platform::AVX512, 8 * CHUNK_LEN + 1;
+    avx512_tree_nine_chunks_and_byte: Platform::AVX512, 9 * CHUNK_LEN + 1;
+    avx512_tree_fifteen_chunks_and_byte: Platform::AVX512, 15 * CHUNK_LEN + 1;
+    avx512_tree_sixteen_chunks_and_byte: Platform::AVX512, 16 * CHUNK_LEN + 1;
+    avx512_tree_seventeen_chunks_and_byte: Platform::AVX512, 17 * CHUNK_LEN + 1;
+    avx512_tree_most: Platform::AVX512, TREE_MAX;
 }
