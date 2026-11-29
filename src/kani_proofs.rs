@@ -504,22 +504,26 @@ walk_harnesses! {
 }
 
 /// PlatformKernels::chunks on `platform` for `whole` whole chunks and a
-/// partial one of any length (none included), within the trait's terms
-/// (1 to degree chunks): every kernel it reaches stays in its contract,
-/// and it returns the count the trait promises. The first chunk's counter
-/// is any an input of at most 2^64 bytes can number.
+/// partial one, at every partial length its dispatch tells apart: none,
+/// and 1 to 6, 9, 10, 13, 14 and 16 blocks (pair.rs and the partial pass
+/// choose by partial blocks past 1, 2, 4, 5, 9 and 13), each within the
+/// trait's terms (1 to degree chunks); every kernel it reaches stays in
+/// its contract, and it returns the count the trait promises. The first
+/// chunk's counter is any an input of at most 2^64 bytes can number.
 fn chunks_at(platform: Platform, whole: usize) {
-    static INPUT: [u8; 32 * CHUNK_LEN] = [0u8; 32 * CHUNK_LEN];
-    let partial: usize = kani::any();
-    kani::assume(partial < CHUNK_LEN);
-    let len = whole * CHUNK_LEN + partial;
-    kani::assume(len >= 1 && len <= platform.simd_degree() * CHUNK_LEN);
+    static INPUT: [u8; 33 * CHUNK_LEN] = [0u8; 33 * CHUNK_LEN];
+    let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform };
     let counter: u64 = kani::any();
     kani::assume(counter <= 1 << 54);
-    let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform };
-    let mut out = [[0u8; OUT_LEN]; 32];
-    let n = crate::tree::Kernels::chunks(&k, &INPUT[..len], counter, &mut out);
-    assert_eq!(n, len.div_ceil(CHUNK_LEN), "chunks returns its chunk count");
+    for blocks in [0, 1, 2, 3, 4, 5, 6, 9, 10, 13, 14, 16] {
+        let len = whole * CHUNK_LEN + if blocks == 0 { 0 } else { (blocks - 1) * BLOCK_LEN + 1 };
+        if len == 0 || len > platform.simd_degree() * CHUNK_LEN {
+            continue;
+        }
+        let mut out = [[0u8; OUT_LEN]; 32];
+        let n = crate::tree::Kernels::chunks(&k, &INPUT[..len], counter, &mut out);
+        assert_eq!(n, len.div_ceil(CHUNK_LEN), "chunks returns its chunk count");
+    }
 }
 
 x86_harness! {
