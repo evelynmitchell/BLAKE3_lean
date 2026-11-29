@@ -62,7 +62,7 @@ FLAGS = ["--lib", "-Z", "stubbing", "-Z", "unstable-options", "--ignore-global-a
 CONTROLS = [
     ("SSE4.1 hash_many handed one block too many (17 at a whole chunk)", "src/ffi_sse41.rs",
      "ffi::blake3_servil_hash_many_sse41(", "N / BLOCK_LEN,", "N / BLOCK_LEN + 1,",
-     "kani_proofs::sse41_whole_chunks", 'Failed Checks: "hash_many_sse41: 1 to 16 blocks"'),
+     "kani_proofs::sse41_whole_chunks", 'Failed Checks: "hash_many: 1 to 16 blocks"'),
     ("SSE4.1 hash_many handed one input more than its outputs' room", "src/ffi_sse41.rs",
      "ffi::blake3_servil_hash_many_sse41(", "inputs.len(),", "inputs.len() + 1,",
      "kani_proofs::sse41_whole_chunks", "pointer outside object bounds"),
