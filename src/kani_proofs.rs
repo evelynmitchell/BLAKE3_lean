@@ -184,10 +184,11 @@ x86_harness! {
 /// Platform::hash_many on `platform`, up to `MAX` inputs of `N` bytes,
 /// any counter, flags and increment its own precondition admits.
 fn dispatch<const N: usize, const MAX: usize>(platform: Platform) {
-    let data = [[0u8; N]; MAX];
+    // One buffer behind every input: the kernels only read them.
+    let data = [0u8; N];
     let n: usize = kani::any();
     kani::assume(n <= MAX);
-    let inputs: [&[u8; N]; MAX] = core::array::from_fn(|i| &data[i]);
+    let inputs: [&[u8; N]; MAX] = [&data; MAX];
     let increment = if kani::any() { IncrementCounter::Yes } else { IncrementCounter::No };
     // The dispatch's own precondition, which its callers' harnesses meet.
     kani::assume(!increment.yes() || N == CHUNK_LEN);
@@ -220,8 +221,8 @@ dispatch_harnesses! {
 
 /// Platform::hash_many on AVX-512 at exactly `n` inputs of `N` bytes.
 fn dispatch_exactly<const N: usize>(n: usize) {
-    let data = [[0u8; N]; 33];
-    let inputs: [&[u8; N]; 33] = core::array::from_fn(|i| &data[i]);
+    let data = [0u8; N];
+    let inputs: [&[u8; N]; 33] = [&data; 33];
     let increment = if kani::any() { IncrementCounter::Yes } else { IncrementCounter::No };
     kani::assume(!increment.yes() || N == CHUNK_LEN);
     let mut out = [[0u8; OUT_LEN]; 33];
