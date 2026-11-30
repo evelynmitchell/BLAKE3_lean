@@ -57,6 +57,10 @@ CC_aarch64_apple_darwin=clang RUSTFLAGS="-D warnings" step cargo check -q --rele
 # Crate [lints.clippy] enforcement (no silent narrowing `as`, no b3sum stdout/stderr print macros).
 for manifest in Cargo.toml threads/Cargo.toml b3sum/Cargo.toml capi/Cargo.toml version/Cargo.toml; do
     step cargo clippy -q --manifest-path "$manifest" --no-deps -- -D warnings
+    # Tests, benches and examples: every lint but those two rules, which
+    # are for shipped code (test data wraps on purpose, and tests print).
+    step cargo clippy -q --manifest-path "$manifest" --no-deps --all-targets -- -D warnings \
+        -A clippy::cast_possible_truncation -A clippy::print_stdout -A clippy::print_stderr
 done
 # The C API (capi/): its Rust tests, and b3.h compiled as C11 and run.
 RUSTFLAGS="-D warnings" step cargo nextest run --cargo-quiet --release --manifest-path capi/Cargo.toml
