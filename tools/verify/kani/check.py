@@ -3,7 +3,12 @@
 its proof's contract, and that each harness fails for its planted faults
 (#46).
 
-    python3 tools/verify/kani/check.py
+    python3 tools/verify/kani/check.py [PART ...]
+
+Each PART limits the run to the harnesses whose names contain it (say
+`avx512_`, or `tree`), so the set can be split across machines; the
+controls run every time. docs/kani-contracts.md, "Running it", gives
+each part's time and memory.
 
 The harnesses are src/kani_proofs.rs (compiled only under `cfg(kani)`).
 Each kernel there is a stub that asserts its proof's contract, with the
@@ -156,14 +161,30 @@ def plant(tree, path, after, old, new):
         f.write(text[:at] + new + text[at + len(old):])
 
 
-def main():
+# The most one harness was measured to take (the end-to-end tree at 15
+# chunks and a byte, and at its most lengths: 5.2 GB), with room to spare.
+WORKER_MEMORY = 6 << 30
+
+
+def worker_count():
+    """How many harnesses to run at once: half the CPUs (CBMC is
+    single-threaded, and Kani's compiler and driver share the rest), and
+    no more than the available memory holds at WORKER_MEMORY each."""
+    with open("/proc/meminfo") as f:
+        available = next(int(line.split()[1]) << 10 for line in f if line.startswith("MemAvailable:"))
+    return max(1, min((os.cpu_count() or 2) // 2, available // WORKER_MEMORY))
+
+
+def main(parts):
     env = environment()
-    names = harnesses(env)
+    names = [n for n in harnesses(env) if not parts or any(p in n for p in parts)]
+    if not names:
+        sys.exit(f"check.py: no harness's name contains any of {parts}")
     # One `cargo kani` a harness: one process for them all keeps every
-    # harness's CBMC output and ran out of memory partway through. Half the
-    # CPUs, each worker in its own target directory (CBMC is single-threaded,
-    # and two at a time fit in memory).
-    workers = max(1, (os.cpu_count() or 2) // 2)
+    # harness's CBMC output and ran out of memory partway through. Each
+    # worker has its own target directory.
+    workers = worker_count()
+    print(f"check.py: {len(names)} harnesses, {workers} at a time")
     free = queue.Queue()
     for i in range(workers):
         free.put(dict(env, CARGO_TARGET_DIR=f"{env['CARGO_TARGET_DIR']}-{i}"))
@@ -203,4 +224,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

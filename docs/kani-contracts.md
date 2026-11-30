@@ -90,9 +90,78 @@ number (2^54 chunks).
 The full run (`python3 tools/verify/kani/check.py`) takes 3 hours 56 minutes
 on a 4-CPU x86-64 VM: 566 harnesses, 5.1 hours of CPU time, then the two
 controls. It compiles every harness once to list them, then
-runs each harness in its own Kani process, two at a time. Each
+runs each harness in its own Kani process, two at a time there. Each
 harness's time is recorded with `tools/timings.py` as `kani:NAME`, and a
 run slower than usual is reported.
+
+## Running it
+
+**The machine.** Any x86-64 Linux machine with `rustup`. Kani checks a
+model of the code and doesn't run the kernels, and each harness names
+its CPU, so AVX-512 is verified on a machine without it. It needs:
+
+- **Memory:** 6 GB a worker. The most one harness was measured to take
+  is 5.2 GB.
+- **Disk:** about 7 GB a worker for its target directory
+  (`target/kani-N`), plus 1.2 GB for Kani and its toolchain.
+- **Network, the first time only:**
+  - the release bundle, from github.com;
+  - `kani-verifier`, from crates.io;
+  - the toolchain, through rustup.
+
+**The whole set:**
+
+```bash
+python3 tools/verify/kani/check.py
+```
+
+The first run installs Kani (see "The tool" below). Every run then does
+three things:
+
+1. It compiles every harness once to list them. This takes about 15
+   minutes.
+2. It runs each harness in its own process. It runs as many at once as
+   both of these allow:
+   - half the CPUs;
+   - the available memory at 6 GB each.
+3. It runs the two controls.
+
+It reports each harness's time and ends with
+`all harnesses verified and every control caught`, exiting 0. Any other
+ending exits 1, with the failing harnesses' output on stderr.
+
+**Part of the set.** Each argument limits the run to the harnesses
+whose names contain it, so the set can be split across machines. The
+controls run every time.
+
+```bash
+python3 tools/verify/kani/check.py avx512_chunks
+```
+
+Each part's time is the sum of its harnesses, on one CPU. Its memory is
+the most one of its harnesses took, from the largest of each kind. Both
+were measured on the 4-CPU x86-64 VM.
+
+| Part | Harnesses | Time | Memory |
+|---|---|---|---|
+| `avx512_chunks` | 336 | 11,819 s | 2.1 GB |
+| `avx2_chunks` | 96 | 2,137 s | 1.2 GB |
+| `sse41_chunks` | 48 | 650 s | 0.7 GB |
+| `_tree_` | 64 | 1,868 s | 5.2 GB (SSE4.1 and AVX2; AVX-512 3.2 GB) |
+| `walk_` | 5 | 908 s | 3.7 GB |
+| the rest: `compress`, `hash_many`, extended output | 17 | 883 s | 4.5 GB (`avx512_one_block::wide`; the others 1.1 GB or less) |
+
+So a machine with 8 GB runs everything one harness at a time, in about
+5 hours plus the listing. A machine with 4 GB runs the chunks parts.
+
+**One harness, by hand,** from the repository root:
+
+```bash
+PATH=$PWD/tmp/kani/driver/bin:$PATH cargo kani --lib -Z stubbing -Z unstable-options --ignore-global-asm --harness kani_proofs::avx512_chunks_15_4::wide --exact
+```
+
+The harness needs its full path and `--exact`: a short name matches no
+harness.
 
 ## Seen to fail
 
