@@ -6,10 +6,15 @@ kernel runs. Stage 6B asks the next question: does any caller ever reach
 one of those checks? This note records how far that answer has come, and
 what it has cost so far.
 
-**So far, for the x86-64 kernels the `Platform` methods reach,** Kani
-proves that no input within each harness's bound hands a kernel a call
-outside its contract. The callers above `Platform` (the tree walk, the
-`Hasher`, the batch APIs) and the AArch64 kernels are next.
+**So far, on x86-64,** Kani proves that no input within each harness's
+bound hands a kernel a call outside its contract, for:
+
+- the kernels the `Platform` methods reach;
+- the one-shot tree walk (`tree::hash`), at every SIMD degree, and its
+  chunk step (`PlatformKernels::chunks`) at every shape it dispatches on.
+
+The `Hasher`, the batch APIs, the tree's `parents` and root steps, and
+the AArch64 kernels are next.
 
 ## How it works
 
@@ -26,8 +31,14 @@ stub (`#[kani::stub]`). The stub does three things:
 - it writes nondeterministic bytes over every output, so whatever follows
   the call is explored for every value the kernel could return.
 
-The CPU's features are stubbed too (`x86_features`), with any value Kani
-chooses, so one run covers every CPU.
+**The CPU each harness names.** The CPUID read (`read_x86_features`) is
+stubbed below the real cache, returning the CPU the harness names. The
+CPU is one of the five that `features_of` can describe, a chain from no
+features to AVX-512 with the wide kernels, each at least the platform's
+own (`Platform`'s constructors check it). SSE4.1 and AVX2 harnesses take
+any of them. Each AVX-512 harness runs twice, as `::narrow` and
+`::wide`, because a concrete CPU keeps the lengths it decides concrete
+(see below). A harness that names no CPU fails.
 
 **Harnesses over the real code.** Each harness calls the real `Platform`
 method, and through it the real wrapper, with nondeterministic counters,
@@ -38,6 +49,13 @@ reaches:
 - a failing stub assertion;
 - an access out of bounds;
 - an arithmetic overflow.
+
+**The tree in two parts.** The walk is proved over a stand-in for its
+kernels (`Terms`). The stand-in asserts what the `Kernels` trait asks of
+each call and returns what the trait promises, so the walk is shown to
+call only inside those terms. Then `PlatformKernels`' own methods are
+proved, on the real dispatch and stubs, for every call inside them. A
+few lengths are also run end to end as a cross-check.
 
 The crate's assembly isn't compiled into the model
 (`--ignore-global-asm`), so a kernel without a stub on a reached path
@@ -56,6 +74,9 @@ that count. A larger one costs time and adds no shape.
 | `avx512_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on AVX-512 | 0, 1, 15, 16, 17, 31, 32 and 33 inputs: the wrapper branches by the wide kernels' 32 (chunks) and 16 (parents), and by the remainder | 400 s, 25 s, 187 s |
 | `sse41_extended_output`, `avx2_extended_output` | `xof_many` | up to 3 blocks: these compress one block at a time | 27–28 s each |
 | `avx512_extended_output` | `xof_many` on AVX-512 | 0, 1, 31, 32 and 33 blocks: its kernel takes up to 32 a call | 13 s |
+| `walk_degree_2` … `_32` | `tree::hash` over `Terms`, at degrees 2, 4, 8, 16 and 32 | 13 lengths each: none, a byte, a chunk and one more, a degree and one more, two, three and four degrees and one more, and mid-chunk ends | 31, 46, 83, 168, 459 s |
+| `sse41_chunks_W_B`, `avx2_…`, `avx512_…` | `PlatformKernels::chunks` | W whole chunks (every count to the degree on SSE4.1 and AVX2; on AVX-512, 0 to 9, 15 to 17, 31 and 32) and a partial chunk of B blocks (none, 1 to 6, 9, 10, 13, 14, 16): every count the dispatch tells apart | 48 SSE4.1, 96 AVX2 and 168 AVX-512 shapes (twice: narrow and wide); TIMES_CHUNKS |
+| `sse41_tree_…`, `avx2_tree_…`, `avx512_tree_…` | `tree::hash` end to end, on the real dispatch | 19 lengths on SSE4.1 and AVX2, 13 on AVX-512 (below) | TIMES_TREE |
 
 The `hash_many` harnesses use 1, 15 and 16 blocks: a block, the most
 below a chunk, and a whole chunk, which is the only size with
@@ -63,10 +84,14 @@ incrementing counters. Each harness assumes only the stated precondition
 of the method it calls. Its callers' harnesses must then show they meet
 it.
 
-The full run (`python3 tools/verify/kani/check.py`) takes about 18
-minutes on a 4-CPU x86-64 VM. Each harness's time is recorded with
-`tools/timings.py` as `kani:NAME`, and a run slower than usual is
-reported.
+The chunks harnesses' counter is any an input of at most 2^64 bytes can
+number (2^54 chunks).
+
+The full run (`python3 tools/verify/kani/check.py`) takes TIMES_TOTAL on
+a 4-CPU x86-64 VM. It compiles every harness once to list them, then
+runs each harness in its own Kani process, two at a time. Each
+harness's time is recorded with `tools/timings.py` as `kani:NAME`, and a
+run slower than usual is reported.
 
 ## Seen to fail
 
@@ -115,6 +140,27 @@ Both were reported as missed, not as caught.
 - **One buffer behind every input**, since the kernels only read them,
   took the slowest harness from 498 s to 400 s.
 
+- **A CPU left open can blow up the model.** The first stub returned
+  any feature byte, so on AVX-512 the list of lane widths had 3 or 4
+  entries by the wide bit, a symbolic length. Every loop over a slice
+  cut from it then unwound to the bound. `hash_many_rounded` at 6 chunks
+  ran out of memory after 10 minutes, and so did every chunks shape that
+  rounds up. With the CPU concrete it verifies in 6 to 7 s. Moving the
+  stub below the real cache alone didn't help; naming the CPU did.
+- **One shape a harness.** Several calls in one harness grow
+  superlinearly: one `chunks` call took 6.6 s, three 154 s, and twelve
+  ran out of memory. A length left open was no better: the walk at
+  degree 2 ran past 10 minutes, and verifies in 31 s at 13 concrete
+  lengths.
+- **One process a harness.** One `cargo kani` for every harness keeps
+  each one's CBMC output, and the driver ran out of memory partway
+  through.
+- **Some end-to-end lengths still don't fit.** On AVX-512, the tree at
+  5, 7, 9, 15 and 17 chunks and a byte, and at the most lengths, died
+  without a verdict on one CPU or both. Those are the lengths whose chunk
+  step takes the partial pass or rounds up, and the two-part proof
+  covers them; the 13 that fit stay as the cross-check.
+
 ## The tool
 
 Kani 0.68.0 (2026-09-16), pinned three ways, as herd7 and TLC are
@@ -135,7 +181,7 @@ agent-safe-to-run: a model checker run on this repository's own code, its
 bundle and driver from the project's own release and crate at a pinned
 version, and no network use beyond those downloads.
 
-**Hours so far:** about 3½ hours of agent time over two sittings, much of
+**Hours so far:** TIMES_HOURS of agent time over several sittings, much of
 it waiting on CBMC while learning which bounds it can finish. The earlier
 Kani work was set aside for its cost (quality manual, "Formal
 verification: what we tried and considered"), so this figure is kept for
@@ -143,13 +189,16 @@ that comparison.
 
 ## Not yet covered
 
+- **The rest of the tree's kernels:** `PlatformKernels::parents` at the
+  counts its dispatch branches on, `chunk_root` at every length up to a
+  chunk, and `parent_root`. Until then the walk's proof rests on their
+  terms, which the chunk step alone is shown to keep.
 - **The x86-64 callers above `Platform`:**
-  - the tree walk (`tree::hash`);
-  - the `Hasher`'s `update` and `finalize`;
+  - the `Hasher`'s `update` and `finalize`, which must also show the
+    counter (at most 2^58) and mode-flags bounds the harnesses assume;
   - the batch and `throughput` entry points.
 - **The kernels those callers reach, which aren't stubbed yet:** the
-  partial pass, the output kernels (`output16`, `output8`), packed and
-  counter.
+  output kernels (`output16`, `output8`), packed and counter.
 - **AArch64:** NEON and SME2, the same way, once x86-64 is done.
 - **The run's place:** `check.py` with the long proofs
   (`tools/verify/long-proofs.sh`), in `tools/audit.py` as a long check,
