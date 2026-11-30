@@ -183,8 +183,8 @@ def main(parts):
     # One `cargo kani` a harness: one process for them all keeps every
     # harness's CBMC output and ran out of memory partway through. Each
     # worker has its own target directory.
-    workers = worker_count()
-    print(f"check.py: {len(names)} harnesses, {workers} at a time")
+    workers = min(worker_count(), len(names))
+    print(f"check.py: {len(names)} harness(es), {workers} at a time")
     free = queue.Queue()
     for i in range(workers):
         free.put(dict(env, CARGO_TARGET_DIR=f"{env['CARGO_TARGET_DIR']}-{i}"))

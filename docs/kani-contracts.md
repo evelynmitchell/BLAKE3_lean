@@ -118,8 +118,8 @@ python3 tools/verify/kani/check.py
 The first run installs Kani (see "The tool" below). Every run then does
 three things:
 
-1. It compiles every harness once to list them. This takes about 15
-   minutes.
+1. It compiles every harness once to list them. This took about 12
+   minutes on the 4-CPU VM.
 2. It runs each harness in its own process. It runs as many at once as
    both of these allow:
    - half the CPUs;
