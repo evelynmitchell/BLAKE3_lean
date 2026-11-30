@@ -987,7 +987,7 @@ macro_rules! avx512_parents_harnesses {
 }
 
 // One harness a count, every count the walk can pass: 2 to 2 degree
-// (18 to 38 s each, under 0.8 GB, so every count costs less than choosing).
+// (2 to 46 s each, at most 1.8 GB, so every count costs less than choosing).
 parents_harnesses! {
     sse41_parents_2: Platform::SSE41, 2;
     sse41_parents_3: Platform::SSE41, 3;
