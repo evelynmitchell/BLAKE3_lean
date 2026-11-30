@@ -68,15 +68,15 @@ that count. A larger one costs time and adds no shape.
 
 | Harness | What it drives | Bound, and why it's enough | Time |
 |---|---|---|---|
-| `compress` | `compress_in_place`, `compress_xof` on every platform | none needed: one block, any length, counter and flags | 0.6 s |
-| `sse41_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on SSE4.1 | up to 9 inputs: two groups of 4 and one more | 23–24 s each |
-| `avx2_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on AVX2 | up to 17 inputs: two groups of 8 and one more | 36–40 s each |
-| `avx512_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on AVX-512 | 0, 1, 15, 16, 17, 31, 32 and 33 inputs: the wrapper branches by the wide kernels' 32 (chunks) and 16 (parents), and by the remainder | 400 s, 25 s, 187 s |
-| `sse41_extended_output`, `avx2_extended_output` | `xof_many` | up to 3 blocks: these compress one block at a time | 27–28 s each |
-| `avx512_extended_output` | `xof_many` on AVX-512 | 0, 1, 31, 32 and 33 blocks: its kernel takes up to 32 a call | 13 s |
-| `walk_degree_2` … `_32` | `tree::hash` over `Terms`, at degrees 2, 4, 8, 16 and 32 | 13 lengths each: none, a byte, a chunk and one more, a degree and one more, two, three and four degrees and one more, and mid-chunk ends | 31, 46, 83, 168, 459 s |
-| `sse41_chunks_W_B`, `avx2_…`, `avx512_…` | `PlatformKernels::chunks` | W whole chunks (every count to the degree on SSE4.1 and AVX2; on AVX-512, 0 to 9, 15 to 17, 31 and 32) and a partial chunk of B blocks (none, 1 to 6, 9, 10, 13, 14, 16): every count the dispatch tells apart | 48 SSE4.1, 96 AVX2 and 168 AVX-512 shapes (twice: narrow and wide); TIMES_CHUNKS |
-| `sse41_tree_…`, `avx2_tree_…`, `avx512_tree_…` | `tree::hash` end to end, on the real dispatch | 19 lengths on SSE4.1 and AVX2, 13 on AVX-512 (below) | TIMES_TREE |
+| `compress` | `compress_in_place`, `compress_xof` on every platform | none needed: one block, any length, counter and flags | 1 s |
+| `sse41_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on SSE4.1 | up to 9 inputs: two groups of 4 and one more | 21–23 s each |
+| `avx2_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on AVX2 | up to 17 inputs: two groups of 8 and one more | 35–36 s each |
+| `avx512_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on AVX-512 | 0, 1, 15, 16, 17, 31, 32 and 33 inputs: the wrapper branches by the wide kernels' 32 (chunks) and 16 (parents), and by the remainder | narrow 24, 25, 27 s; wide 456, 24, 68 s |
+| `sse41_extended_output`, `avx2_extended_output` | `xof_many` | up to 3 blocks: these compress one block at a time | 29–31 s each |
+| `avx512_extended_output` | `xof_many` on AVX-512 | 0, 1, 31, 32 and 33 blocks: its kernel takes up to 32 a call | 13 s on each CPU |
+| `walk_degree_2` … `_32` | `tree::hash` over `Terms`, at degrees 2, 4, 8, 16 and 32 | 13 lengths each: none, a byte, a chunk and one more, a degree and one more, two, three and four degrees and one more, and mid-chunk ends | 33, 53, 88, 191, 543 s |
+| `sse41_chunks_W_B`, `avx2_…`, `avx512_…` | `PlatformKernels::chunks` | W whole chunks (every count to the degree on SSE4.1 and AVX2; on AVX-512, 0 to 9, 15 to 17, 31 and 32) and a partial chunk of B blocks (none, 1 to 6, 9, 10, 13, 14, 16): every count the dispatch tells apart | 48 SSE4.1, 96 AVX2 and 168 AVX-512 shapes (twice: narrow and wide); 3–28 s each (650 s in all), 3–49 s (2137 s) and 3–95 s (11 819 s) |
+| `sse41_tree_…`, `avx2_tree_…`, `avx512_tree_…` | `tree::hash` end to end, on the real dispatch | 19 lengths on SSE4.1 and AVX2, 13 on AVX-512, on each CPU (below) | 2–149 s each (722 s in all), 2–150 s (754 s) and 2–72 s (392 s) |
 
 The `hash_many` harnesses use 1, 15 and 16 blocks: a block, the most
 below a chunk, and a whole chunk, which is the only size with
@@ -87,8 +87,9 @@ it.
 The chunks harnesses' counter is any an input of at most 2^64 bytes can
 number (2^54 chunks).
 
-The full run (`python3 tools/verify/kani/check.py`) takes TIMES_TOTAL on
-a 4-CPU x86-64 VM. It compiles every harness once to list them, then
+The full run (`python3 tools/verify/kani/check.py`) takes 3 hours 56 minutes
+on a 4-CPU x86-64 VM: 566 harnesses, 5.1 hours of CPU time, then the two
+controls. It compiles every harness once to list them, then
 runs each harness in its own Kani process, two at a time. Each
 harness's time is recorded with `tools/timings.py` as `kani:NAME`, and a
 run slower than usual is reported.
@@ -181,7 +182,9 @@ agent-safe-to-run: a model checker run on this repository's own code, its
 bundle and driver from the project's own release and crate at a pinned
 version, and no network use beyond those downloads.
 
-**Hours so far:** TIMES_HOURS of agent time over several sittings, much of
+**Hours so far:** 10 to 15 hours of agent session time over several
+sittings (counted from the session's activity, with gaps over 5 or 10
+minutes left out), plus about 4 hours for each full run, much of
 it waiting on CBMC while learning which bounds it can finish. The earlier
 Kani work was set aside for its cost (quality manual, "Formal
 verification: what we tried and considered"), so this figure is kept for
