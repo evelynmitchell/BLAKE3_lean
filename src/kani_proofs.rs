@@ -944,3 +944,48 @@ avx512_chunks_harnesses! {
     avx512_chunks_32_0: 32, 0;
 }
 
+
+/// `PlatformKernels::parents` at `children` children (2 to 2 degree, the
+/// walk's calls), into exactly the room the trait asks for: every kernel
+/// it reaches stays in its contract, and it returns the count the trait
+/// promises.
+fn parents_at(platform: Platform, cpu: Option<u8>, children: usize) {
+    on_cpu(platform, cpu);
+    // The kernels only read the children, so one buffer serves every count.
+    static CHILDREN: [crate::tree::Cv; 64] = [[0u8; OUT_LEN]; 64];
+    let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform };
+    let mut out = [[0u8; OUT_LEN]; 32];
+    let room = children.div_ceil(2);
+    let n = crate::tree::Kernels::parents(&k, &CHILDREN[..children], &mut out[..room]);
+    assert_eq!(n, room, "parents returns its parent count, an odd child included");
+}
+
+macro_rules! parents_harnesses {
+    ($($name:ident: $platform:expr, $children:expr;)*) => {
+        $(x86_harness! {
+            fn $name() {
+                parents_at($platform, None, $children);
+            }
+        })*
+    };
+}
+
+macro_rules! avx512_parents_harnesses {
+    ($($name:ident: $children:expr;)*) => {
+        $(avx512_harness! {
+            $name, |cpu| {
+                parents_at(Platform::AVX512, cpu, $children);
+            }
+        })*
+    };
+}
+
+// One harness a count, every count the walk can pass: 2 to 2 degree.
+parents_harnesses! {
+    sse41_parents_8: Platform::SSE41, 8;
+}
+
+avx512_parents_harnesses! {
+    avx512_parents_33: 33;
+    avx512_parents_64: 64;
+}
