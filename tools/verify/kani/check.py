@@ -33,8 +33,12 @@ container, its bundle and driver from the project's own release and
 crate, at a pinned version, and no network use but those downloads.
 """
 
+import concurrent.futures
+import glob
 import hashlib
+import json
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -104,11 +108,21 @@ def environment():
     return env
 
 
-def kani(env, tree, harness=None):
-    """`cargo kani` in `tree`, one harness or all: (passed, its output)."""
-    command = ["cargo", "kani"] + FLAGS + (["--harness", harness, "--exact"] if harness else [])
+def kani(env, tree, harness):
+    """`cargo kani` in `tree` on one harness: (passed, its output)."""
+    command = ["cargo", "kani"] + FLAGS + ["--harness", harness, "--exact"]
     r = subprocess.run(command, cwd=tree, env=env, capture_output=True, text=True)
     return r.returncode == 0, r.stdout + r.stderr
+
+
+def harnesses(env):
+    """Every harness's full name, from the metadata Kani writes when it
+    compiles them all (`--only-codegen`)."""
+    subprocess.run(["cargo", "kani"] + FLAGS + ["--only-codegen"], cwd=ROOT, env=env, check=True, capture_output=True)
+    pattern = os.path.join(env["CARGO_TARGET_DIR"], "kani", "*", "debug", "build", "blake3-servil-core", "*", "out", "*.kani-metadata.json")
+    newest = max(glob.glob(pattern), key=os.path.getmtime)
+    with open(newest) as f:
+        return sorted(h["pretty_name"] for h in json.load(f)["proof_harnesses"])
 
 
 def harness_times(out):
@@ -144,17 +158,38 @@ def plant(tree, path, after, old, new):
 
 def main():
     env = environment()
-    passed, out = kani(env, ROOT)
-    summary = [line for line in out.splitlines() if line.startswith("Complete - ")]
-    print("check.py: harnesses:", summary[-1] if summary else "no summary")
-    # Each harness's own time, kept and compared as every check's is
-    # (tools/timings.py): a harness that slows is said, not hidden in the total.
-    for name, seconds, ok in harness_times(out):
-        usual, slower = timings.record("kani:" + name.removeprefix("kani_proofs::"), seconds, ok)
-        print(timings.verdict("kani:" + name.removeprefix("kani_proofs::"), seconds, usual, slower))
-    failed = 0 if passed else 1
-    if not passed:
-        print(out[-4000:], file=sys.stderr)
+    names = harnesses(env)
+    # One `cargo kani` a harness: one process for them all keeps every
+    # harness's CBMC output and ran out of memory partway through. Half the
+    # CPUs, each worker in its own target directory (CBMC is single-threaded,
+    # and two at a time fit in memory).
+    workers = max(1, (os.cpu_count() or 2) // 2)
+    free = queue.Queue()
+    for i in range(workers):
+        free.put(dict(env, CARGO_TARGET_DIR=f"{env['CARGO_TARGET_DIR']}-{i}"))
+
+    def run(name):
+        # A target directory no other worker is using, returned after.
+        own = free.get()
+        try:
+            return name, kani(own, ROOT, name)
+        finally:
+            free.put(own)
+
+    failed = 0
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        for name, (passed, out) in pool.map(run, names):
+            # Each harness's own time, kept and compared as every check's is
+            # (tools/timings.py): a harness that slows is said, not hidden in a total.
+            for _, seconds, ok in harness_times(out):
+                key = "kani:" + name.removeprefix("kani_proofs::")
+                usual, slower = timings.record(key, seconds, ok)
+                print(timings.verdict(key, seconds, usual, slower))
+            if not passed:
+                failed += 1
+                print(f"check.py: {name} FAILED", file=sys.stderr)
+                print(out[-4000:], file=sys.stderr)
+    print(f"check.py: {len(names) - failed} of {len(names)} harnesses verified")
     for what, path, after, old, new, harness, want in CONTROLS:
         with tempfile.TemporaryDirectory(prefix="kani-control-") as tree:
             copy_tree(tree)
