@@ -398,8 +398,9 @@ fn tree_at(platform: Platform, cpu: Option<u8>, len: usize) {
 // pair of a whole chunk and a partial one), two chunks and one more, the
 // partial pass's shapes, a whole SIMD degree of chunks and one more, and
 // past two degrees (the walk below the root's children). With a degree of
-// 4 on SSE4.1 and 8 on AVX2; AVX-512's 16 is at TREE_MAX. One harness a
-// length: together their models outgrow the memory CBMC has.
+// 4 on SSE4.1 and 8 on AVX2; AVX-512's 32 is at TREE_MAX (but see its
+// lengths below). One harness a length: together their models outgrow the
+// memory CBMC has.
 const TREE_MAX: usize = 33 * CHUNK_LEN + 1;
 
 macro_rules! tree_harnesses {
@@ -466,6 +467,11 @@ tree_harnesses! {
     avx2_tree_most: Platform::AVX2, TREE_MAX;
 }
 
+// On AVX-512, the lengths whose chunk step takes the partial pass or
+// rounds up (5, 7, 9, 15 and 17 chunks and a byte, and TREE_MAX) outgrow
+// CBMC's memory end to end on one CPU or both. The walk harnesses and the
+// chunks harnesses at those shapes prove them in two parts; the lengths
+// here are the end-to-end cross-check.
 avx512_tree_harnesses! {
     avx512_tree_empty: 0;
     avx512_tree_byte: 1;
@@ -478,14 +484,8 @@ avx512_tree_harnesses! {
     avx512_tree_three_chunks_and_byte: 3 * CHUNK_LEN + 1;
     avx512_tree_four_chunks: 4 * CHUNK_LEN;
     avx512_tree_four_chunks_and_byte: 4 * CHUNK_LEN + 1;
-    avx512_tree_five_chunks_and_byte: 5 * CHUNK_LEN + 1;
-    avx512_tree_seven_chunks_and_byte: 7 * CHUNK_LEN + 1;
     avx512_tree_eight_chunks_and_byte: 8 * CHUNK_LEN + 1;
-    avx512_tree_nine_chunks_and_byte: 9 * CHUNK_LEN + 1;
-    avx512_tree_fifteen_chunks_and_byte: 15 * CHUNK_LEN + 1;
     avx512_tree_sixteen_chunks_and_byte: 16 * CHUNK_LEN + 1;
-    avx512_tree_seventeen_chunks_and_byte: 17 * CHUNK_LEN + 1;
-    avx512_tree_most: TREE_MAX;
 }
 
 /// A stand-in for the kernels below tree::hash: it asserts what the
