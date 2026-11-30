@@ -260,9 +260,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // As of Rust 1.80, unrecognized config names are warnings. Give Cargo all of our config names.
-    // `shuttle` gates tests/shuttle_*.rs (RUSTFLAGS="--cfg shuttle"); the
+    // `shuttle` gates tests/shuttle_*.rs (RUSTFLAGS="--cfg shuttle"), and
+    // `kani` the Kani harnesses (src/kani_proofs.rs, set by cargo kani); the
     // library compiles the same either way.
-    let all_cfgs = ["blake3_sse41_ffi", "blake3_avx2_ffi", "blake3_avx512_ffi", "blake3_neon", "blake3_sme2", "blake3_has_std", "shuttle"];
+    let all_cfgs = ["blake3_sse41_ffi", "blake3_avx2_ffi", "blake3_avx512_ffi", "blake3_neon", "blake3_sme2", "blake3_has_std", "shuttle", "kani"];
     for cfg_name in all_cfgs {
         println!("cargo::rustc-check-cfg=cfg({cfg_name}, values(none()))");
     }

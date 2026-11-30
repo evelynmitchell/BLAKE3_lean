@@ -219,6 +219,8 @@
 //! [`Seek`]: https://doc.rust-lang.org/std/io/trait.Seek.html
 
 #![cfg_attr(not(feature = "std"), no_std)]
+// The Kani harnesses stub every kernel in one attribute macro (src/kani_proofs.rs).
+#![cfg_attr(kani, recursion_limit = "512")]
 
 // The tests use std in every build, the no_std one included.
 #[cfg(all(test, not(feature = "std")))]
@@ -229,6 +231,8 @@ extern crate std;
 mod lifecycle_counts;
 #[cfg(all(test, feature = "std"))]
 mod contract_tests;
+#[cfg(kani)]
+mod kani_proofs;
 #[cfg(test)]
 mod test;
 #[cfg(test)]

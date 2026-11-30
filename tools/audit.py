@@ -94,6 +94,8 @@ CHECKS = [
     prove("prove_counter_x86", "prove_counter_x86.py"),
     prove("prove_counter_aarch64", "prove_counter_aarch64.py", [ARM_AS]),
     prove("proof_mutants", "mutants.py", [ARM_AS]),
+    check("kani_contracts", "Kernel contracts (Kani)", "python3 tools/verify/kani/check.py", ["cmd:cargo", "cmd:rustup"],
+          tier="long", minutes=60),
     prove("cross_check_arm", "cross_check.py", ["arch:aarch64"], minutes=60),
     prove("cross_check_x86", "cross_check_x86.py", ["arch:x86_64"], minutes=60),
     check("mutants", "Tests of the tests", "python3 tools/mutants/check.py --whole", [NEXTEST, "cmd:cargo-mutants"],

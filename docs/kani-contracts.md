@@ -1,0 +1,281 @@
+# Kani: no caller breaks a kernel's contract (stage 6B, #46)
+
+Stage 6A (#45) made each kernel wrapper check its proof's contract in
+every build, so a call outside what the Z3 proofs cover stops before the
+kernel runs. Stage 6B asks the next question: does any caller ever reach
+one of those checks? This note records how far that answer has come, and
+what it has cost so far.
+
+**So far, on x86-64,** Kani proves that no input within each harness's
+bound hands a kernel a call outside its contract, for:
+
+- the kernels the `Platform` methods reach;
+- the one-shot tree walk (`tree::hash`), at every SIMD degree, and its
+  chunk step (`PlatformKernels::chunks`) at every shape it dispatches on.
+
+The `Hasher`, the batch APIs, the tree's `parents` and root steps, and
+the AArch64 kernels are next.
+
+## How it works
+
+`src/kani_proofs.rs`, compiled only under `cfg(kani)`, holds two things.
+
+**A stub for each kernel.** Kani replaces each `extern "C"` kernel with a
+stub (`#[kani::stub]`). The stub does three things:
+
+- it asserts the kernel's contract, with the same predicates its wrapper
+  checks (`proved_increment`, `proved_groups`), so each clause is written
+  once;
+- it reads the first and last byte of every region the kernel reads, so
+  Kani checks that each pointer reaches as far as the kernel would;
+- it writes nondeterministic bytes over every output, so whatever follows
+  the call is explored for every value the kernel could return.
+
+**The CPU each harness names.** The CPUID read (`read_x86_features`) is
+stubbed below the real cache, returning the CPU the harness names. The
+CPU is one of the five that `features_of` can describe, a chain from no
+features to AVX-512 with the wide kernels, each at least the platform's
+own (`Platform`'s constructors check it). SSE4.1 and AVX2 harnesses take
+any of them. Each AVX-512 harness runs twice, as `::narrow` and
+`::wide`, because a concrete CPU keeps the lengths it decides concrete
+(see below). A harness that names no CPU fails.
+
+**Harnesses over the real code.** Each harness calls the real `Platform`
+method, and through it the real wrapper, with nondeterministic counters,
+flags and increments. Kani then proves that no input within the bound
+reaches:
+
+- a failing wrapper check;
+- a failing stub assertion;
+- an access out of bounds;
+- an arithmetic overflow.
+
+**The tree in two parts.** The walk is proved over a stand-in for its
+kernels (`Terms`). The stand-in asserts what the `Kernels` trait asks of
+each call and returns what the trait promises, so the walk is shown to
+call only inside those terms. Then `PlatformKernels`' own methods are
+proved, on the real dispatch and stubs, for every call inside them. A
+few lengths are also run end to end as a cross-check.
+
+The crate's assembly isn't compiled into the model
+(`--ignore-global-asm`), so a kernel without a stub on a reached path
+fails the harness.
+
+## The harnesses and their bounds
+
+Each bound is the smallest that reaches every branch the code takes on
+that count. A larger one costs time and adds no shape.
+
+| Harness | What it drives | Bound, and why it's enough | Time |
+|---|---|---|---|
+| `compress` | `compress_in_place`, `compress_xof` on every platform | none needed: one block, any length, counter and flags | 1 s |
+| `sse41_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on SSE4.1 | up to 9 inputs: two groups of 4 and one more | 21–23 s each |
+| `avx2_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on AVX2 | up to 17 inputs: two groups of 8 and one more | 35–36 s each |
+| `avx512_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on AVX-512 | 0, 1, 15, 16, 17, 31, 32 and 33 inputs: the wrapper branches by the wide kernels' 32 (chunks) and 16 (parents), and by the remainder | narrow 24, 25, 27 s; wide 456, 24, 68 s |
+| `sse41_extended_output`, `avx2_extended_output` | `xof_many` | up to 3 blocks: these compress one block at a time | 29–31 s each |
+| `avx512_extended_output` | `xof_many` on AVX-512 | 0, 1, 31, 32 and 33 blocks: its kernel takes up to 32 a call | 13 s on each CPU |
+| `walk_degree_2` … `_32` | `tree::hash` over `Terms`, at degrees 2, 4, 8, 16 and 32 | 13 lengths each: none, a byte, a chunk and one more, a degree and one more, two, three and four degrees and one more, and mid-chunk ends | 33, 53, 88, 191, 543 s |
+| `sse41_chunks_W_B`, `avx2_…`, `avx512_…` | `PlatformKernels::chunks` | W whole chunks (every count to the degree on SSE4.1 and AVX2; on AVX-512, 0 to 9, 15 to 17, 31 and 32) and a partial chunk of B blocks (none, 1 to 6, 9, 10, 13, 14, 16): every count the dispatch tells apart | 48 SSE4.1, 96 AVX2 and 168 AVX-512 shapes (twice: narrow and wide); 3–28 s each (650 s in all), 3–49 s (2137 s) and 3–95 s (11 819 s) |
+| `sse41_tree_…`, `avx2_tree_…`, `avx512_tree_…` | `tree::hash` end to end, on the real dispatch | 19 lengths on SSE4.1 and AVX2, 13 on AVX-512, on each CPU (below) | 2–149 s each (722 s in all), 2–150 s (754 s) and 2–72 s (392 s) |
+
+The `hash_many` harnesses use 1, 15 and 16 blocks: a block, the most
+below a chunk, and a whole chunk, which is the only size with
+incrementing counters. Each harness assumes only the stated precondition
+of the method it calls. Its callers' harnesses must then show they meet
+it.
+
+The chunks harnesses' counter is any an input of at most 2^64 bytes can
+number (2^54 chunks).
+
+The full run (`python3 tools/verify/kani/check.py`) takes 3 hours 56 minutes
+on a 4-CPU x86-64 VM: 566 harnesses, 5.1 hours of CPU time, then the two
+controls. It compiles every harness once to list them, then
+runs each harness in its own Kani process, two at a time there. Each
+harness's time is recorded with `tools/timings.py` as `kani:NAME`, and a
+run slower than usual is reported.
+
+## Running it
+
+**The machine.** Any x86-64 Linux machine with `rustup`. Kani checks a
+model of the code and doesn't run the kernels, and each harness names
+its CPU, so AVX-512 is verified on a machine without it. It needs:
+
+- **Memory:** 6 GB a worker. The most one harness was measured to take
+  is 5.2 GB.
+- **Disk:** about 7 GB a worker for its target directory
+  (`target/kani-N`), plus 1.2 GB for Kani and its toolchain.
+- **Network, the first time only:**
+  - the release bundle, from github.com;
+  - `kani-verifier`, from crates.io;
+  - the toolchain, through rustup.
+
+**The whole set:**
+
+```bash
+python3 tools/verify/kani/check.py
+```
+
+The first run installs Kani (see "The tool" below). Every run then does
+three things:
+
+1. It compiles every harness once to list them. This took about 12
+   minutes on the 4-CPU VM.
+2. It runs each harness in its own process. It runs as many at once as
+   both of these allow:
+   - half the CPUs;
+   - the available memory at 6 GB each.
+3. It runs the two controls.
+
+It reports each harness's time and ends with
+`all harnesses verified and every control caught`, exiting 0. Any other
+ending exits 1, with the failing harnesses' output on stderr.
+
+**Part of the set.** Each argument limits the run to the harnesses
+whose names contain it, so the set can be split across machines. The
+controls run every time.
+
+```bash
+python3 tools/verify/kani/check.py avx512_chunks
+```
+
+Each part's time is the sum of its harnesses, on one CPU. Its memory is
+the most one of its harnesses took, from the largest of each kind. Both
+were measured on the 4-CPU x86-64 VM.
+
+| Part | Harnesses | Time | Memory |
+|---|---|---|---|
+| `avx512_chunks` | 336 | 11,819 s | 2.1 GB |
+| `avx2_chunks` | 96 | 2,137 s | 1.2 GB |
+| `sse41_chunks` | 48 | 650 s | 0.7 GB |
+| `_tree_` | 64 | 1,868 s | 5.2 GB (SSE4.1 and AVX2; AVX-512 3.2 GB) |
+| `walk_` | 5 | 908 s | 3.7 GB |
+| the rest: `compress`, `hash_many`, extended output | 17 | 883 s | 4.5 GB (`avx512_one_block::wide`; the others 1.1 GB or less) |
+
+So a machine with 8 GB runs everything one harness at a time, in about
+5 hours plus the listing. A machine with 4 GB runs the chunks parts.
+
+**One harness, by hand,** from the repository root:
+
+```bash
+PATH=$PWD/tmp/kani/driver/bin:$PATH cargo kani --lib -Z stubbing -Z unstable-options --ignore-global-asm --harness kani_proofs::avx512_chunks_15_4::wide --exact
+```
+
+The harness needs its full path and `--exact`: a short name matches no
+harness.
+
+## Seen to fail
+
+`check.py` plants each fault in a copy of the tree, and Kani must report
+the failure it names:
+
+- **The wrapper passes SSE4.1 `hash_many` one block too many** (17 at a
+  whole chunk). The stub's contract fails: "hash_many: 1 to 16 blocks".
+- **The wrapper claims one more input than the outputs have room for.**
+  Kani reports a write outside its object.
+
+The checker counts a control as caught only when that exact failure is
+reported. Twice that refused a false pass:
+- a control named its harness by a short name Kani didn't match, so Kani
+  never ran it;
+- a control still expected an old stub's message after the stubs were
+  merged.
+
+Both were reported as missed, not as caught.
+
+## Found along the way
+
+- **An overflow, outside every caller's range.** The extended-output
+  harness, given any counter, found the per-block `counter += 1` in
+  `Platform::xof_many` overflowing near `u64::MAX`. Its one caller,
+  `OutputReader::fill`, passes a byte position divided by 64, at most
+  2^58, and asserts the output fits. The harness now states that bound as
+  its assumption, with the reason. When the `Hasher` harnesses come, they
+  will check that the bound holds.
+- **No caller fault found yet.** The SSE4.1, AVX2 and AVX-512 dispatch
+  keeps every kernel inside its contract at every count and size above.
+
+## What the bounds cost, and what was learned
+
+- **A loop without an unwind bound never finishes.** The first harness
+  ran 40 minutes without an answer. Each harness now unwinds its loops at
+  most 34 times, and the stubs write whole 32- or 64-byte values, not
+  bytes.
+- **One harness for every platform at the widest bound blew up.** It ran
+  42 minutes and reached 7.9 GB on a 15 GB machine, so it was stopped.
+  Split by platform, each at its own bound, SSE4.1 and AVX2 verify in
+  under a minute.
+- **A count left fully open up to 33 is costly on AVX-512.** Extended
+  output alone ran more than 30 minutes, and verifies in 13 s at the five
+  concrete counts that are every shape.
+- **One buffer behind every input**, since the kernels only read them,
+  took the slowest harness from 498 s to 400 s.
+
+- **A CPU left open can blow up the model.** The first stub returned
+  any feature byte, so on AVX-512 the list of lane widths had 3 or 4
+  entries by the wide bit, a symbolic length. Every loop over a slice
+  cut from it then unwound to the bound. `hash_many_rounded` at 6 chunks
+  ran out of memory after 10 minutes, and so did every chunks shape that
+  rounds up. With the CPU concrete it verifies in 6 to 7 s. Moving the
+  stub below the real cache alone didn't help; naming the CPU did.
+- **One shape a harness.** Several calls in one harness grow
+  superlinearly: one `chunks` call took 6.6 s, three 154 s, and twelve
+  ran out of memory. A length left open was no better: the walk at
+  degree 2 ran past 10 minutes, and verifies in 31 s at 13 concrete
+  lengths.
+- **One process a harness.** One `cargo kani` for every harness keeps
+  each one's CBMC output, and the driver ran out of memory partway
+  through.
+- **Some end-to-end lengths still don't fit.** On AVX-512, the tree at
+  5, 7, 9, 15 and 17 chunks and a byte, and at the most lengths, died
+  without a verdict on one CPU or both. Those are the lengths whose chunk
+  step takes the partial pass or rounds up, and the two-part proof
+  covers them; the 13 that fit stay as the cross-check.
+
+## The tool
+
+Kani 0.68.0 (2026-09-16), pinned three ways, as herd7 and TLC are
+(`tools/verify/kani/check.py`):
+
+- **The release bundle,** Kani's compiler and CBMC, by SHA-256
+  `32e2b484…43d3` and BLAKE3 `b4d389bb…a372`. These were recorded at
+  first download: this session could not read the release's published
+  digests to compare. It's fetched once into `tmp/kani/` and set up from
+  that file, so setup downloads no bundle.
+- **The driver,** `kani-verifier` 0.68.0 from crates.io, installed
+  `--locked` into `tmp/kani/driver/`.
+- **The toolchain the bundle names,** `nightly-2026-08-21`, installed by
+  rustup. Setup also updated rustup itself.
+
+It's a dev-only tool: nothing it builds ships. Its review, under
+agent-safe-to-run: a model checker run on this repository's own code, its
+bundle and driver from the project's own release and crate at a pinned
+version, and no network use beyond those downloads.
+
+**Hours so far:** 10 to 15 hours of agent session time over several
+sittings (counted from the session's activity, with gaps over 5 or 10
+minutes left out), plus about 4 hours for each full run, much of
+it waiting on CBMC while learning which bounds it can finish. The earlier
+Kani work was set aside for its cost (quality manual, "Formal
+verification: what we tried and considered"), so this figure is kept for
+that comparison.
+
+## Not yet covered
+
+- **The rest of the tree's kernels:** `PlatformKernels::parents` at the
+  counts its dispatch branches on, `chunk_root` at every length up to a
+  chunk, and `parent_root`. Until then the walk's proof rests on their
+  terms, which the chunk step alone is shown to keep.
+- **The x86-64 callers above `Platform`:**
+  - the `Hasher`'s `update` and `finalize`, which must also show the
+    counter (at most 2^58) and mode-flags bounds the harnesses assume;
+  - the batch and `throughput` entry points.
+- **The kernels those callers reach, which aren't stubbed yet:** the
+  output kernels (`output16`, `output8`), packed and counter.
+- **AArch64:** NEON and SME2, the same way, once x86-64 is done.
+- **The run's place:** `check.py` with the long proofs
+  (`tools/verify/long-proofs.sh`), in `tools/audit.py` as a long check,
+  and the bounds stated in the quality manual.
+
+**Within its bounds, this does not cover** inputs beyond them, targets
+Kani can't build, or the kernels themselves, which are the Z3 proofs'
+job.
