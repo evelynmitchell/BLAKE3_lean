@@ -6,7 +6,8 @@
 //! so Kani checks each pointer reaches as far as the kernel would; and
 //! writes nondeterministic outputs over every byte it would write, so what
 //! follows the call is explored for every value it could return. The CPU's
-//! features are any Kani chooses (`x86_features`). Run by
+//! features are any Kani chooses, read once into the real cache
+//! (`read_x86_features`). Run by
 //! `tools/verify/kani/check.py`.
 
 #![allow(clippy::too_many_arguments)]
@@ -32,8 +33,10 @@ unsafe fn writes(p: *mut u8, len: usize) {
     }
 }
 
-/// Any CPU: every feature byte but 0 (which means not yet read).
-fn x86_features() -> u8 {
+/// Any CPU: every feature byte but 0 (which means not yet read). Stubbed
+/// below the real cache (`x86_features`), so each path sees one CPU, as
+/// a real run does.
+fn read_x86_features() -> u8 {
     let features: u8 = kani::any();
     kani::assume(features != 0);
     features
@@ -141,7 +144,7 @@ macro_rules! x86_harness {
     ($(#[$meta:meta])* fn $name:ident() $body:block) => {
         #[kani::proof]
         #[kani::unwind(34)]
-        #[kani::stub(crate::platform::x86_features, x86_features)]
+        #[kani::stub(crate::platform::read_x86_features, read_x86_features)]
         #[kani::stub(crate::sse41::ffi::blake3_servil_compress_in_place_sse41, compress_in_place)]
         #[kani::stub(crate::sse41::ffi::blake3_servil_compress_xof_sse41, compress_xof)]
         #[kani::stub(crate::sse41::ffi::blake3_servil_hash_many_sse41, hash_many_sse41)]
