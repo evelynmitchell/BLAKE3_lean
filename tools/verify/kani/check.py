@@ -75,6 +75,13 @@ CONTROLS = [
     ("SSE4.1 hash_many handed one input more than its outputs' room", "src/ffi_sse41.rs",
      "ffi::blake3_servil_hash_many_sse41(", "inputs.len(),", "inputs.len() + 1,",
      "kani_proofs::sse41_whole_chunks", "pointer outside object bounds"),
+    ("the tree's parents handed to hash_many at incrementing counters", "src/lib.rs",
+     "// Parents always use counter 0.", "IncrementCounter::No,", "IncrementCounter::Yes,",
+     "kani_proofs::sse41_parents_8",
+     'Failed Checks: "hash_many takes whole chunks at incrementing counters, or 1 to 16 blocks at one counter"'),
+    ("the chunk root's padding reads one byte past the input", "src/ffi_chunk_root.rs",
+     "let v = if", "n >= piece + 16", "n + 1 >= piece + 16",
+     "kani_proofs::sse41_chunk_root", "Failed Checks: memcpy source region readable"),
 ]
 
 

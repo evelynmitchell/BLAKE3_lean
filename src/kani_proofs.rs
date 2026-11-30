@@ -386,11 +386,15 @@ fn mode_flags() -> u8 {
 
 /// tree::hash, the one-shot walk every whole-input hash takes, on
 /// `platform` at exactly `len` bytes of input.
+// Each input and output is cut from the end of its buffer: Kani checks an
+// access against the buffer, not the slice, so only there is an access
+// past the slice's end reported (an over-read cut from the front passed,
+// #46).
 fn tree_at(platform: Platform, cpu: Option<u8>, len: usize) {
     on_cpu(platform, cpu);
     let input = [0u8; TREE_MAX];
     let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform };
-    let _ = crate::tree::hash(&k, &input[..len]);
+    let _ = crate::tree::hash(&k, &input[TREE_MAX - len..]);
 }
 
 // Every shape tree::hash and the chunk step take, by length: none, a byte,
@@ -593,9 +597,11 @@ fn chunks_at(platform: Platform, cpu: Option<u8>, whole: usize, blocks: usize) {
     let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform };
     let counter: u64 = kani::any();
     kani::assume(counter <= 1 << 54);
+    // Exactly the room the trait asks for, cut from the end of the array.
     let mut out = [[0u8; OUT_LEN]; 32];
-    let n = crate::tree::Kernels::chunks(&k, &INPUT[..len], counter, &mut out);
-    assert_eq!(n, len.div_ceil(CHUNK_LEN), "chunks returns its chunk count");
+    let room = len.div_ceil(CHUNK_LEN);
+    let n = crate::tree::Kernels::chunks(&k, &INPUT[INPUT.len() - len..], counter, &mut out[32 - room..]);
+    assert_eq!(n, room, "chunks returns its chunk count");
 }
 
 macro_rules! chunks_harnesses {
@@ -956,7 +962,7 @@ fn parents_at(platform: Platform, cpu: Option<u8>, children: usize) {
     let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform };
     let mut out = [[0u8; OUT_LEN]; 32];
     let room = children.div_ceil(2);
-    let n = crate::tree::Kernels::parents(&k, &CHILDREN[..children], &mut out[..room]);
+    let n = crate::tree::Kernels::parents(&k, &CHILDREN[CHILDREN.len() - children..], &mut out[32 - room..]);
     assert_eq!(n, room, "parents returns its parent count, an odd child included");
 }
 
@@ -1083,7 +1089,7 @@ fn chunk_root_on(platform: Platform, cpu: Option<u8>) {
     let len: usize = kani::any();
     kani::assume(len <= CHUNK_LEN);
     let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform };
-    let _ = crate::tree::Kernels::chunk_root(&k, &INPUT[..len]);
+    let _ = crate::tree::Kernels::chunk_root(&k, &INPUT[CHUNK_LEN - len..]);
 }
 
 /// `PlatformKernels::parent_root` on any two children, with any mode's
