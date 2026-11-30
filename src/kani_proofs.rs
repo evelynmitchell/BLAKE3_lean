@@ -980,12 +980,153 @@ macro_rules! avx512_parents_harnesses {
     };
 }
 
-// One harness a count, every count the walk can pass: 2 to 2 degree.
+// One harness a count, every count the walk can pass: 2 to 2 degree
+// (18 to 38 s each, under 0.8 GB, so every count costs less than choosing).
 parents_harnesses! {
+    sse41_parents_2: Platform::SSE41, 2;
+    sse41_parents_3: Platform::SSE41, 3;
+    sse41_parents_4: Platform::SSE41, 4;
+    sse41_parents_5: Platform::SSE41, 5;
+    sse41_parents_6: Platform::SSE41, 6;
+    sse41_parents_7: Platform::SSE41, 7;
     sse41_parents_8: Platform::SSE41, 8;
+    avx2_parents_2: Platform::AVX2, 2;
+    avx2_parents_3: Platform::AVX2, 3;
+    avx2_parents_4: Platform::AVX2, 4;
+    avx2_parents_5: Platform::AVX2, 5;
+    avx2_parents_6: Platform::AVX2, 6;
+    avx2_parents_7: Platform::AVX2, 7;
+    avx2_parents_8: Platform::AVX2, 8;
+    avx2_parents_9: Platform::AVX2, 9;
+    avx2_parents_10: Platform::AVX2, 10;
+    avx2_parents_11: Platform::AVX2, 11;
+    avx2_parents_12: Platform::AVX2, 12;
+    avx2_parents_13: Platform::AVX2, 13;
+    avx2_parents_14: Platform::AVX2, 14;
+    avx2_parents_15: Platform::AVX2, 15;
+    avx2_parents_16: Platform::AVX2, 16;
 }
 
 avx512_parents_harnesses! {
+    avx512_parents_2: 2;
+    avx512_parents_3: 3;
+    avx512_parents_4: 4;
+    avx512_parents_5: 5;
+    avx512_parents_6: 6;
+    avx512_parents_7: 7;
+    avx512_parents_8: 8;
+    avx512_parents_9: 9;
+    avx512_parents_10: 10;
+    avx512_parents_11: 11;
+    avx512_parents_12: 12;
+    avx512_parents_13: 13;
+    avx512_parents_14: 14;
+    avx512_parents_15: 15;
+    avx512_parents_16: 16;
+    avx512_parents_17: 17;
+    avx512_parents_18: 18;
+    avx512_parents_19: 19;
+    avx512_parents_20: 20;
+    avx512_parents_21: 21;
+    avx512_parents_22: 22;
+    avx512_parents_23: 23;
+    avx512_parents_24: 24;
+    avx512_parents_25: 25;
+    avx512_parents_26: 26;
+    avx512_parents_27: 27;
+    avx512_parents_28: 28;
+    avx512_parents_29: 29;
+    avx512_parents_30: 30;
+    avx512_parents_31: 31;
+    avx512_parents_32: 32;
     avx512_parents_33: 33;
+    avx512_parents_34: 34;
+    avx512_parents_35: 35;
+    avx512_parents_36: 36;
+    avx512_parents_37: 37;
+    avx512_parents_38: 38;
+    avx512_parents_39: 39;
+    avx512_parents_40: 40;
+    avx512_parents_41: 41;
+    avx512_parents_42: 42;
+    avx512_parents_43: 43;
+    avx512_parents_44: 44;
+    avx512_parents_45: 45;
+    avx512_parents_46: 46;
+    avx512_parents_47: 47;
+    avx512_parents_48: 48;
+    avx512_parents_49: 49;
+    avx512_parents_50: 50;
+    avx512_parents_51: 51;
+    avx512_parents_52: 52;
+    avx512_parents_53: 53;
+    avx512_parents_54: 54;
+    avx512_parents_55: 55;
+    avx512_parents_56: 56;
+    avx512_parents_57: 57;
+    avx512_parents_58: 58;
+    avx512_parents_59: 59;
+    avx512_parents_60: 60;
+    avx512_parents_61: 61;
+    avx512_parents_62: 62;
+    avx512_parents_63: 63;
     avx512_parents_64: 64;
+}
+
+/// `PlatformKernels::chunk_root` at any length up to a chunk (the walk's
+/// calls), with any mode's flags: its one kernel call stays in contract.
+/// One harness a platform: the padding loop runs four times whatever the
+/// length, so no loop unwinds to a symbolic length.
+fn chunk_root_on(platform: Platform, cpu: Option<u8>) {
+    on_cpu(platform, cpu);
+    static INPUT: [u8; CHUNK_LEN] = [0u8; CHUNK_LEN];
+    let len: usize = kani::any();
+    kani::assume(len <= CHUNK_LEN);
+    let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform };
+    let _ = crate::tree::Kernels::chunk_root(&k, &INPUT[..len]);
+}
+
+/// `PlatformKernels::parent_root` on any two children, with any mode's
+/// flags: its compression stays in contract.
+fn parent_root_on(platform: Platform, cpu: Option<u8>) {
+    on_cpu(platform, cpu);
+    let children: [crate::tree::Cv; 2] = kani::any();
+    let k = crate::tree::PlatformKernels { key: IV, flags: mode_flags(), platform };
+    let _ = crate::tree::Kernels::parent_root(&k, &children);
+}
+
+x86_harness! {
+    fn sse41_chunk_root() {
+        chunk_root_on(Platform::SSE41, None);
+    }
+}
+
+x86_harness! {
+    fn avx2_chunk_root() {
+        chunk_root_on(Platform::AVX2, None);
+    }
+}
+
+avx512_harness! {
+    avx512_chunk_root, |cpu| {
+        chunk_root_on(Platform::AVX512, cpu);
+    }
+}
+
+x86_harness! {
+    fn sse41_parent_root() {
+        parent_root_on(Platform::SSE41, None);
+    }
+}
+
+x86_harness! {
+    fn avx2_parent_root() {
+        parent_root_on(Platform::AVX2, None);
+    }
+}
+
+avx512_harness! {
+    avx512_parent_root, |cpu| {
+        parent_root_on(Platform::AVX512, cpu);
+    }
 }
