@@ -82,6 +82,12 @@ CONTROLS = [
     ("the chunk root's padding reads one byte past the input", "src/ffi_chunk_root.rs",
      "let v = if", "n >= piece + 16", "n + 1 >= piece + 16",
      "kani_proofs::sse41_chunk_root", "Failed Checks: memcpy source region readable"),
+    ("the Hasher's row narrowing hands parents an odd count of children", "src/hasher.rs",
+     "for _ in 0..n.trailing_zeros() - 1 {", "p.parents(&a[..n],", "p.parents(&a[..n - 1],",
+     "kani_proofs::hasher_core_4_groups", 'Failed Checks: "parents: an even count of children"'),
+    ("the chunk state compresses one block past its input", "src/hasher.rs",
+     "if input.len() > BLOCK_LEN {", "(input.len() - 1) / BLOCK_LEN;", "(input.len() - 1) / BLOCK_LEN + 1;",
+     "kani_proofs::sse41_absorb", "Failed Checks: assertion failed: blocks.len() >= count * BLOCK_LEN"),
 ]
 
 

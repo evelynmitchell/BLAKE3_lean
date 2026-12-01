@@ -13,9 +13,12 @@ bound hands a kernel a call outside its contract, for:
 - the one-shot tree walk (`tree::hash`), at every SIMD degree;
 - each of the walk's steps on the real dispatch (`PlatformKernels`):
   `chunks` at every shape it dispatches on, `parents` at every count the
-  walk can pass, and `chunk_root` and `parent_root`.
+  walk can pass, and `chunk_root` and `parent_root`;
+- the incremental `Hasher`: its update loop (`feed`, `fill` and the
+  stack of chaining values) at every SIMD degree, its chunk state, its
+  output reader at any position, and its mode flags.
 
-The `Hasher`, the batch APIs and the AArch64 kernels are next.
+The batch and `throughput` APIs and the AArch64 kernels are next.
 
 ## How it works
 
@@ -57,6 +60,21 @@ each call and returns what the trait promises, so the walk is shown to
 call only inside those terms. Then `PlatformKernels`' own methods are
 proved, on the real dispatch and stubs, for every call inside them. A
 few lengths are also run end to end as a cross-check.
+
+**The `Hasher` the same way.** Its update loop is generic over traits
+(`Chunk`, `Parent`, `Feed`, `Nodes`), so it's proved over a stand-in
+(`Steps`, `StepChunk`) that asserts each trait method's terms:
+
+- a chunk takes at most its room, and advances only when empty;
+- `parents` takes an even count of 2 to 2 × `MAX_SIMD_DEGREE` children,
+  with room for each parent;
+- a subtree is a power of two whole chunks, its counter a multiple of
+  its size.
+
+Then what the real traits reach is proved on the real dispatch:
+`parents` at every count the stack's rows pass, the chunk state's
+`absorb`, and the output reader. A few piece sequences are also run end
+to end, on each CPU.
 
 The crate's assembly isn't compiled into the model
 (`--ignore-global-asm`), so a kernel without a stub on a reached path
@@ -132,7 +150,7 @@ three things:
    both of these allow:
    - half the CPUs;
    - the available memory at 6 GB each.
-3. It runs the four controls.
+3. It runs the six controls.
 
 It reports each harness's time and ends with
 `all harnesses verified and every control caught`, exiting 0. Any other
@@ -187,6 +205,10 @@ the failure it names:
 - **The chunk root's padding reads one byte past its input.** Kani
   reports the copy's source as unreadable. This control fails only
   because the input is cut from the end of its buffer (below).
+- **The `Hasher`'s row narrowing hands `parents` one child short.** The
+  stand-in's terms fail: "parents: an even count of children".
+- **The chunk state compresses one block past its input.** The
+  wrapper's check fails: `blocks.len() >= count * BLOCK_LEN`.
 
 The checker counts a control as caught only when that exact failure is
 reported. Twice that refused a false pass:
@@ -204,8 +226,17 @@ Both were reported as missed, not as caught.
   `Platform::xof_many` overflowing near `u64::MAX`. Its one caller,
   `OutputReader::fill`, passes a byte position divided by 64, at most
   2^58, and asserts the output fits. The harness now states that bound as
-  its assumption, with the reason. When the `Hasher` harnesses come, they
-  will check that the bound holds.
+  its assumption, with the reason, and the reader harnesses show it
+  holds: from any position, every call keeps it.
+- **A trait's doc that said less than the loop asked.** `Feed::subtree_cv`
+  said it took a subtree larger than a chunk; `feed` asks it before it
+  tells a chunk from a larger subtree. The stand-in, written from the
+  doc, failed on it. The doc now says a chunk or more, and every
+  implementation already took one.
+- **`parents` past twice the degree.** The tree walk passes at most 2 ×
+  degree children, but the `Hasher`'s rows pass up to 64 on every
+  platform. The `parents` harnesses now cover every even count to 64 on
+  SSE4.1 and AVX2, as on AVX-512.
 - **A gap in the harnesses: slices cut from the front.** Kani checks an
   access against the whole buffer, not the slice a harness passes. The
   first `chunks` and tree harnesses cut each input from the front of a
@@ -216,8 +247,9 @@ Both were reported as missed, not as caught.
   the outputs give exactly the room the trait promises. Rerun so, every
   harness verifies: the code kept its promise, which the old harnesses
   couldn't have shown.
-- **No caller fault found yet.** The SSE4.1, AVX2 and AVX-512 dispatch
-  keeps every kernel inside its contract at every count and size above.
+- **No caller fault found yet.** The SSE4.1, AVX2 and AVX-512 dispatch,
+  the tree and the `Hasher` keep every kernel inside its contract at
+  every count and size above.
 
 ## What the bounds cost, and what was learned
 
@@ -286,10 +318,9 @@ that comparison.
 
 ## Not yet covered
 
-- **The x86-64 callers above `Platform`:**
-  - the `Hasher`'s `update` and `finalize`, which must also show the
-    counter (at most 2^58) and mode-flags bounds the harnesses assume;
-  - the batch and `throughput` entry points.
+- **The x86-64 callers above `Platform`:** the batch and `throughput`
+  entry points, and with them `Mode::DeriveKey`, which hashes its
+  context through `hash_serial` before the `Hasher` starts.
 - **The kernels those callers reach, which aren't stubbed yet:** the
   output kernels (`output16`, `output8`), packed and counter.
 - **AArch64:** NEON and SME2, the same way, once x86-64 is done.

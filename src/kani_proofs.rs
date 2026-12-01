@@ -170,11 +170,15 @@ unsafe extern "C" fn chunk_root(input: *const u8, _key: *const u32, last: *const
     }
 }
 
-/// Every x86-64 kernel `Platform` reaches, and the CPU's features.
+/// Every x86-64 kernel `Platform` reaches, and the CPU's features. Loops
+/// unwind 34 times, or `unwind N` times.
 macro_rules! x86_harness {
     ($(#[$meta:meta])* fn $name:ident() $body:block) => {
+        x86_harness! { unwind 34, $(#[$meta])* fn $name() $body }
+    };
+    (unwind $unwind:literal, $(#[$meta:meta])* fn $name:ident() $body:block) => {
         #[kani::proof]
-        #[kani::unwind(34)]
+        #[kani::unwind($unwind)]
         #[kani::stub(crate::platform::read_x86_features, read_x86_features)]
         #[kani::stub(crate::sse41::ffi::blake3_servil_compress_in_place_sse41, compress_in_place)]
         #[kani::stub(crate::sse41::ffi::blake3_servil_compress_xof_sse41, compress_xof)]
@@ -1453,16 +1457,38 @@ x86_harness! {
 /// `extended` assumes, and the counter never overflows. A root node from
 /// chunk zero, as every root is, with any flags (the kernels take any).
 fn reader_at(platform: Platform, cpu: Option<u8>, len: usize) {
+    let mut reader = any_reader(platform, cpu);
+    reader.set_position(kani::any());
+    let n = std::io::Read::read(&mut reader, &mut buf()[READ_MAX - len..]).unwrap();
+    assert!(n <= len, "read reads at most what it is asked");
+}
+
+/// AVX-512's `xof_many` loops by its count, so a length `read` cuts at
+/// the output's end, from a position left open, unwinds to the bound: CBMC
+/// ran out of memory at every length. That cut is `read`'s own code, shown
+/// on SSE4.1 and AVX2 above; here `fill`, which `read` calls, reads `len`
+/// bytes from any block counter that leaves room for them, `offset` bytes
+/// into its block.
+fn fill_at(cpu: Option<u8>, offset: u8, len: usize) {
+    let mut reader = any_reader(Platform::AVX512, cpu);
+    let counter: u64 = kani::any();
+    kani::assume(counter <= (u64::MAX - u64::from(offset) - len as u64) / BLOCK_LEN as u64);
+    reader.set_position(counter * BLOCK_LEN as u64 + u64::from(offset));
+    reader.fill(&mut buf()[READ_MAX - len..]);
+}
+
+const READ_MAX: usize = 34 * BLOCK_LEN - 1;
+
+fn buf() -> [u8; READ_MAX] {
+    [0u8; READ_MAX]
+}
+
+fn any_reader(platform: Platform, cpu: Option<u8>) -> crate::OutputReader {
     on_cpu(platform, cpu);
-    const MAX: usize = 33 * BLOCK_LEN + BLOCK_LEN - 1;
-    let mut buf = [0u8; MAX];
     let block_len: u8 = kani::any();
     kani::assume(usize::from(block_len) <= BLOCK_LEN);
     let output = crate::Output { block: kani::any(), input_chaining_value: *IV, block_len, counter: 0, flags: kani::any(), platform };
-    let mut reader = crate::OutputReader::new(output);
-    reader.set_position(kani::any());
-    let n = std::io::Read::read(&mut reader, &mut buf[MAX - len..]).unwrap();
-    assert!(n <= len, "read reads at most what it is asked");
+    crate::OutputReader::new(output)
 }
 
 macro_rules! reader_harnesses {
@@ -1476,17 +1502,17 @@ macro_rules! reader_harnesses {
 }
 
 macro_rules! avx512_reader_harnesses {
-    ($($name:ident: $len:expr;)*) => {
+    ($($name:ident: $offset:expr, $len:expr;)*) => {
         $(avx512_harness! {
             $name, |cpu| {
-                reader_at(Platform::AVX512, cpu, $len);
+                fill_at(cpu, $offset, $len);
             }
         })*
     };
 }
 
-// A byte, a block, a block and the most past one, and on AVX-512 a
-// kernel call's 32 blocks and the most past them, each from any position.
+// A byte, a block, and a block and the most past it, each from any
+// position: the output's end included, where `read` cuts the length.
 reader_harnesses! {
     sse41_reader_1: Platform::SSE41, 1;
     sse41_reader_64: Platform::SSE41, 64;
@@ -1496,17 +1522,21 @@ reader_harnesses! {
     avx2_reader_191: Platform::AVX2, 3 * BLOCK_LEN - 1;
 }
 
+// The whole blocks `fill` hands `xof_many`: none (a tail), one, two after
+// a partial block, a kernel call's 32, and 33 after a partial block.
 avx512_reader_harnesses! {
-    avx512_reader_1: 1;
-    avx512_reader_64: 64;
-    avx512_reader_191: 3 * BLOCK_LEN - 1;
-    avx512_reader_2048: 32 * BLOCK_LEN;
-    avx512_reader_2175: 34 * BLOCK_LEN - 1;
+    avx512_fill_1: 0, 1;
+    avx512_fill_64: 0, BLOCK_LEN;
+    avx512_fill_191: 1, 3 * BLOCK_LEN - 1;
+    avx512_fill_2048: 0, 32 * BLOCK_LEN;
+    avx512_fill_2175: 1, 34 * BLOCK_LEN - 1;
 }
 
 /// The flags a Hasher hands its kernels are its `Domain`'s, one of the
 /// modes' (`mode_flags`, which the kernel harnesses assume): for each mode,
-/// with any key and a short context.
+/// with any key. `DeriveKey` hashes its context through `hash_serial`
+/// first, a `throughput` entry point, so it waits for those harnesses
+/// (past 80 minutes and 13 GB here); its flags are the same literal.
 #[kani::proof]
 #[kani::stub(crate::platform::read_x86_features, read_x86_features)]
 #[kani::stub(crate::sse41::ffi::blake3_servil_compress_in_place_sse41, compress_in_place)]
@@ -1517,23 +1547,28 @@ fn domain_flags() {
     on_cpu(Platform::SSE41, None);
     let key: [u8; 32] = kani::any();
     let context_key: crate::ContextKey = kani::any();
-    for mode in [crate::Mode::Plain, crate::Mode::Keyed(&key), crate::Mode::DeriveKey("ctx"), crate::Mode::DeriveKeyWith(&context_key)] {
+    for mode in [crate::Mode::Plain, crate::Mode::Keyed(&key), crate::Mode::DeriveKeyWith(&context_key)] {
         let flags = crate::Domain::from_mode(mode).flags();
         assert!([0, crate::KEYED_HASH, crate::DERIVE_KEY_MATERIAL].contains(&flags), "a Hasher's flags are a mode's");
     }
 }
 
 /// The Hasher end to end on the CPU `cpu` (its platform the one `detect`
-/// picks there): fed `pieces` in turn, in the plain mode or keyed (Kani
-/// chooses), with `finalize` after each and `finalize_xof` read for a
-/// block at the end. A cross-check of the two parts above at a few
-/// sequences, through the stage and every path `finalize` takes.
-fn hasher_at(cpu: u8, pieces: &[usize]) {
+/// picks there): fed `pieces` in turn, in the plain mode or keyed with any
+/// key, with `finalize` after each and `finalize_xof` read for a block at
+/// the end. The mode is the harness's: left open, the paths that ask
+/// whether it is plain doubled, and the empty message ran past 10 minutes
+/// where each mode alone takes under a minute. A cross-check of the two parts above at a few
+/// sequences, through the stage and every path `finalize` takes. Loops
+/// unwind 66 times: `block_root` checks a block's padding byte by byte.
+fn hasher_at(cpu: u8, keyed: bool, pieces: &[usize]) {
     on_cpu(Platform::SSE41, Some(cpu));
+    // What `initialize` records once its self-test has passed.
+    Platform::detect_unchecked().record();
     const LEN: usize = 2 * G + BLOCK_LEN;
     static INPUT: [u8; LEN] = [0u8; LEN];
     let key: [u8; 32] = kani::any();
-    let mode = if kani::any() { crate::Mode::Plain } else { crate::Mode::Keyed(&key) };
+    let mode = if keyed { crate::Mode::Keyed(&key) } else { crate::Mode::Plain };
     let mut hasher = crate::Hasher::new(mode, None);
     for &len in pieces {
         hasher.update(&INPUT[LEN - len..]);
@@ -1548,23 +1583,33 @@ macro_rules! hasher_harnesses {
         $(mod $name {
             use super::*;
             x86_harness! {
+                unwind 66,
                 fn sse41() {
-                    hasher_at(CPUS[1], &$pieces);
+                    hasher_at(CPUS[1], false, &$pieces);
                 }
             }
             x86_harness! {
+                unwind 66,
+                fn sse41_keyed() {
+                    hasher_at(CPUS[1], true, &$pieces);
+                }
+            }
+            x86_harness! {
+                unwind 66,
                 fn avx2() {
-                    hasher_at(CPUS[2], &$pieces);
+                    hasher_at(CPUS[2], false, &$pieces);
                 }
             }
             x86_harness! {
+                unwind 66,
                 fn avx512_narrow() {
-                    hasher_at(NARROW, &$pieces);
+                    hasher_at(NARROW, false, &$pieces);
                 }
             }
             x86_harness! {
+                unwind 66,
                 fn avx512_wide() {
-                    hasher_at(WIDE, &$pieces);
+                    hasher_at(WIDE, false, &$pieces);
                 }
             }
         })*
