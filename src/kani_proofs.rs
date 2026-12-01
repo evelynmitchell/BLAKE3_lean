@@ -1013,6 +1013,64 @@ parents_harnesses! {
     avx2_parents_16: Platform::AVX2, 16;
 }
 
+// The Hasher's calls (HasherHooks::parents, from the stack's rows): an
+// even count of children past 2 degree, up to 2 MAX_SIMD_DEGREE, on the
+// same function as the tree's. AVX-512's are the counts above.
+parents_harnesses! {
+    sse41_parents_10: Platform::SSE41, 10;
+    sse41_parents_12: Platform::SSE41, 12;
+    sse41_parents_14: Platform::SSE41, 14;
+    sse41_parents_16: Platform::SSE41, 16;
+    sse41_parents_18: Platform::SSE41, 18;
+    sse41_parents_20: Platform::SSE41, 20;
+    sse41_parents_22: Platform::SSE41, 22;
+    sse41_parents_24: Platform::SSE41, 24;
+    sse41_parents_26: Platform::SSE41, 26;
+    sse41_parents_28: Platform::SSE41, 28;
+    sse41_parents_30: Platform::SSE41, 30;
+    sse41_parents_32: Platform::SSE41, 32;
+    sse41_parents_34: Platform::SSE41, 34;
+    sse41_parents_36: Platform::SSE41, 36;
+    sse41_parents_38: Platform::SSE41, 38;
+    sse41_parents_40: Platform::SSE41, 40;
+    sse41_parents_42: Platform::SSE41, 42;
+    sse41_parents_44: Platform::SSE41, 44;
+    sse41_parents_46: Platform::SSE41, 46;
+    sse41_parents_48: Platform::SSE41, 48;
+    sse41_parents_50: Platform::SSE41, 50;
+    sse41_parents_52: Platform::SSE41, 52;
+    sse41_parents_54: Platform::SSE41, 54;
+    sse41_parents_56: Platform::SSE41, 56;
+    sse41_parents_58: Platform::SSE41, 58;
+    sse41_parents_60: Platform::SSE41, 60;
+    sse41_parents_62: Platform::SSE41, 62;
+    sse41_parents_64: Platform::SSE41, 64;
+    avx2_parents_18: Platform::AVX2, 18;
+    avx2_parents_20: Platform::AVX2, 20;
+    avx2_parents_22: Platform::AVX2, 22;
+    avx2_parents_24: Platform::AVX2, 24;
+    avx2_parents_26: Platform::AVX2, 26;
+    avx2_parents_28: Platform::AVX2, 28;
+    avx2_parents_30: Platform::AVX2, 30;
+    avx2_parents_32: Platform::AVX2, 32;
+    avx2_parents_34: Platform::AVX2, 34;
+    avx2_parents_36: Platform::AVX2, 36;
+    avx2_parents_38: Platform::AVX2, 38;
+    avx2_parents_40: Platform::AVX2, 40;
+    avx2_parents_42: Platform::AVX2, 42;
+    avx2_parents_44: Platform::AVX2, 44;
+    avx2_parents_46: Platform::AVX2, 46;
+    avx2_parents_48: Platform::AVX2, 48;
+    avx2_parents_50: Platform::AVX2, 50;
+    avx2_parents_52: Platform::AVX2, 52;
+    avx2_parents_54: Platform::AVX2, 54;
+    avx2_parents_56: Platform::AVX2, 56;
+    avx2_parents_58: Platform::AVX2, 58;
+    avx2_parents_60: Platform::AVX2, 60;
+    avx2_parents_62: Platform::AVX2, 62;
+    avx2_parents_64: Platform::AVX2, 64;
+}
+
 avx512_parents_harnesses! {
     avx512_parents_2: 2;
     avx512_parents_3: 3;
@@ -1347,4 +1405,42 @@ core_harnesses! {
     hasher_core_32_ragged: 32, 3;
     hasher_core_32_mixed: 32, 4;
     hasher_core_32_halving: 32, 5;
+}
+
+/// A chunk's state (`ChunkState::absorb`, the Hasher's chunk step) on
+/// `platform`, fed two pieces of any lengths that fit a chunk, then its
+/// output as a chaining value and as the root: every compression stays in
+/// contract, and nothing overflows its count. Two pieces are every call:
+/// the first leaves every state a chunk can be in (any whole blocks
+/// compressed and 1 to 64 bytes waiting), and the second is any call on it.
+fn absorb_on(platform: Platform) {
+    on_cpu(platform, None);
+    static INPUT: [u8; CHUNK_LEN] = [0u8; CHUNK_LEN];
+    let mut state = crate::hasher::ChunkState::new(IV, kani::any(), mode_flags(), platform);
+    for _ in 0..2 {
+        let len: usize = kani::any();
+        kani::assume(len <= CHUNK_LEN - state.count());
+        state.absorb(&INPUT[CHUNK_LEN - len..]);
+    }
+    let output = state.output();
+    let _ = output.chaining_value();
+    let _ = output.root_bytes();
+}
+
+x86_harness! {
+    fn sse41_absorb() {
+        absorb_on(Platform::SSE41);
+    }
+}
+
+x86_harness! {
+    fn avx2_absorb() {
+        absorb_on(Platform::AVX2);
+    }
+}
+
+x86_harness! {
+    fn avx512_absorb() {
+        absorb_on(Platform::AVX512);
+    }
 }
