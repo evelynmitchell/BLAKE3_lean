@@ -1444,3 +1444,145 @@ x86_harness! {
         absorb_on(Platform::AVX512);
     }
 }
+
+/// The bound the extended-output harnesses assume, shown: an
+/// `OutputReader` at any position (`set_position`, as a seek leaves it)
+/// reads `len` bytes through `Read::read`, which reads up to the output's
+/// end and through `fill` reaches `xof_many` and `compress_xof`. Every call
+/// keeps the counter at most `u64::MAX / 64` with its blocks after it, as
+/// `extended` assumes, and the counter never overflows. A root node from
+/// chunk zero, as every root is, with any flags (the kernels take any).
+fn reader_at(platform: Platform, cpu: Option<u8>, len: usize) {
+    on_cpu(platform, cpu);
+    const MAX: usize = 33 * BLOCK_LEN + BLOCK_LEN - 1;
+    let mut buf = [0u8; MAX];
+    let block_len: u8 = kani::any();
+    kani::assume(usize::from(block_len) <= BLOCK_LEN);
+    let output = crate::Output { block: kani::any(), input_chaining_value: *IV, block_len, counter: 0, flags: kani::any(), platform };
+    let mut reader = crate::OutputReader::new(output);
+    reader.set_position(kani::any());
+    let n = std::io::Read::read(&mut reader, &mut buf[MAX - len..]).unwrap();
+    assert!(n <= len, "read reads at most what it is asked");
+}
+
+macro_rules! reader_harnesses {
+    ($($name:ident: $platform:expr, $len:expr;)*) => {
+        $(x86_harness! {
+            fn $name() {
+                reader_at($platform, None, $len);
+            }
+        })*
+    };
+}
+
+macro_rules! avx512_reader_harnesses {
+    ($($name:ident: $len:expr;)*) => {
+        $(avx512_harness! {
+            $name, |cpu| {
+                reader_at(Platform::AVX512, cpu, $len);
+            }
+        })*
+    };
+}
+
+// A byte, a block, a block and the most past one, and on AVX-512 a
+// kernel call's 32 blocks and the most past them, each from any position.
+reader_harnesses! {
+    sse41_reader_1: Platform::SSE41, 1;
+    sse41_reader_64: Platform::SSE41, 64;
+    sse41_reader_191: Platform::SSE41, 3 * BLOCK_LEN - 1;
+    avx2_reader_1: Platform::AVX2, 1;
+    avx2_reader_64: Platform::AVX2, 64;
+    avx2_reader_191: Platform::AVX2, 3 * BLOCK_LEN - 1;
+}
+
+avx512_reader_harnesses! {
+    avx512_reader_1: 1;
+    avx512_reader_64: 64;
+    avx512_reader_191: 3 * BLOCK_LEN - 1;
+    avx512_reader_2048: 32 * BLOCK_LEN;
+    avx512_reader_2175: 34 * BLOCK_LEN - 1;
+}
+
+/// The flags a Hasher hands its kernels are its `Domain`'s, one of the
+/// modes' (`mode_flags`, which the kernel harnesses assume): for each mode,
+/// with any key and a short context.
+#[kani::proof]
+#[kani::stub(crate::platform::read_x86_features, read_x86_features)]
+#[kani::stub(crate::sse41::ffi::blake3_servil_compress_in_place_sse41, compress_in_place)]
+#[kani::stub(crate::avx512::ffi::blake3_servil_compress_in_place_avx512, compress_in_place)]
+#[kani::stub(crate::chunk_root::ffi::blake3_servil_sse41_chunk_root, chunk_root)]
+#[kani::stub(crate::chunk_root::ffi::blake3_servil_avx512_chunk_root, chunk_root)]
+fn domain_flags() {
+    on_cpu(Platform::SSE41, None);
+    let key: [u8; 32] = kani::any();
+    let context_key: crate::ContextKey = kani::any();
+    for mode in [crate::Mode::Plain, crate::Mode::Keyed(&key), crate::Mode::DeriveKey("ctx"), crate::Mode::DeriveKeyWith(&context_key)] {
+        let flags = crate::Domain::from_mode(mode).flags();
+        assert!([0, crate::KEYED_HASH, crate::DERIVE_KEY_MATERIAL].contains(&flags), "a Hasher's flags are a mode's");
+    }
+}
+
+/// The Hasher end to end on the CPU `cpu` (its platform the one `detect`
+/// picks there): fed `pieces` in turn, in the plain mode or keyed (Kani
+/// chooses), with `finalize` after each and `finalize_xof` read for a
+/// block at the end. A cross-check of the two parts above at a few
+/// sequences, through the stage and every path `finalize` takes.
+fn hasher_at(cpu: u8, pieces: &[usize]) {
+    on_cpu(Platform::SSE41, Some(cpu));
+    const LEN: usize = 2 * G + BLOCK_LEN;
+    static INPUT: [u8; LEN] = [0u8; LEN];
+    let key: [u8; 32] = kani::any();
+    let mode = if kani::any() { crate::Mode::Plain } else { crate::Mode::Keyed(&key) };
+    let mut hasher = crate::Hasher::new(mode, None);
+    for &len in pieces {
+        hasher.update(&INPUT[LEN - len..]);
+        let _ = hasher.finalize();
+    }
+    let mut out = [0u8; BLOCK_LEN];
+    hasher.finalize_xof().fill(&mut out);
+}
+
+macro_rules! hasher_harnesses {
+    ($($name:ident: $pieces:expr;)*) => {
+        $(mod $name {
+            use super::*;
+            x86_harness! {
+                fn sse41() {
+                    hasher_at(CPUS[1], &$pieces);
+                }
+            }
+            x86_harness! {
+                fn avx2() {
+                    hasher_at(CPUS[2], &$pieces);
+                }
+            }
+            x86_harness! {
+                fn avx512_narrow() {
+                    hasher_at(NARROW, &$pieces);
+                }
+            }
+            x86_harness! {
+                fn avx512_wide() {
+                    hasher_at(WIDE, &$pieces);
+                }
+            }
+        })*
+    };
+}
+
+// The stage's paths and finalize's: nothing; a block or less (the padded
+// first block, `block_root`); a block and a byte, in one piece and two;
+// a chunk and a byte; the stage reaching its boundary from two pieces;
+// a group and a byte in one piece (the group to the core whole); and a
+// byte staged before a group.
+hasher_harnesses! {
+    hasher_empty: [];
+    hasher_byte: [1];
+    hasher_block_and_byte: [BLOCK_LEN + 1];
+    hasher_block_then_byte: [BLOCK_LEN, 1];
+    hasher_chunk_and_byte: [CHUNK_LEN + 1];
+    hasher_to_boundary: [G - 1, 2];
+    hasher_group_and_byte: [G + 1];
+    hasher_byte_then_group: [1, G];
+}
