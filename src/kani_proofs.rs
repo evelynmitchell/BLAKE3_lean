@@ -1380,9 +1380,11 @@ const SEQUENCES: [(&[usize], usize); 6] = [
 ];
 
 /// One harness a sequence and degree: several sequences in one harness
-/// grow superlinearly, as the tree's calls did. Halving runs at degrees 0,
-/// 4 and 8: at 16 and 32 CBMC ran out of memory at 15 GB, and the rows'
-/// collisions it reaches are the same code at every width.
+/// grow superlinearly, as the tree's calls did. Halving runs at every
+/// degree but 32: there it verifies alone in 30 minutes with CBMC at
+/// 13 GB (December 2), too much beside another harness on a 15 GB
+/// machine, and the rows' collisions it reaches are the same code at
+/// every width.
 macro_rules! core_harnesses {
     ($($name:ident: $degree:expr, $sequence:expr;)*) => {
         $(#[kani::proof]
@@ -1425,7 +1427,6 @@ core_harnesses! {
     hasher_core_32_groups: 32, 2;
     hasher_core_32_ragged: 32, 3;
     hasher_core_32_mixed: 32, 4;
-    hasher_core_32_halving: 32, 5;
 }
 
 /// A chunk's state (`ChunkState::absorb`, the Hasher's chunk step) on
