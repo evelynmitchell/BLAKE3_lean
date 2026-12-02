@@ -105,7 +105,7 @@ that count. A larger one costs time and adds no shape.
 | `sse41_reader_N`, `avx2_reader_N` | `OutputReader`'s `read`, from any position (`set_position`), the output's end included | N = 1, 64 and 191 bytes: a byte, a block, and a block and the most past it | 27–37 s each |
 | `avx512_fill_N` | `OutputReader::fill` on AVX-512, from any block counter with room, at a concrete offset in the block | 0, 1, 2, 32 and 33 whole blocks to `xof_many` | 1–4 s each |
 | `domain_flags` | the flags each `Mode` gives the `Hasher` | the plain, keyed and `DeriveKeyWith` modes, any key | 3 s |
-| `hasher_S::sse41`, `::sse41_keyed`, `::avx2`, `::avx512_narrow`, `::avx512_wide` | the `Hasher` end to end: `update`, `finalize` after each piece, then 64 bytes of `finalize_xof` | 6 piece sequences S: nothing, a block and a byte in one piece and two, a chunk and a byte, the stage reaching its boundary from two pieces, and a group and a byte (a partial block staged doesn't fit: below) | 13–148 s each |
+| `hasher_S::sse41`, `::sse41_keyed`, `::avx2`, `::avx512_narrow`, `::avx512_wide` | the `Hasher` end to end: `update`, `finalize` after each piece, then 64 bytes of `finalize_xof` | 6 piece sequences S: nothing, a block and a byte in one piece and two, a chunk and a byte, the stage reaching its boundary from two pieces, and a group and a byte (a partial block staged doesn't fit: below) | 13–159 s each |
 
 The `hash_many` harnesses use 1, 15 and 16 blocks: a block, the most
 below a chunk, and a whole chunk, which is the only size with
