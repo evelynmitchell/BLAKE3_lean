@@ -1457,7 +1457,7 @@ x86_harness! {
 /// `extended` assumes, and the counter never overflows. A root node from
 /// chunk zero, as every root is, with any flags (the kernels take any).
 fn reader_at(platform: Platform, cpu: Option<u8>, len: usize) {
-    let mut reader = any_reader(platform, cpu);
+    let mut reader = any_reader(platform, cpu, 0);
     reader.set_position(kani::any());
     let n = std::io::Read::read(&mut reader, &mut buf()[READ_MAX - len..]).unwrap();
     assert!(n <= len, "read reads at most what it is asked");
@@ -1468,12 +1468,14 @@ fn reader_at(platform: Platform, cpu: Option<u8>, len: usize) {
 /// ran out of memory at every length. That cut is `read`'s own code, shown
 /// on SSE4.1 and AVX2 above; here `fill`, which `read` calls, reads `len`
 /// bytes from any block counter that leaves room for them, `offset` bytes
-/// into its block.
+/// into its block. The two are set apart, as `set_position` leaves them:
+/// through it, the offset (an open position modulo 64) stayed open to
+/// CBMC, and so did `xof_many`'s count.
 fn fill_at(cpu: Option<u8>, offset: u8, len: usize) {
-    let mut reader = any_reader(Platform::AVX512, cpu);
     let counter: u64 = kani::any();
     kani::assume(counter <= (u64::MAX - u64::from(offset) - len as u64) / BLOCK_LEN as u64);
-    reader.set_position(counter * BLOCK_LEN as u64 + u64::from(offset));
+    let mut reader = any_reader(Platform::AVX512, cpu, counter);
+    reader.position_within_block = offset;
     reader.fill(&mut buf()[READ_MAX - len..]);
 }
 
@@ -1483,11 +1485,11 @@ fn buf() -> [u8; READ_MAX] {
     [0u8; READ_MAX]
 }
 
-fn any_reader(platform: Platform, cpu: Option<u8>) -> crate::OutputReader {
+fn any_reader(platform: Platform, cpu: Option<u8>, counter: u64) -> crate::OutputReader {
     on_cpu(platform, cpu);
     let block_len: u8 = kani::any();
     kani::assume(usize::from(block_len) <= BLOCK_LEN);
-    let output = crate::Output { block: kani::any(), input_chaining_value: *IV, block_len, counter: 0, flags: kani::any(), platform };
+    let output = crate::Output { block: kani::any(), input_chaining_value: *IV, block_len, counter, flags: kani::any(), platform };
     crate::OutputReader::new(output)
 }
 
@@ -1538,6 +1540,7 @@ avx512_reader_harnesses! {
 /// first, a `throughput` entry point, so it waits for those harnesses
 /// (past 80 minutes and 13 GB here); its flags are the same literal.
 #[kani::proof]
+#[kani::unwind(9)]
 #[kani::stub(crate::platform::read_x86_features, read_x86_features)]
 #[kani::stub(crate::sse41::ffi::blake3_servil_compress_in_place_sse41, compress_in_place)]
 #[kani::stub(crate::avx512::ffi::blake3_servil_compress_in_place_avx512, compress_in_place)]
