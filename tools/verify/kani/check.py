@@ -45,6 +45,7 @@ import json
 import os
 import queue
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -126,10 +127,17 @@ def environment():
     return env
 
 
+def whole_stack():
+    """The stack as large as the hard limit allows, for CBMC: at the usual
+    8 MiB it overflowed (status 139) on the Hasher's stage reaching its
+    boundary from two pieces, which verifies in 156 s with it unlimited."""
+    resource.setrlimit(resource.RLIMIT_STACK, (resource.getrlimit(resource.RLIMIT_STACK)[1],) * 2)
+
+
 def kani(env, tree, harness):
     """`cargo kani` in `tree` on one harness: (passed, its output)."""
     command = ["cargo", "kani"] + FLAGS + ["--harness", harness, "--exact"]
-    r = subprocess.run(command, cwd=tree, env=env, capture_output=True, text=True)
+    r = subprocess.run(command, cwd=tree, env=env, capture_output=True, text=True, preexec_fn=whole_stack)
     return r.returncode == 0, r.stdout + r.stderr
 
 
