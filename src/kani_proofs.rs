@@ -1624,11 +1624,12 @@ macro_rules! hasher_harnesses {
 // and a byte; the stage reaching its boundary from two pieces (a chunk
 // and a byte, then the rest); and a group and a byte in one piece (the
 // group to the core whole). A partial block staged (1 byte, and 63),
-// alone or before a group, runs CBMC past 14 GB: reading back the bytes
-// `pad_block` writes for a partial piece costs 8.6 GB inside the Hasher,
-// against 0.7 GB in a buffer of its own, and `finalize` reads them twice.
-// `pad_block` alone verifies in the `chunk_root` harnesses, and those and
-// `hasher_core` cover the kernel calls those sequences would make.
+// alone or before a group, runs CBMC past 14 GB: one byte of the stage
+// read back from inside the Hasher cost 5.9 GB at 64 bytes and 8.6 GB at
+// 63, against 0.5 and 0.8 GB in a buffer of its own, and `finalize` reads
+// more. `pad_block` alone verifies in the `chunk_root` harnesses, and
+// those and `hasher_core` cover the kernel calls those sequences would
+// make.
 hasher_harnesses! {
     hasher_empty: [];
     hasher_block_and_byte: [BLOCK_LEN + 1];

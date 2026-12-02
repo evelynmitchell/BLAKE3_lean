@@ -297,12 +297,19 @@ Both were reported as missed, not as caught.
   and CBMC ran out of memory at every length; the offset taken modulo 64
   of an open position stayed open too. A one-byte message ran out of
   memory at 14 GB, and so did 63 bytes, while 64 and 65 fit. Probes
-  traced it to reading back the bytes `pad_block` writes for a partial
-  16-byte piece: from inside the `Hasher` one such read cost 8.6 GB,
-  against 0.7 GB in a buffer of its own, and `finalize` reads them twice
-  (`block_root`'s check of the padding, and the kernel stub's read of
-  the block). `pad_block` alone verifies in seconds (`chunk_root`), and
-  the two-part proof covers each kernel call a partial block makes.
+  that pad a block and read back its last byte:
+
+  | | 64 bytes | 63 bytes |
+  |---|---|---|
+  | in a 16 KiB buffer of its own | 0.5 GB, 5,874 steps | 0.8 GB, 6,597 steps |
+  | in the `Hasher`'s stage | 5.9 GB, 199,166 steps | 8.6 GB, 199,889 steps |
+
+  The cost is reading the stage from inside the `Hasher` at all; a
+  partial piece adds 2.7 GB more, and `finalize` reads more than one
+  byte. It isn't the SAT formula: the solver takes under 60 ms in each,
+  and symbolic execution 10 s of a 73-100 s run, the rest in phases
+  CBMC doesn't time. The two-part proof covers each kernel call a
+  partial block makes.
 - **CBMC's stack.** The stage reaching its boundary from two pieces
   crashed CBMC (status 139) on every CPU at the usual 8 MiB stack, and
   verifies in 156 s at 3.3 GB with the stack unlimited. `check.py` now
@@ -350,8 +357,10 @@ that comparison.
   context through `hash_serial` before the `Hasher` starts.
 - **A partial block staged in the `Hasher`, end to end** (alone, or
   before a group): its padding read back inside the `Hasher` runs CBMC
-  past 14 GB. A stub for `pad_block` that writes the same bytes one by
-  one, proved equal to it, would likely bring it within reach.
+  past 14 GB, and where its time and memory go before symbolic
+  execution is not yet known. A stub for `pad_block` that writes the
+  same bytes one by one, proved equal to it, would remove the partial
+  piece's 2.7 GB, which may be enough: a whole block fits.
 - **The kernels those callers reach, which aren't stubbed yet:** the
   output kernels (`output16`, `output8`), packed and counter.
 - **AArch64:** NEON and SME2, the same way, once x86-64 is done.
