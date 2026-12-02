@@ -1619,18 +1619,23 @@ macro_rules! hasher_harnesses {
     };
 }
 
-// The stage's paths and finalize's: nothing; a block or less (the padded
-// first block, `block_root`); a block and a byte, in one piece and two;
-// a chunk and a byte; the stage reaching its boundary from two pieces;
-// a group and a byte in one piece (the group to the core whole); and a
-// byte staged before a group.
+// The stage's paths and finalize's: nothing; a partial block (the padded
+// first block, `block_root`); a block and a byte, in one piece and two; a
+// chunk and a byte; the stage reaching its boundary from two pieces; a
+// group and a byte in one piece (the group to the core whole); and a
+// partial block staged before a group. A byte alone ran out of memory at
+// 14 GB: `block_root`'s check of the padding reads 63 bytes of the
+// Hasher one by one after `pad_block`'s 16-byte stores; 63 bytes leave
+// one. And with 16 KiB less a byte first, `finalize` hashes that much
+// through `hash_serial_from`, which crashed CBMC; a chunk and a byte
+// first is `hasher_chunk_and_byte`'s.
 hasher_harnesses! {
     hasher_empty: [];
-    hasher_byte: [1];
+    hasher_partial_block: [BLOCK_LEN - 1];
     hasher_block_and_byte: [BLOCK_LEN + 1];
     hasher_block_then_byte: [BLOCK_LEN, 1];
     hasher_chunk_and_byte: [CHUNK_LEN + 1];
-    hasher_to_boundary: [G - 1, 2];
+    hasher_to_boundary: [CHUNK_LEN + 1, G - CHUNK_LEN - 1];
     hasher_group_and_byte: [G + 1];
-    hasher_byte_then_group: [1, G];
+    hasher_partial_then_group: [BLOCK_LEN - 1, G];
 }

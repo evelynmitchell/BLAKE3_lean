@@ -99,6 +99,13 @@ that count. A larger one costs time and adds no shape.
 | `sse41_chunk_root`, `avx2_…`, `avx512_…` | `PlatformKernels::chunk_root` | none needed: any length up to a chunk, any mode flags (its padding loop always runs 4 times) | 4–5 s each |
 | `sse41_parent_root`, `avx2_…`, `avx512_…` | `PlatformKernels::parent_root` | none needed: any two children | 1–2 s each |
 | `sse41_tree_…`, `avx2_tree_…`, `avx512_tree_…` | `tree::hash` end to end, on the real dispatch | 19 lengths on SSE4.1 and AVX2, 13 on AVX-512, on each CPU (below) | 2–127 s each (602 s in all), 2–135 s (698 s) and 1–58 s (314 s) |
+| `hasher_core_D_S` | `fill`, `feed`, the stack's merges and rows, `final_node` and `above`, over `Steps`, at degrees D = 0, 4, 8, 16 and 32 | 6 piece sequences S: pieces within a chunk, whole chunks, 16 KiB groups, a ragged group, mixed groups (each then a tail from a group boundary), and halving subtrees from 8 MiB down (degrees 0, 4 and 8: at 16 and 32 CBMC ran out of memory at 15 GB, and the rows it reaches are the same code at every width) | 28 shapes; 10–600 s each (3672 s in all) |
+| `sse41_parents_10` … `_64`, `avx2_parents_18` … `_64` | `PlatformKernels::parents` at the counts the `Hasher`'s rows pass | every even count past 2 × degree, to 64 | 28 and 24 counts; with the walk's counts, 2–23 s each (302 s in all) and 1–22 s (369 s) |
+| `sse41_absorb`, `avx2_…`, `avx512_…` | `ChunkState::absorb`, then the chunk's output, its chaining value and root | two pieces of any length within a chunk's room, any counter and mode flags (three pieces reached 9.4 GB, and add no shape) | 130–147 s each |
+| `sse41_reader_N`, `avx2_reader_N` | `OutputReader`'s `read`, from any position (`set_position`), the output's end included | N = 1, 64 and 191 bytes: a byte, a block, and a block and the most past it | 27–37 s each |
+| `avx512_fill_N` | `OutputReader::fill` on AVX-512, from any block counter with room, at a concrete offset in the block | 0, 1, 2, 32 and 33 whole blocks to `xof_many` | 1–4 s each |
+| `domain_flags` | the flags each `Mode` gives the `Hasher` | the plain, keyed and `DeriveKeyWith` modes, any key | 3 s |
+| `hasher_S::sse41`, `::sse41_keyed`, `::avx2`, `::avx512_narrow`, `::avx512_wide` | the `Hasher` end to end: `update`, `finalize` after each piece, then 64 bytes of `finalize_xof` | 8 piece sequences S through the stage and each path `finalize` takes | 13–148 s each |
 
 The `hash_many` harnesses use 1, 15 and 16 blocks: a block, the most
 below a chunk, and a whole chunk, which is the only size with
@@ -282,6 +289,15 @@ Both were reported as missed, not as caught.
 - **One process a harness.** One `cargo kani` for every harness keeps
   each one's CBMC output, and the driver ran out of memory partway
   through.
+- **The `Hasher`'s fit needed concrete modes and lengths.** Its end to
+  end harnesses with the mode left open (plain or keyed) ran past 10
+  minutes on the empty message, where each mode alone takes under one.
+  On AVX-512 the reader at an open position left `xof_many`'s count open,
+  and CBMC ran out of memory at every length; the offset taken modulo 64
+  of an open position stayed open too. A one-byte message ran out of
+  memory at 14 GB, in `block_root`'s byte-by-byte check of the padding.
+  `DeriveKey` hashes its context through `hash_serial` before the
+  `Hasher` starts, and ran past 80 minutes.
 - **Some end-to-end lengths still don't fit.** On AVX-512, the tree at
   5, 7, 9, 15 and 17 chunks and a byte, and at the most lengths, died
   without a verdict on one CPU or both. Those are the lengths whose chunk
