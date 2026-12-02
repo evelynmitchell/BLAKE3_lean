@@ -156,11 +156,12 @@ def kani(env, tree, harness):
 
 
 def prune(env):
-    """Keep only the newest compiled harnesses in `env`'s target directory.
-    Each state of the source leaves its own set there, 9 GB of them, and
-    nothing else removes one: 43 GB of stale sets filled the disk and
-    ended a run with its output unwritten."""
-    sets = glob.glob(os.path.join(env["CARGO_TARGET_DIR"], "kani", "*", "debug", "build", "blake3-servil-core", "*"))
+    """Keep only the newest compiled output in `env`'s target directory.
+    Each harness's run leaves its own there, 32 MB, and each state of the
+    source 9 GB where they are all compiled to list them; nothing else
+    removes one. 43 GB of them filled the disk and ended a run with its
+    output unwritten."""
+    sets = glob.glob(os.path.join(env["CARGO_TARGET_DIR"], "kani", "*", "debug", "build", "blake3-servil-core", "*", "out"))
     for stale in sorted(sets, key=os.path.getmtime)[:-1]:
         shutil.rmtree(stale)
 
