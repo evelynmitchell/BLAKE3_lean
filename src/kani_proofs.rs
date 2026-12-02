@@ -199,8 +199,19 @@ macro_rules! x86_harness {
         #[kani::stub(crate::ffi_partial::blake3_servil_partial_avx512_8, crate::ffi_partial::kani_stubs::partial8)]
         #[kani::stub(crate::ffi_partial::blake3_servil_partial_avx512_16, crate::ffi_partial::kani_stubs::partial16)]
         $(#[$meta])*
-        fn $name() $body
+        fn $name() {
+            $body;
+            reached();
+        }
     };
+}
+
+/// Every harness ends here, and check.py refuses one whose run doesn't
+/// report this reached: assumptions that contradict each other would
+/// verify everything after them, by checking nothing. (Kani's own check
+/// of each assertion's reach is off, for its cost: check.py.)
+fn reached() {
+    kani::cover!(true, "the harness's end is reached");
 }
 
 /// An AVX-512 harness, once on each CPU it runs on (`NARROW`, `WIDE`):
@@ -492,8 +503,14 @@ avx512_tree_harnesses! {
     avx512_tree_three_chunks_and_byte: 3 * CHUNK_LEN + 1;
     avx512_tree_four_chunks: 4 * CHUNK_LEN;
     avx512_tree_four_chunks_and_byte: 4 * CHUNK_LEN + 1;
+    avx512_tree_five_chunks_and_byte: 5 * CHUNK_LEN + 1;
+    avx512_tree_seven_chunks_and_byte: 7 * CHUNK_LEN + 1;
     avx512_tree_eight_chunks_and_byte: 8 * CHUNK_LEN + 1;
+    avx512_tree_nine_chunks_and_byte: 9 * CHUNK_LEN + 1;
+    avx512_tree_fifteen_chunks_and_byte: 15 * CHUNK_LEN + 1;
     avx512_tree_sixteen_chunks_and_byte: 16 * CHUNK_LEN + 1;
+    avx512_tree_seventeen_chunks_and_byte: 17 * CHUNK_LEN + 1;
+    avx512_tree_most: TREE_MAX;
 }
 
 /// A stand-in for the kernels below tree::hash: it asserts what the
@@ -576,6 +593,7 @@ macro_rules! walk_harnesses {
         #[kani::unwind(66)]
         fn $name() {
             walk($degree);
+            reached();
         })*
     };
 }
@@ -1376,6 +1394,7 @@ macro_rules! core_harnesses {
         fn $name() {
             let (pieces, tail) = SEQUENCES[$sequence];
             core_at($degree, pieces, tail);
+            reached();
         })*
     };
 }
@@ -1404,11 +1423,13 @@ core_harnesses! {
     hasher_core_16_groups: 16, 2;
     hasher_core_16_ragged: 16, 3;
     hasher_core_16_mixed: 16, 4;
+    hasher_core_16_halving: 16, 5;
     hasher_core_32_pieces: 32, 0;
     hasher_core_32_chunks: 32, 1;
     hasher_core_32_groups: 32, 2;
     hasher_core_32_ragged: 32, 3;
     hasher_core_32_mixed: 32, 4;
+    hasher_core_32_halving: 32, 5;
 }
 
 /// A chunk's state (`ChunkState::absorb`, the Hasher's chunk step) on
@@ -1554,6 +1575,7 @@ fn domain_flags() {
         let flags = crate::Domain::from_mode(mode).flags();
         assert!([0, crate::KEYED_HASH, crate::DERIVE_KEY_MATERIAL].contains(&flags), "a Hasher's flags are a mode's");
     }
+    reached();
 }
 
 /// The Hasher end to end on the CPU `cpu` (its platform the one `detect`
@@ -1632,9 +1654,12 @@ macro_rules! hasher_harnesses {
 // make.
 hasher_harnesses! {
     hasher_empty: [];
+    hasher_byte: [1];
+    hasher_partial_block: [BLOCK_LEN - 1];
     hasher_block_and_byte: [BLOCK_LEN + 1];
     hasher_block_then_byte: [BLOCK_LEN, 1];
     hasher_chunk_and_byte: [CHUNK_LEN + 1];
     hasher_to_boundary: [CHUNK_LEN + 1, G - CHUNK_LEN - 1];
     hasher_group_and_byte: [G + 1];
+    hasher_byte_then_group: [1, G];
 }

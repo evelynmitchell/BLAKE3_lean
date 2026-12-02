@@ -64,7 +64,17 @@ BUNDLE_URL = f"https://github.com/model-checking/kani/releases/download/kani-{VE
 BUNDLE_SHA256 = "32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3"
 BUNDLE_BLAKE3 = "b4d389bb73f91044916ee983bfbc5b0a5fd79c395f62f4210d4c224bdf19a372"
 TOOLCHAIN = "nightly-2026-08-21"
-FLAGS = ["--lib", "-Z", "stubbing", "-Z", "unstable-options", "--ignore-global-asm"]
+# Kani's check of each assertion's reach is off. For each one reached,
+# which is nearly all, CBMC printed a counterexample trace with the whole
+# of every object in it (43 MB each where a Hasher is one), and Kani's
+# driver held them all to parse: 5.3 GB and 73 s on a harness CBMC itself
+# checks in 28 s at 0.8 GB, and past 14 GB on a Hasher with a partial
+# block. Nothing here read those verdicts. What they guarded against, a
+# harness whose assumptions leave nothing to check, REACHED does.
+FLAGS = ["--lib", "-Z", "stubbing", "-Z", "unstable-options", "--ignore-global-asm", "--no-assertion-reach-checks"]
+# Every harness ends in one cover (kani_proofs.rs, `reached`), and its run
+# must report it satisfied.
+REACHED = " ** 1 of 1 cover properties satisfied"
 
 # Each planted fault: (what, the file, the text there, its replacement,
 # the harness, the failure Kani must report). Each replacement is applied
@@ -89,6 +99,9 @@ CONTROLS = [
     ("the chunk state compresses one block past its input", "src/hasher.rs",
      "if input.len() > BLOCK_LEN {", "(input.len() - 1) / BLOCK_LEN;", "(input.len() - 1) / BLOCK_LEN + 1;",
      "kani_proofs::sse41_absorb", "Failed Checks: assertion failed: blocks.len() >= count * BLOCK_LEN"),
+    ("a harness whose assumptions leave nothing to check", "src/kani_proofs.rs",
+     "fn domain_flags() {", "on_cpu(Platform::SSE41, None);", "on_cpu(Platform::SSE41, None);\n    kani::assume(false);",
+     "kani_proofs::domain_flags", " ** 0 of 1 cover properties satisfied"),
 ]
 
 
@@ -138,7 +151,8 @@ def kani(env, tree, harness):
     """`cargo kani` in `tree` on one harness: (passed, its output)."""
     command = ["cargo", "kani"] + FLAGS + ["--harness", harness, "--exact"]
     r = subprocess.run(command, cwd=tree, env=env, capture_output=True, text=True, preexec_fn=whole_stack)
-    return r.returncode == 0, r.stdout + r.stderr
+    out = r.stdout + r.stderr
+    return r.returncode == 0 and REACHED in out, out
 
 
 def harnesses(env):
