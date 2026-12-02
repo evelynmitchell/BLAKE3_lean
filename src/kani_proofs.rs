@@ -486,11 +486,7 @@ tree_harnesses! {
     avx2_tree_most: Platform::AVX2, TREE_MAX;
 }
 
-// On AVX-512, the lengths whose chunk step takes the partial pass or
-// rounds up (5, 7, 9, 15 and 17 chunks and a byte, and TREE_MAX) outgrow
-// CBMC's memory end to end on one CPU or both. The walk harnesses and the
-// chunks harnesses at those shapes prove them in two parts; the lengths
-// here are the end-to-end cross-check.
+// The same lengths on AVX-512, on each of its CPUs.
 avx512_tree_harnesses! {
     avx512_tree_empty: 0;
     avx512_tree_byte: 1;
@@ -1641,17 +1637,12 @@ macro_rules! hasher_harnesses {
     };
 }
 
-// The stage's paths and finalize's: nothing; a block (the padded first
-// block, `block_root`); a block and a byte, in one piece and two; a chunk
-// and a byte; the stage reaching its boundary from two pieces (a chunk
-// and a byte, then the rest); and a group and a byte in one piece (the
-// group to the core whole). A partial block staged (1 byte, and 63),
-// alone or before a group, runs CBMC past 14 GB: one byte of the stage
-// read back from inside the Hasher cost 5.9 GB at 64 bytes and 8.6 GB at
-// 63, against 0.5 and 0.8 GB in a buffer of its own, and `finalize` reads
-// more. `pad_block` alone verifies in the `chunk_root` harnesses, and
-// those and `hasher_core` cover the kernel calls those sequences would
-// make.
+// The stage's paths and finalize's: nothing; a partial block, of a byte
+// and of 63 (the padded first block, `block_root`); a block and a byte,
+// in one piece and two; a chunk and a byte; the stage reaching its
+// boundary from two pieces (a chunk and a byte, then the rest); a group
+// and a byte in one piece (the group to the core whole); and a byte
+// staged before a group.
 hasher_harnesses! {
     hasher_empty: [];
     hasher_byte: [1];
