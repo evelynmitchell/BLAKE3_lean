@@ -155,10 +155,21 @@ def kani(env, tree, harness):
     return r.returncode == 0 and REACHED in out, out
 
 
+def prune(env):
+    """Keep only the newest compiled harnesses in `env`'s target directory.
+    Each state of the source leaves its own set there, 9 GB of them, and
+    nothing else removes one: 43 GB of stale sets filled the disk and
+    ended a run with its output unwritten."""
+    sets = glob.glob(os.path.join(env["CARGO_TARGET_DIR"], "kani", "*", "debug", "build", "blake3-servil-core", "*"))
+    for stale in sorted(sets, key=os.path.getmtime)[:-1]:
+        shutil.rmtree(stale)
+
+
 def harnesses(env):
     """Every harness's full name, from the metadata Kani writes when it
     compiles them all (`--only-codegen`)."""
     subprocess.run(["cargo", "kani"] + FLAGS + ["--only-codegen"], cwd=ROOT, env=env, check=True, capture_output=True)
+    prune(env)
     pattern = os.path.join(env["CARGO_TARGET_DIR"], "kani", "*", "debug", "build", "blake3-servil-core", "*", "out", "*.kani-metadata.json")
     newest = max(glob.glob(pattern), key=os.path.getmtime)
     with open(newest) as f:
@@ -230,6 +241,7 @@ def main(parts):
         try:
             return name, kani(own, ROOT, name)
         finally:
+            prune(own)
             free.put(own)
 
     failed = 0
