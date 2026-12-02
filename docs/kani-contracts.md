@@ -105,7 +105,7 @@ that count. A larger one costs time and adds no shape.
 | `sse41_reader_N`, `avx2_reader_N` | `OutputReader`'s `read`, from any position (`set_position`), the output's end included | N = 1, 64 and 191 bytes: a byte, a block, and a block and the most past it | 27–37 s each |
 | `avx512_fill_N` | `OutputReader::fill` on AVX-512, from any block counter with room, at a concrete offset in the block | 0, 1, 2, 32 and 33 whole blocks to `xof_many` | 1–4 s each |
 | `domain_flags` | the flags each `Mode` gives the `Hasher` | the plain, keyed and `DeriveKeyWith` modes, any key | 3 s |
-| `hasher_S::sse41`, `::sse41_keyed`, `::avx2`, `::avx512_narrow`, `::avx512_wide` | the `Hasher` end to end: `update`, `finalize` after each piece, then 64 bytes of `finalize_xof` | 8 piece sequences S through the stage and each path `finalize` takes | 13–148 s each |
+| `hasher_S::sse41`, `::sse41_keyed`, `::avx2`, `::avx512_narrow`, `::avx512_wide` | the `Hasher` end to end: `update`, `finalize` after each piece, then 64 bytes of `finalize_xof` | 5 piece sequences S: nothing, a block and a byte in one piece and two, a chunk and a byte, and a group and a byte (3 more don't fit: below) | 13–148 s each |
 
 The `hash_many` harnesses use 1, 15 and 16 blocks: a block, the most
 below a chunk, and a whole chunk, which is the only size with
@@ -119,13 +119,14 @@ number (2^54 chunks).
 Every harness cuts its inputs and outputs from the end of their buffers,
 so an access past a slice's end is reported (see "Found along the way").
 
-The full run (`python3 tools/verify/kani/check.py`) is 722 harnesses,
-5.3 hours of CPU time on a 4-CPU x86-64 VM, then the four controls: about
-4 hours there, two at a time. The last run was cut in two by a restart
-of the VM; its second part, 401 harnesses, took 2 hours 19 minutes. It compiles every harness once to list them, then
-runs each harness in its own Kani process, two at a time there. Each
-harness's time is recorded with `tools/timings.py` as `kani:NAME`, and a
-run slower than usual is reported.
+The full run (`python3 tools/verify/kani/check.py`) is 847 harnesses,
+then the six controls. The 722 before the `Hasher`'s took 5.3 hours of
+CPU time on a 4-CPU x86-64 VM; the `Hasher`'s 125 took 1.8 hours more,
+run in parts: about 4.5 hours there in all, two at a time, with the
+controls. It compiles every harness once to list them, then runs each
+harness in its own Kani process, two at a time there. Each harness's
+time is recorded with `tools/timings.py` as `kani:NAME`, and a run
+slower than usual is reported.
 
 ## Running it
 
@@ -295,7 +296,12 @@ Both were reported as missed, not as caught.
   On AVX-512 the reader at an open position left `xof_many`'s count open,
   and CBMC ran out of memory at every length; the offset taken modulo 64
   of an open position stayed open too. A one-byte message ran out of
-  memory at 14 GB, in `block_root`'s byte-by-byte check of the padding.
+  memory at 14 GB, and so did 63 bytes; 64 and 65 fit, so it isn't
+  `block_root`'s check of the padding. A partial block staged, alone or
+  before a group, and the stage reaching its boundary from two pieces,
+  crash CBMC or run it out of memory on every CPU, and why is not yet
+  traced. `pad_block` alone verifies in seconds (`chunk_root`), and the
+  two-part proof covers each kernel call those sequences make.
   `DeriveKey` hashes its context through `hash_serial` before the
   `Hasher` starts, and ran past 80 minutes.
 - **Some end-to-end lengths still don't fit.** On AVX-512, the tree at
@@ -337,6 +343,9 @@ that comparison.
 - **The x86-64 callers above `Platform`:** the batch and `throughput`
   entry points, and with them `Mode::DeriveKey`, which hashes its
   context through `hash_serial` before the `Hasher` starts.
+- **Three `Hasher` sequences end to end** (a partial block staged, alone
+  or before a group, and the stage reaching its boundary from two
+  pieces): why CBMC can't finish them is still to trace.
 - **The kernels those callers reach, which aren't stubbed yet:** the
   output kernels (`output16`, `output8`), packed and counter.
 - **AArch64:** NEON and SME2, the same way, once x86-64 is done.
