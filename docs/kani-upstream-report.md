@@ -17,6 +17,8 @@ kani-driver reads all of CBMC's output, then parses it once CBMC exits.
 
 ## Reproduction
 
+In this repository the crate is `tools/verify/kani/reach-checks-repro/`.
+
 `Cargo.toml`:
 
 ```toml
