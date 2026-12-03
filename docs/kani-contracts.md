@@ -330,7 +330,11 @@ Both were reported as missed, not as caught.
     before took 7.3 hours, and the 880 now take 3.
 
   CBMC's `--compact-trace` changed nothing at Kani 0.68's CBMC 6.11
-  (Kani's PR 4680 reports the same traces and needs a newer CBMC). What
+  (Kani's PR 4680 reports the same traces and needs a newer CBMC). A
+  35-line crate reproduces it (26 s and 1.9 GB in the driver, against
+  2 s), and only where the buffer is uninitialized, as the `Hasher`'s
+  stage is: the report for Kani's maintainers, with that crate, is
+  [kani-upstream-report.md](kani-upstream-report.md). What
   the reach checks guarded against, a harness whose assumptions leave
   nothing to check, each harness's closing cover now does, and that one
   is enforced (below, and "Seen to fail").
