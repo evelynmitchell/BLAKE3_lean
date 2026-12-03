@@ -140,8 +140,10 @@ model of the code and doesn't run the kernels, and each harness names
 its CPU, so AVX-512 is verified on a machine without it. It needs:
 
 - **Memory:** 6 GB a worker. The most one harness was measured to take
-  is 5.2 GB, with Kani's reach checks still on; none has been measured
-  since they were turned off, so the true figures are these or less.
+  is 5.2 GB, with Kani's reach checks still on. Since they were turned
+  off only nine have been measured: the most was 4.9 GB, in CBMC, on
+  `avx512_one_block::wide` (4.5 GB before), so there the memory is
+  CBMC's own. `check.py` now reports every harness's.
 - **Disk:** about 9 GB for the target directory where every harness
   is compiled (`target/kani`), under 1 GB a worker (`target/kani-N`),
   and 1.2 GB for Kani and its toolchain.
