@@ -167,7 +167,11 @@ three things:
    - the available memory at 6 GB each.
 3. It runs the seven controls.
 
-It reports each harness's time and ends with
+It reports each harness's time, and the most memory Kani's driver and
+CBMC each held during it (looked for twice a second, so a program
+briefer than that is left out), then the most of each over the run. The
+two are reported apart because Kani's own message blames CBMC for
+either (see "Most of the memory was Kani's reports"). It ends with
 `all harnesses verified and every control caught`, exiting 0. Any other
 ending exits 1, with the failing harnesses' output on stderr.
 
