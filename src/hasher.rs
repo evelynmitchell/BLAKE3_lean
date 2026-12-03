@@ -423,8 +423,9 @@ pub trait Feed<C: Chunk>: Parent {
     fn chunk_cv(&self, chunk: &C) -> Cv;
     /// The chaining value of `chunk` (CHUNK_LEN bytes), numbered `counter`.
     fn whole_chunk_cv(&self, chunk: &[u8], counter: u64) -> Cv;
-    /// The chaining value of the subtree over `input` (more than one chunk),
-    /// its first chunk numbered `counter`, computed another way where the
+    /// The chaining value of the subtree over `input` (a chunk or more:
+    /// `feed` asks before it tells a chunk from a larger subtree), its
+    /// first chunk numbered `counter`, computed another way where the
     /// kernels have one (None: they have none for it). `ahead` bytes follow.
     fn subtree_cv(&self, input: &[u8], ahead: usize, counter: u64) -> Option<Cv>;
     /// The chaining values of the two children of the subtree over `input`

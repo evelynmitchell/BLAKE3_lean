@@ -13,9 +13,12 @@ bound hands a kernel a call outside its contract, for:
 - the one-shot tree walk (`tree::hash`), at every SIMD degree;
 - each of the walk's steps on the real dispatch (`PlatformKernels`):
   `chunks` at every shape it dispatches on, `parents` at every count the
-  walk can pass, and `chunk_root` and `parent_root`.
+  walk can pass, and `chunk_root` and `parent_root`;
+- the incremental `Hasher`: its update loop (`feed`, `fill` and the
+  stack of chaining values) at every SIMD degree, its chunk state, its
+  output reader at any position, and its mode flags.
 
-The `Hasher`, the batch APIs and the AArch64 kernels are next.
+The batch and `throughput` APIs and the AArch64 kernels are next.
 
 ## How it works
 
@@ -58,6 +61,25 @@ call only inside those terms. Then `PlatformKernels`' own methods are
 proved, on the real dispatch and stubs, for every call inside them. A
 few lengths are also run end to end as a cross-check.
 
+**The `Hasher` the same way.** Its update loop is generic over traits
+(`Chunk`, `Parent`, `Feed`, `Nodes`), so it's proved over a stand-in
+(`Steps`, `StepChunk`) that asserts each trait method's terms:
+
+- a chunk takes at most its room, and advances only when empty;
+- `parents` takes an even count of 2 to 2 × `MAX_SIMD_DEGREE` children,
+  with room for each parent;
+- a subtree is a power of two whole chunks, its counter a multiple of
+  its size.
+
+Then what the real traits reach is proved on the real dispatch:
+`parents` at every count the stack's rows pass, the chunk state's
+`absorb`, and the output reader. A few piece sequences are also run end
+to end, on each CPU.
+
+**Every harness ends in a cover** (`reached`), and `check.py` passes a
+harness only if Kani reports that cover satisfied: its end was reached
+on some input, so its assumptions left something to check.
+
 The crate's assembly isn't compiled into the model
 (`--ignore-global-asm`), so a kernel without a stub on a reached path
 fails the harness.
@@ -69,18 +91,25 @@ that count. A larger one costs time and adds no shape.
 
 | Harness | What it drives | Bound, and why it's enough | Time |
 |---|---|---|---|
-| `compress` | `compress_in_place`, `compress_xof` on every platform | none needed: one block, any length, counter and flags | 1 s |
-| `sse41_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on SSE4.1 | up to 9 inputs: two groups of 4 and one more | 21–23 s each |
-| `avx2_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on AVX2 | up to 17 inputs: two groups of 8 and one more | 35–36 s each |
-| `avx512_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on AVX-512 | 0, 1, 15, 16, 17, 31, 32 and 33 inputs: the wrapper branches by the wide kernels' 32 (chunks) and 16 (parents), and by the remainder | narrow 24, 25, 27 s; wide 456, 24, 68 s |
-| `sse41_extended_output`, `avx2_extended_output` | `xof_many` | up to 3 blocks: these compress one block at a time | 29–31 s each |
-| `avx512_extended_output` | `xof_many` on AVX-512 | 0, 1, 31, 32 and 33 blocks: its kernel takes up to 32 a call | 13 s on each CPU |
-| `walk_degree_2` … `_32` | `tree::hash` over `Terms`, at degrees 2, 4, 8, 16 and 32 | 13 lengths each: none, a byte, a chunk and one more, a degree and one more, two, three and four degrees and one more, and mid-chunk ends | 33, 53, 88, 191, 543 s |
-| `sse41_chunks_W_B`, `avx2_…`, `avx512_…` | `PlatformKernels::chunks` | W whole chunks (every count to the degree on SSE4.1 and AVX2; on AVX-512, 0 to 9, 15 to 17, 31 and 32) and a partial chunk of B blocks (none, 1 to 6, 9, 10, 13, 14, 16): every count the dispatch tells apart | 48 SSE4.1, 96 AVX2 and 168 AVX-512 shapes (twice: narrow and wide); 2–22 s each (507 s in all), 2–46 s (2007 s) and 3–90 s (10 750 s) |
-| `sse41_parents_N`, `avx2_…`, `avx512_…` | `PlatformKernels::parents` | every count of children the walk can pass, 2 to twice the degree (an odd one carried up): 2 to 8, 16 and 64 | 7, 15 and 63 counts (twice); 2–6 s each (22 s in all), 2–10 s (87 s) and 2–46 s (2579 s) |
-| `sse41_chunk_root`, `avx2_…`, `avx512_…` | `PlatformKernels::chunk_root` | none needed: any length up to a chunk, any mode flags (its padding loop always runs 4 times) | 4–5 s each |
-| `sse41_parent_root`, `avx2_…`, `avx512_…` | `PlatformKernels::parent_root` | none needed: any two children | 1–2 s each |
-| `sse41_tree_…`, `avx2_tree_…`, `avx512_tree_…` | `tree::hash` end to end, on the real dispatch | 19 lengths on SSE4.1 and AVX2, 13 on AVX-512, on each CPU (below) | 2–127 s each (602 s in all), 2–135 s (698 s) and 1–58 s (314 s) |
+| `compress` | `compress_in_place`, `compress_xof` on every platform | none needed: one block, any length, counter and flags | under 1 s |
+| `sse41_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on SSE4.1 | up to 9 inputs: two groups of 4 and one more | 12–13 s each |
+| `avx2_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on AVX2 | up to 17 inputs: two groups of 8 and one more | 27–32 s each |
+| `avx512_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on AVX-512 | 0, 1, 15, 16, 17, 31, 32 and 33 inputs: the wrapper branches by the wide kernels' 32 (chunks) and 16 (parents), and by the remainder | narrow 15, 15, 16 s; wide 360, 16, 25 s |
+| `sse41_extended_output`, `avx2_extended_output` | `xof_many` | up to 3 blocks: these compress one block at a time | 19 and 22 s |
+| `avx512_extended_output` | `xof_many` on AVX-512 | 0, 1, 31, 32 and 33 blocks: its kernel takes up to 32 a call | 8–9 s on each CPU |
+| `walk_degree_2` … `_32` | `tree::hash` over `Terms`, at degrees 2, 4, 8, 16 and 32 | 13 lengths each: none, a byte, a chunk and one more, a degree and one more, two, three and four degrees and one more, and mid-chunk ends | 18, 31, 56, 136, 372 s |
+| `sse41_chunks_W_B`, `avx2_…`, `avx512_…` | `PlatformKernels::chunks` | W whole chunks (every count to the degree on SSE4.1 and AVX2; on AVX-512, 0 to 9, 15 to 17, 31 and 32) and a partial chunk of B blocks (none, 1 to 6, 9, 10, 13, 14, 16): every count the dispatch tells apart | 48 SSE4.1, 96 AVX2 and 168 AVX-512 shapes (twice: narrow and wide); 1–9 s each (177 s in all), 1–20 s (720 s) and 1–46 s (3229 s) |
+| `sse41_parents_N`, `avx2_…`, `avx512_…` | `PlatformKernels::parents` | every count of children the walk can pass, 2 to twice the degree (an odd one carried up): 2 to 8, 16 and 64 | 7, 15 and 63 counts (twice); 1 s each (7 s in all), 1–3 s (27 s) and 1–12 s (690 s) |
+| `sse41_chunk_root`, `avx2_…`, `avx512_…` | `PlatformKernels::chunk_root` | none needed: any length up to a chunk, any mode flags (its padding loop always runs 4 times) | 2–3 s each |
+| `sse41_parent_root`, `avx2_…`, `avx512_…` | `PlatformKernels::parent_root` | none needed: any two children | 1 s each |
+| `sse41_tree_…`, `avx2_tree_…`, `avx512_tree_…` | `tree::hash` end to end, on the real dispatch | 19 lengths, on each CPU | 1–23 s each (121 s in all), 1–28 s (146 s) and 1–51 s (331 s over both CPUs) |
+| `hasher_core_D_S` | `fill`, `feed`, the stack's merges and rows, `final_node` and `above`, over `Steps`, at degrees D = 0, 4, 8, 16 and 32 | 6 piece sequences S: pieces within a chunk, whole chunks, 16 KiB groups, a ragged group, mixed groups (each then a tail from a group boundary), and halving subtrees from 8 MiB down (every degree but 32: there CBMC takes 13 GB, alone, and the rows it reaches are the same code at every width) | 29 shapes; 5–512 s each (1555 s in all) |
+| `sse41_parents_10` … `_64`, `avx2_parents_18` … `_64` | `PlatformKernels::parents` at the counts the `Hasher`'s rows pass | every even count past 2 × degree, to 64 | 28 and 24 counts; with the walk's counts, 1–6 s each (104 s in all) and 1–7 s (135 s) |
+| `sse41_absorb`, `avx2_…`, `avx512_…` | `ChunkState::absorb`, then the chunk's output, its chaining value and root | two pieces of any length within a chunk's room, any counter and mode flags (three pieces reached 9.4 GB, and add no shape) | 119–136 s each |
+| `sse41_reader_N`, `avx2_reader_N` | `OutputReader`'s `read`, from any position (`set_position`), the output's end included | N = 1, 64 and 191 bytes: a byte, a block, and a block and the most past it | 21–27 s each |
+| `avx512_fill_N` | `OutputReader::fill` on AVX-512, from any block counter with room, at a concrete offset in the block | 0, 1, 2, 32 and 33 whole blocks to `xof_many` | 3 s or less each |
+| `domain_flags` | the flags each `Mode` gives the `Hasher` | the plain, keyed and `DeriveKeyWith` modes, any key | 2 s |
+| `hasher_S::sse41`, `::sse41_keyed`, `::avx2`, `::avx512_narrow`, `::avx512_wide` | the `Hasher` end to end: `update`, `finalize` after each piece, then 64 bytes of `finalize_xof` | 9 piece sequences S: nothing, a partial block (a byte, and 63), a block and a byte in one piece and two, a chunk and a byte, the stage reaching its boundary from two pieces, a group and a byte, and a byte before a group | 13–123 s each (1808 s in all) |
 
 The `hash_many` harnesses use 1, 15 and 16 blocks: a block, the most
 below a chunk, and a whole chunk, which is the only size with
@@ -94,13 +123,15 @@ number (2^54 chunks).
 Every harness cuts its inputs and outputs from the end of their buffers,
 so an access past a slice's end is reported (see "Found along the way").
 
-The full run (`python3 tools/verify/kani/check.py`) is 722 harnesses,
-5.3 hours of CPU time on a 4-CPU x86-64 VM, then the four controls: about
-4 hours there, two at a time. The last run was cut in two by a restart
-of the VM; its second part, 401 harnesses, took 2 hours 19 minutes. It compiles every harness once to list them, then
-runs each harness in its own Kani process, two at a time there. Each
-harness's time is recorded with `tools/timings.py` as `kani:NAME`, and a
-run slower than usual is reported.
+The full run (`python3 tools/verify/kani/check.py`) is 880 harnesses,
+then the seven controls. On a 4-CPU x86-64 VM, two at a time, it took
+3.5 hours from an empty cache. The harnesses are 3 hours of CPU time,
+so about half that on the clock; the rest is the listing and the
+controls, each of which compiles the crate again with its fault in. It
+compiles every harness once to list them, then runs each harness in its
+own Kani process, two at a time there. Each harness's
+time is recorded with `tools/timings.py` as `kani:NAME`, and a run
+slower than usual is reported.
 
 ## Running it
 
@@ -109,9 +140,11 @@ model of the code and doesn't run the kernels, and each harness names
 its CPU, so AVX-512 is verified on a machine without it. It needs:
 
 - **Memory:** 6 GB a worker. The most one harness was measured to take
-  is 5.2 GB.
-- **Disk:** about 7 GB a worker for its target directory
-  (`target/kani-N`), plus 1.2 GB for Kani and its toolchain.
+  is 5.2 GB, with Kani's reach checks still on; none has been measured
+  since they were turned off, so the true figures are these or less.
+- **Disk:** about 9 GB for the target directory where every harness
+  is compiled (`target/kani`), under 1 GB a worker (`target/kani-N`),
+  and 1.2 GB for Kani and its toolchain.
 - **Network, the first time only:**
   - the release bundle, from github.com;
   - `kani-verifier`, from crates.io;
@@ -127,12 +160,12 @@ The first run installs Kani (see "The tool" below). Every run then does
 three things:
 
 1. It compiles every harness once to list them. This took about 12
-   minutes on the 4-CPU VM.
+   minutes on the 4-CPU VM, and 20 from an empty cache.
 2. It runs each harness in its own process. It runs as many at once as
    both of these allow:
    - half the CPUs;
    - the available memory at 6 GB each.
-3. It runs the four controls.
+3. It runs the seven controls.
 
 It reports each harness's time and ends with
 `all harnesses verified and every control caught`, exiting 0. Any other
@@ -147,27 +180,32 @@ python3 tools/verify/kani/check.py avx512_chunks
 ```
 
 Each part's time is the sum of its harnesses, on one CPU. Its memory is
-the most one of its harnesses took, from the largest of each kind. Both
-were measured on the 4-CPU x86-64 VM.
+the most one of its harnesses took, from the largest of each kind,
+measured with Kani's reach checks still on (see "Most of the memory was
+Kani's reports"): an upper bound now, and not measured for the
+`Hasher`'s parts. Both were measured on the 4-CPU x86-64 VM.
 
 | Part | Harnesses | Time | Memory |
 |---|---|---|---|
-| `avx512_chunks` | 336 | 10,750 s | 2.1 GB |
-| `avx2_chunks` | 96 | 2,007 s | 1.2 GB |
-| `sse41_chunks` | 48 | 507 s | 0.7 GB |
-| `_parents_` | 148 | 2,688 s | 1.8 GB |
-| `_root` | 8 | 24 s | 0.5 GB |
-| `_tree_` | 64 | 1,614 s | 5.2 GB (SSE4.1 and AVX2; AVX-512 3.2 GB) |
-| `walk_` | 5 | 782 s | 3.7 GB |
-| the rest: `compress`, `hash_many`, extended output | 17 | 830 s | 4.5 GB (`avx512_one_block::wide`; the others 1.1 GB or less) |
+| `avx512_chunks` | 336 | 3,229 s | 2.1 GB |
+| `avx2_chunks` | 96 | 720 s | 1.2 GB |
+| `sse41_chunks` | 48 | 177 s | 0.7 GB |
+| `_parents_` | 200 | 929 s | 1.8 GB |
+| `_root` | 8 | 13 s | 0.5 GB |
+| `_tree_` | 76 | 598 s | 5.2 GB (SSE4.1 and AVX2; AVX-512 3.2 GB) |
+| `walk_` | 5 | 613 s | 3.7 GB |
+| `hasher_core` | 29 | 1,555 s | not measured |
+| `hasher_` without `hasher_core`, `absorb`, `reader`, `fill`, `domain_flags` | 65 | 2,340 s | not measured |
+| the rest: `compress`, `hash_many`, extended output | 17 | 633 s | 4.5 GB (`avx512_one_block::wide`; the others 1.1 GB or less) |
 
-So a machine with 8 GB runs everything one harness at a time, in about
-5.3 hours plus the listing. A machine with 4 GB runs the chunks parts.
+So a machine with 8 GB runs the parts with a measured figure one
+harness at a time, and everything takes about 3 hours that way plus
+the listing. A machine with 4 GB runs the chunks parts.
 
 **One harness, by hand,** from the repository root:
 
 ```bash
-PATH=$PWD/tmp/kani/driver/bin:$PATH cargo kani --lib -Z stubbing -Z unstable-options --ignore-global-asm --harness kani_proofs::avx512_chunks_15_4::wide --exact
+PATH=$PWD/tmp/kani/driver/bin:$PATH cargo kani --lib -Z stubbing -Z unstable-options --ignore-global-asm --no-assertion-reach-checks --harness kani_proofs::avx512_chunks_15_4::wide --exact
 ```
 
 The harness needs its full path and `--exact`: a short name matches no
@@ -187,6 +225,14 @@ the failure it names:
 - **The chunk root's padding reads one byte past its input.** Kani
   reports the copy's source as unreadable. This control fails only
   because the input is cut from the end of its buffer (below).
+- **The `Hasher`'s row narrowing hands `parents` one child short.** The
+  stand-in's terms fail: "parents: an even count of children".
+- **The chunk state compresses one block past its input.** The
+  wrapper's check fails: `blocks.len() >= count * BLOCK_LEN`.
+- **A harness assumes what can't be** (`assume(false)`), so everything
+  after it verifies by checking nothing. Its closing cover is reported
+  unreached: "0 of 1 cover properties satisfied". Kani itself still
+  says the verification succeeded; `check.py` refuses it.
 
 The checker counts a control as caught only when that exact failure is
 reported. Twice that refused a false pass:
@@ -204,8 +250,17 @@ Both were reported as missed, not as caught.
   `Platform::xof_many` overflowing near `u64::MAX`. Its one caller,
   `OutputReader::fill`, passes a byte position divided by 64, at most
   2^58, and asserts the output fits. The harness now states that bound as
-  its assumption, with the reason. When the `Hasher` harnesses come, they
-  will check that the bound holds.
+  its assumption, with the reason, and the reader harnesses show it
+  holds: from any position, every call keeps it.
+- **A trait's doc that said less than the loop asked.** `Feed::subtree_cv`
+  said it took a subtree larger than a chunk; `feed` asks it before it
+  tells a chunk from a larger subtree. The stand-in, written from the
+  doc, failed on it. The doc now says a chunk or more, and every
+  implementation already took one.
+- **`parents` past twice the degree.** The tree walk passes at most 2 ×
+  degree children, but the `Hasher`'s rows pass up to 64 on every
+  platform. The `parents` harnesses now cover every even count to 64 on
+  SSE4.1 and AVX2, as on AVX-512.
 - **A gap in the harnesses: slices cut from the front.** Kani checks an
   access against the whole buffer, not the slice a harness passes. The
   first `chunks` and tree harnesses cut each input from the front of a
@@ -216,8 +271,9 @@ Both were reported as missed, not as caught.
   the outputs give exactly the room the trait promises. Rerun so, every
   harness verifies: the code kept its promise, which the old harnesses
   couldn't have shown.
-- **No caller fault found yet.** The SSE4.1, AVX2 and AVX-512 dispatch
-  keeps every kernel inside its contract at every count and size above.
+- **No caller fault found yet.** The SSE4.1, AVX2 and AVX-512 dispatch,
+  the tree and the `Hasher` keep every kernel inside its contract at
+  every count and size above.
 
 ## What the bounds cost, and what was learned
 
@@ -250,11 +306,49 @@ Both were reported as missed, not as caught.
 - **One process a harness.** One `cargo kani` for every harness keeps
   each one's CBMC output, and the driver ran out of memory partway
   through.
-- **Some end-to-end lengths still don't fit.** On AVX-512, the tree at
-  5, 7, 9, 15 and 17 chunks and a byte, and at the most lengths, died
-  without a verdict on one CPU or both. Those are the lengths whose chunk
-  step takes the partial pass or rounds up, and the two-part proof
-  covers them; the 13 that fit stay as the cross-check.
+- **Most of the memory was Kani's reports, not the proofs.** Kani adds
+  a check before each assertion that it can be reached, and for each one
+  that can, nearly all, CBMC printed a counterexample trace holding the
+  whole of every object in it at each step: 43 MB a trace where a
+  `Hasher` (24 KiB, its 16 KiB stage inside) is one. Kani's driver held
+  them all, then parsed them. On a probe that pads a block in the
+  `Hasher` and reads a byte back:
+
+  | | Time | Kani's driver | CBMC |
+  |---|---|---|---|
+  | reach checks on | 73 s | 5,350 MB | 837 MB |
+  | reach checks off (`--no-assertion-reach-checks`) | 28 s | 30 MB | 763 MB |
+
+  `check.py` now runs every harness with them off. With that:
+  - a partial block staged in the `Hasher` (a byte, and 63), which ran
+    past 14 GB, verifies in 22–30 s;
+  - the AVX-512 tree at 5, 7, 9, 15 and 17 chunks and a byte, and at its
+    most, which had died without a verdict, verifies in 5–51 s;
+  - the `Hasher`'s halving sequence verifies at degree 16 (512 s), and
+    at 4 and 8 in a third and under half the time;
+  - the whole set's CPU time fell by more than half: the 852 harnesses
+    before took 7.3 hours, and the 880 now take 3.
+
+  CBMC's `--compact-trace` changed nothing at Kani 0.68's CBMC 6.11
+  (Kani's PR 4680 reports the same traces and needs a newer CBMC). What
+  the reach checks guarded against, a harness whose assumptions leave
+  nothing to check, each harness's closing cover now does, and that one
+  is enforced (below, and "Seen to fail").
+- **What is CBMC's own.** The halving sequence at degree 32 takes CBMC
+  itself to 13 GB (30 minutes, alone), so it stays out of the set.
+  Left open, some inputs still cost: the `Hasher`'s mode (plain or
+  keyed) ran past 10 minutes on the empty message where each alone
+  takes under one, and on AVX-512 a reader's open position left
+  `xof_many`'s count open. Those ran with reach checks on, and weren't
+  run again: each harness now fixes them.
+- **CBMC's stack.** The stage reaching its boundary from two pieces
+  crashed CBMC (status 139) on every CPU at the usual 8 MiB stack, and
+  verifies with the stack unlimited. `check.py` now raises the stack to
+  its hard limit for each Kani process.
+- **Kani's compiled output piles up.** Each harness's run leaves 32 MB
+  in its target directory, and each state of the source 9 GB where all
+  are compiled to list them. 43 GB of it filled the disk and ended a
+  run with its output unwritten. `check.py` now keeps only the newest.
 
 ## The tool
 
@@ -278,7 +372,8 @@ version, and no network use beyond those downloads.
 
 **Hours so far:** 10 to 15 hours of agent session time over several
 sittings (counted from the session's activity, with gaps over 5 or 10
-minutes left out), plus about 4 hours for each full run, much of
+minutes left out), plus about 4 hours for each full run before the reach checks were
+turned off (3.5 since), much of
 it waiting on CBMC while learning which bounds it can finish. The earlier
 Kani work was set aside for its cost (quality manual, "Formal
 verification: what we tried and considered"), so this figure is kept for
@@ -286,10 +381,11 @@ that comparison.
 
 ## Not yet covered
 
-- **The x86-64 callers above `Platform`:**
-  - the `Hasher`'s `update` and `finalize`, which must also show the
-    counter (at most 2^58) and mode-flags bounds the harnesses assume;
-  - the batch and `throughput` entry points.
+- **The x86-64 callers above `Platform`:** the batch and `throughput`
+  entry points, and with them `Mode::DeriveKey`, which hashes its
+  context through `hash_serial` before the `Hasher` starts.
+- **The `Hasher`'s halving sequence at degree 32,** in the set: it
+  verifies alone, with CBMC at 13 GB.
 - **The kernels those callers reach, which aren't stubbed yet:** the
   output kernels (`output16`, `output8`), packed and counter.
 - **AArch64:** NEON and SME2, the same way, once x86-64 is done.
