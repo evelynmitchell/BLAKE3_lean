@@ -4,7 +4,8 @@ On December 3, 2026 we ran the method of Anthropic's article
 [Finding logic bugs](https://www.anthropic.com/research/finding-logic-bugs)
 on the incremental `Hasher` and the `OutputReader`. **It found no logic
 bug.** This page records what was done, so the result can be weighed and
-the run repeated.
+the run repeated. The procedure, for the next review, is
+[docs/logic-bug-review.md](../../logic-bug-review.md).
 
 A logic bug here is a wrong hash or wrong output bytes with no crash:
 what Kani's proofs (`docs/kani-contracts.md`) don't cover, since they
