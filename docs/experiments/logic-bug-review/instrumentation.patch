@@ -1,0 +1,91 @@
+diff --git a/src/hasher.rs b/src/hasher.rs
+index f30d3590..532e4ac5 100644
+--- a/src/hasher.rs
++++ b/src/hasher.rs
+@@ -173,6 +173,7 @@ impl CvStack {
+                 let i = live.trailing_zeros() as usize;
+                 values[i % ROWS] = self.get(p, i);
+             } else {
++                crate::LOGIC_CONDENSED.fetch_max(live.count_ones() as u64, core::sync::atomic::Ordering::Relaxed);
+                 self.condense(p, live, &mut values);
+             }
+         }
+@@ -304,6 +305,7 @@ impl CvStack {
+         assert!(self.len < DEPTH, "the stack holds DEPTH entries");
+         for below in (self.len % ROWS..self.len).step_by(ROWS) {
+             if self.is_row(below) {
++                crate::LOGIC_NARROWED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                 self.narrow(p, below);
+             }
+         }
+@@ -362,6 +364,9 @@ impl CvStack {
+             assert!(self.len >= 2, "two values to merge");
+             let (a, b) = (self.len - 2, self.len - 1);
+             if self.is_row(a) && self.is_row(b) {
++                if self.row(a).len() != self.row(b).len() {
++                    crate::LOGIC_HALVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
++                }
+                 // Two rows of different widths (one subtree cut by wider
+                 // kernels than its sibling was, or cut whole where the
+                 // sibling grew from narrower rows): the wider is halved
+diff --git a/src/lib.rs b/src/lib.rs
+index 0d41de05..9af0585c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1448,6 +1448,12 @@ fn hash_many_serial_from(platform: Platform, input: &[u8], message_len: usize, s
+     many::hash_many_on(input, message_len, slot, key, flags, out, turn.platform());
+ }
+ 
++#[doc(hidden)]
++pub static LOGIC_NARROWED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++#[doc(hidden)]
++pub static LOGIC_HALVED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++#[doc(hidden)]
++pub static LOGIC_CONDENSED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+ mod hasher;
+ use hasher::CvStack;
+ 
+@@ -1610,7 +1616,6 @@ impl OutputReader {
+     pub fn set_position(&mut self, position: u64) {
+         self.position_within_block = u8::try_from(position % BLOCK_LEN as u64).expect("remainder < 64");
+         self.inner.counter = position / BLOCK_LEN as u64;
+-        self.cache_valid = false;
+     }
+ }
+ 
+diff --git a/src/platform.rs b/src/platform.rs
+index 9e96c42d..b7d58e39 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -699,6 +699,11 @@ const fn wide_cpu(amd: bool, family: u32) -> bool {
+ #[cfg(target_arch = "x86_64")]
+ #[inline(always)]
+ pub fn wide_avx512() -> bool {
++    match std::env::var("LOGIC_CPU").as_deref() {
++        Ok("wide") => return true,
++        Ok(_) => return false,
++        _ => {}
++    }
+     // The bit comes only with AVX-512 (read_x86_features).
+     x86_features() & x86_bits::WIDE != 0
+ }
+@@ -707,6 +712,9 @@ pub fn wide_avx512() -> bool {
+ #[cfg(target_arch = "x86_64")]
+ #[inline(always)]
+ pub fn avx512_detected() -> bool {
++    if matches!(std::env::var("LOGIC_CPU").as_deref(), Ok("sse41" | "avx2")) {
++        return false;
++    }
+     // A build for CPUs that have it (`-C target-cpu=...` or
+     // `-C target-feature=...`) needs no check: run elsewhere, it stops
+     // at its first such instruction (SIGILL), in the startup self-test.
+@@ -722,6 +730,9 @@ pub fn avx512_detected() -> bool {
+ // Read by the x86 kernels' dispatch and the tests.
+ #[cfg_attr(not(blake3_sse41_ffi), allow(dead_code))]
+ pub fn avx2_detected() -> bool {
++    if matches!(std::env::var("LOGIC_CPU").as_deref(), Ok("sse41")) {
++        return false;
++    }
+     // A build for CPUs that have it (`-C target-cpu=...` or
+     // `-C target-feature=...`) needs no check: run elsewhere, it stops
+     // at its first such instruction (SIGILL), in the startup self-test.
