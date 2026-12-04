@@ -119,11 +119,12 @@ the article's best model found 15 of its 21 known bugs unprompted.
   assertions and overflow checks. A library's own assertion firing is a
   finding too.
 - **Run the long tests in the background** and keep reading meanwhile.
-- **If stuck, ask a person for the rule.** The article's agents found
-  20 or 21 of 21 bugs once told which rule to check, against 11 without.
+- **If stuck, ask a person for the rule.** Told which rule each bug
+  broke, the article's code review found 20 of 21 and its informal
+  proofs all 21; untold, 11 and 8.
 
 ## What it cost here
 
-The first run covered about 3,000 lines in one agent session of a few
-hours: most of it reading, about an hour writing the three tests, and
-under an hour of machine time on a 4-CPU VM for the runs.
+The first run covered about 3,000 lines in one agent session. Its long
+runs took about an hour of a 4-CPU VM. The reading and the test writing
+were not timed.
