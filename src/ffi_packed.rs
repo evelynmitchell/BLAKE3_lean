@@ -499,7 +499,14 @@ pub(crate) fn hash_packed_groups(input: &[u8], len: usize, key: &CVWords, flags:
                 let kernel = neon_packed_kernel(len);
                 // Sound: AArch64 NEON is mandatory on `Platform::NEON`/`SME2`; slices cover `11 * groups` lanes from `start`.
                 unsafe {
-                    call_neon_packed(kernel, input[start * len..].as_ptr(), crate::proved_groups(groups), key.as_ptr(), root_flags, outputs[start..].as_mut_ptr().cast());
+                    call_neon_packed(
+                        kernel,
+                        input[start * len..].as_ptr(),
+                        crate::proved_groups(groups),
+                        key.as_ptr(),
+                        root_flags,
+                        outputs[start..].as_mut_ptr().cast(),
+                    );
                 }
             },
             |outputs| match len {

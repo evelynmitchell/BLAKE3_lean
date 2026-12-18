@@ -103,22 +103,46 @@ unsafe fn hash_many(width: usize, inputs: *const *const u8, n: usize, blocks: us
 }
 
 unsafe extern "C" fn hash_many_sse41(
-    inputs: *const *const u8, n: usize, blocks: usize, _key: *const u32, _counter: u64, increment: bool, _flags: u8, _start: u8,
-    _end: u8, out: *mut u8,
+    inputs: *const *const u8,
+    n: usize,
+    blocks: usize,
+    _key: *const u32,
+    _counter: u64,
+    increment: bool,
+    _flags: u8,
+    _start: u8,
+    _end: u8,
+    out: *mut u8,
 ) {
     unsafe { hash_many(4, inputs, n, blocks, increment, out) }
 }
 
 unsafe extern "C" fn hash_many_avx2(
-    inputs: *const *const u8, n: usize, blocks: usize, _key: *const u32, _counter: u64, increment: bool, _flags: u8, _start: u8,
-    _end: u8, out: *mut u8,
+    inputs: *const *const u8,
+    n: usize,
+    blocks: usize,
+    _key: *const u32,
+    _counter: u64,
+    increment: bool,
+    _flags: u8,
+    _start: u8,
+    _end: u8,
+    out: *mut u8,
 ) {
     unsafe { hash_many(8, inputs, n, blocks, increment, out) }
 }
 
 unsafe extern "C" fn hash_many_avx512(
-    inputs: *const *const u8, n: usize, blocks: usize, _key: *const u32, _counter: u64, increment: bool, _flags: u8, _start: u8,
-    _end: u8, out: *mut u8,
+    inputs: *const *const u8,
+    n: usize,
+    blocks: usize,
+    _key: *const u32,
+    _counter: u64,
+    increment: bool,
+    _flags: u8,
+    _start: u8,
+    _end: u8,
+    out: *mut u8,
 ) {
     unsafe { hash_many(16, inputs, n, blocks, increment, out) }
 }
@@ -1010,7 +1034,6 @@ avx512_chunks_harnesses! {
     avx512_chunks_31_16: 31, 16;
     avx512_chunks_32_0: 32, 0;
 }
-
 
 /// `PlatformKernels::parents` at `children` children (2 to 2 degree, the
 /// walk's calls), into exactly the room the trait asks for: every kernel
