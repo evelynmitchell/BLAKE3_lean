@@ -140,8 +140,10 @@ model of the code and doesn't run the kernels, and each harness names
 its CPU, so AVX-512 is verified on a machine without it. It needs:
 
 - **Memory:** 6 GB a worker. The most one harness was measured to take
-  is 5.2 GB, with Kani's reach checks still on; none has been measured
-  since they were turned off, so the true figures are these or less.
+  is 5.2 GB, with Kani's reach checks still on. Since they were turned
+  off only nine have been measured: the most was 4.9 GB, in CBMC, on
+  `avx512_one_block::wide` (4.5 GB before), so there the memory is
+  CBMC's own. `check.py` now reports every harness's.
 - **Disk:** about 9 GB for the target directory where every harness
   is compiled (`target/kani`), under 1 GB a worker (`target/kani-N`),
   and 1.2 GB for Kani and its toolchain.
@@ -167,7 +169,11 @@ three things:
    - the available memory at 6 GB each.
 3. It runs the seven controls.
 
-It reports each harness's time and ends with
+It reports each harness's time, and the most memory Kani's driver and
+CBMC each held during it (looked for twice a second, so a program
+briefer than that is left out), then the most of each over the run. The
+two are reported apart because Kani's own message blames CBMC for
+either (see "Most of the memory was Kani's reports"). It ends with
 `all harnesses verified and every control caught`, exiting 0. Any other
 ending exits 1, with the failing harnesses' output on stderr.
 
@@ -330,7 +336,11 @@ Both were reported as missed, not as caught.
     before took 7.3 hours, and the 880 now take 3.
 
   CBMC's `--compact-trace` changed nothing at Kani 0.68's CBMC 6.11
-  (Kani's PR 4680 reports the same traces and needs a newer CBMC). What
+  (Kani's PR 4680 reports the same traces and needs a newer CBMC). A
+  35-line crate reproduces it (26 s and 1.9 GB in the driver, against
+  2 s), and only where the buffer is uninitialized, as the `Hasher`'s
+  stage is: the report for Kani's maintainers, with that crate, is
+  [kani-upstream-report.md](kani-upstream-report.md). What
   the reach checks guarded against, a harness whose assumptions leave
   nothing to check, each harness's closing cover now does, and that one
   is enforced (below, and "Seen to fail").

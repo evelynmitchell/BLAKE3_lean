@@ -76,6 +76,10 @@ FLAGS = ["--lib", "-Z", "stubbing", "-Z", "unstable-options", "--ignore-global-a
 # must report it satisfied.
 REACHED = " ** 1 of 1 cover properties satisfied"
 
+# The programs whose memory is reported for each harness: Kani's driver,
+# which holds CBMC's output, and CBMC.
+PROGRAMS = ["kani-driver", "cbmc"]
+
 # Each planted fault: (what, the file, the text there, its replacement,
 # the harness, the failure Kani must report). Each replacement is applied
 # at the text's first place after `after` (the call it belongs to).
@@ -147,12 +151,44 @@ def whole_stack():
     resource.setrlimit(resource.RLIMIT_STACK, (resource.getrlimit(resource.RLIMIT_STACK)[1],) * 2)
 
 
+def peaks(root, found):
+    """Raise `found`, {program: MB}, to the most memory each program
+    among `root`'s descendants has held (VmHWM, the kernel's own peak, so
+    one look late in a process's life has it)."""
+    parents, held = {}, {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                fields = dict(line.split(":\t", 1) for line in f)
+            parents[int(pid)] = int(fields["PPid"])
+            held[int(pid)] = (fields["Name"].strip(), int(fields["VmHWM"].split()[0]) >> 10)
+        except (OSError, KeyError):  # It ended as we looked, or is a kernel thread.
+            continue
+    for pid, (program, mb) in held.items():
+        up = pid
+        while up in parents and up != root:
+            up = parents[up]
+        if up == root:
+            found[program] = max(found.get(program, 0), mb)
+
+
 def kani(env, tree, harness):
-    """`cargo kani` in `tree` on one harness: (passed, its output)."""
+    """`cargo kani` in `tree` on one harness: (passed, its output, the
+    most memory each of its programs held, in MB). The memory is watched
+    by program because Kani's own message can't be trusted for it: it
+    reported "CBMC appears to have run out of memory" where CBMC held
+    0.8 GB and Kani's driver 5.3 (FLAGS)."""
     command = ["cargo", "kani"] + FLAGS + ["--harness", harness, "--exact"]
-    r = subprocess.run(command, cwd=tree, env=env, capture_output=True, text=True, preexec_fn=whole_stack)
-    out = r.stdout + r.stderr
-    return r.returncode == 0 and REACHED in out, out
+    found = {}
+    with subprocess.Popen(command, cwd=tree, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                          preexec_fn=whole_stack) as p:
+        while True:
+            try:
+                out, _ = p.communicate(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                peaks(p.pid, found)
+    return p.returncode == 0 and REACHED in out, out, found
 
 
 def prune(env):
@@ -248,25 +284,31 @@ def main(parts):
             prune(own)
             free.put(own)
 
-    failed = 0
+    failed, most = 0, {program: (0, "") for program in PROGRAMS}
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-        for name, (passed, out) in pool.map(run, names):
+        for name, (passed, out, memory) in pool.map(run, names):
             # Each harness's own time, kept and compared as every check's is
             # (tools/timings.py): a harness that slows is said, not hidden in a total.
             for _, seconds, ok in harness_times(out):
                 key = "kani:" + name.removeprefix("kani_proofs::")
                 usual, slower = timings.record(key, seconds, ok)
                 print(timings.verdict(key, seconds, usual, slower))
+            # A program too brief to be seen is left out (it is looked for twice a second).
+            print(f"check.py: {name} memory: " + (", ".join(f"{program} {memory[program]} MB" for program in PROGRAMS if program in memory) or "not seen"))
+            for program in PROGRAMS:
+                most[program] = max(most[program], (memory.get(program, 0), name))
             if not passed:
                 failed += 1
                 print(f"check.py: {name} FAILED", file=sys.stderr)
                 print(out[-4000:], file=sys.stderr)
     print(f"check.py: {len(names) - failed} of {len(names)} harnesses verified")
+    for program, (mb, name) in most.items():
+        print(f"check.py: the most memory in {program}: {mb} MB ({name})")
     for what, path, after, old, new, harness, want in CONTROLS:
         with tempfile.TemporaryDirectory(prefix="kani-control-") as tree:
             copy_tree(tree)
             plant(tree, path, after, old, new)
-            ok, out = kani(env, tree, harness)
+            ok, out, _ = kani(env, tree, harness)
         caught = not ok and want in out
         print(f"check.py: control, {what}: {'caught' if caught else 'MISSED'}")
         failed += not caught
