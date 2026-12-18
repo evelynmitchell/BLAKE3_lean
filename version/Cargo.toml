@@ -1,7 +1,7 @@
 [package]
 name = "blake3-servil-version"
 # The library's version, set with it by tools/gen-ver.py.
-version = "0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822"
+version = "0.20.0+dev"
 authors = ["John Servil", "Devon Jonte"]
 description = "blake3-servil's build version: its version and what names the code built"
 repository = "https://github.com/servil-software-factory/BLAKE3"
