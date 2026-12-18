@@ -3,13 +3,14 @@
 //! their preparation. A counting allocator, in a process of its own,
 //! counts what each call asks for on its calling thread, and on the
 //! library's worker threads where the call uses them.
-#![cfg(feature = "std")]
+
+#![cfg(unix)]
 
 #[path = "../../tools/require_nextest.rs"]
 mod require_nextest;
 
 use blake3_servil::convenience::Hasher;
-use blake3_servil::throughput::{self, Batch, Block};
+use blake3_servil::throughput::{self, Batch, Block, OwnedBatch};
 use blake3_servil::{Mode, convenience};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -21,54 +22,72 @@ struct Counting;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Counts {
     allocations: usize,
+    failed_allocations: usize,
     reallocations: usize,
     deallocations: usize,
     bytes: usize,
+    freed_bytes: usize,
 }
 
 impl Counts {
     fn since(self, before: Self) -> Self {
         Self {
             allocations: self.allocations - before.allocations,
+            failed_allocations: self.failed_allocations - before.failed_allocations,
             reallocations: self.reallocations - before.reallocations,
             deallocations: self.deallocations - before.deallocations,
             bytes: self.bytes - before.bytes,
+            freed_bytes: self.freed_bytes - before.freed_bytes,
         }
     }
     fn plus(self, other: Self) -> Self {
         Self {
             allocations: self.allocations + other.allocations,
+            failed_allocations: self.failed_allocations + other.failed_allocations,
             reallocations: self.reallocations + other.reallocations,
             deallocations: self.deallocations + other.deallocations,
             bytes: self.bytes + other.bytes,
+            freed_bytes: self.freed_bytes + other.freed_bytes,
         }
     }
 }
 
 struct AtomicCounts {
     allocations: AtomicUsize,
+    failed_allocations: AtomicUsize,
     reallocations: AtomicUsize,
     deallocations: AtomicUsize,
     bytes: AtomicUsize,
+    freed_bytes: AtomicUsize,
 }
 impl AtomicCounts {
     fn get(&self) -> Counts {
         Counts {
             allocations: self.allocations.load(Ordering::Relaxed),
+            failed_allocations: self.failed_allocations.load(Ordering::Relaxed),
             reallocations: self.reallocations.load(Ordering::Relaxed),
             deallocations: self.deallocations.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),
+            freed_bytes: self.freed_bytes.load(Ordering::Relaxed),
         }
     }
     fn add(&self, c: Counts) {
         self.allocations.fetch_add(c.allocations, Ordering::Relaxed);
+        self.failed_allocations.fetch_add(c.failed_allocations, Ordering::Relaxed);
         self.reallocations.fetch_add(c.reallocations, Ordering::Relaxed);
         self.deallocations.fetch_add(c.deallocations, Ordering::Relaxed);
         self.bytes.fetch_add(c.bytes, Ordering::Relaxed);
+        self.freed_bytes.fetch_add(c.freed_bytes, Ordering::Relaxed);
     }
 }
-static WORKER_COUNTS: AtomicCounts =
-    AtomicCounts { allocations: AtomicUsize::new(0), reallocations: AtomicUsize::new(0), deallocations: AtomicUsize::new(0), bytes: AtomicUsize::new(0) };
+static WORKER_COUNTS: AtomicCounts = AtomicCounts {
+    allocations: AtomicUsize::new(0),
+    failed_allocations: AtomicUsize::new(0),
+    reallocations: AtomicUsize::new(0),
+    deallocations: AtomicUsize::new(0),
+    bytes: AtomicUsize::new(0),
+    freed_bytes: AtomicUsize::new(0),
+};
 
 unsafe extern "C" {
     fn pthread_self() -> RawPthread;
@@ -90,8 +109,15 @@ fn library_worker() -> bool {
 // Count the calling thread separately from the harness's other threads.
 thread_local! {
     static COUNTS: Cell<Counts> = const { Cell::new(Counts {
-        allocations: 0, reallocations: 0, deallocations: 0, bytes: 0,
+        allocations: 0, failed_allocations: 0, reallocations: 0, deallocations: 0, bytes: 0, freed_bytes: 0,
     }) };
+    // Test hook: when true on the calling thread, the next GlobalAlloc request
+    // declines and returns null without calling System (safe under ASan).
+    static DECLINE_NEXT: Cell<bool> = const { Cell::new(false) };
+}
+
+fn take_decline() -> bool {
+    DECLINE_NEXT.try_with(|flag| flag.replace(false)).unwrap_or(false)
 }
 
 fn record(change: impl FnOnce(&mut Counts)) {
@@ -107,31 +133,52 @@ fn record(change: impl FnOnce(&mut Counts)) {
     });
 }
 
-// Sound: each allocator operation forwards its arguments to System unchanged.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(|c| {
+fn account_alloc(out: *mut u8, size: usize) {
+    record(|c| {
+        if out.is_null() {
+            c.failed_allocations += 1;
+        } else {
             c.allocations += 1;
-            c.bytes += layout.size();
-        });
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(|c| {
-            c.allocations += 1;
-            c.bytes += layout.size();
-        });
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        record(|c| {
+            c.bytes += size;
+        }
+    });
+}
+
+fn account_realloc(out: *mut u8, old_size: usize, new_size: usize) {
+    record(|c| {
+        if out.is_null() {
+            c.failed_allocations += 1;
+        } else {
             c.reallocations += 1;
             c.bytes += new_size;
-        });
-        unsafe { System.realloc(ptr, layout, new_size) }
+            c.freed_bytes += old_size;
+        }
+    });
+}
+
+// Sound: each allocator operation forwards its arguments to System unchanged
+// unless the test-only DECLINE_NEXT flag returns null.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let out = if take_decline() { core::ptr::null_mut() } else { unsafe { System.alloc(layout) } };
+        account_alloc(out, layout.size());
+        out
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let out = if take_decline() { core::ptr::null_mut() } else { unsafe { System.alloc_zeroed(layout) } };
+        account_alloc(out, layout.size());
+        out
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let out = if take_decline() { core::ptr::null_mut() } else { unsafe { System.realloc(ptr, layout, new_size) } };
+        account_realloc(out, layout.size(), new_size);
+        out
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        record(|c| c.deallocations += 1);
+        record(|c| {
+            c.deallocations += 1;
+            c.freed_bytes += layout.size();
+        });
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -163,10 +210,13 @@ fn allocated(call: impl FnOnce()) -> usize {
 
 #[test]
 fn allocation_counter_sees_a_callers_allocation() {
-    assert_eq!(counts(|| drop(std::hint::black_box(vec![0u8; 4096]))), Counts { allocations: 1, deallocations: 1, bytes: 4096, ..Counts::default() });
+    assert_eq!(
+        counts(|| drop(std::hint::black_box(vec![0u8; 4096]))),
+        Counts { allocations: 1, deallocations: 1, bytes: 4096, freed_bytes: 4096, ..Counts::default() }
+    );
     let mut buffer = vec![0u8; 8];
-    assert_eq!(counts(|| buffer.reserve_exact(4096)), Counts { reallocations: 1, bytes: 4104, ..Counts::default() });
-    assert_eq!(counts(|| drop(buffer)), Counts { deallocations: 1, ..Counts::default() });
+    assert_eq!(counts(|| buffer.reserve_exact(4096)), Counts { reallocations: 1, bytes: 4104, freed_bytes: 8, ..Counts::default() });
+    assert_eq!(counts(|| drop(buffer)), Counts { deallocations: 1, freed_bytes: 4104, ..Counts::default() });
 }
 
 #[test]
@@ -199,7 +249,7 @@ fn worker_counter_sees_an_owned_background_allocation() {
     });
     flags[3].store(true, Ordering::Release);
     worker.join().unwrap();
-    assert_eq!(work, Counts { allocations: 1, deallocations: 1, bytes: 4096, ..Counts::default() });
+    assert_eq!(work, Counts { allocations: 1, deallocations: 1, bytes: 4096, freed_bytes: 4096, ..Counts::default() });
 }
 
 /// Only key bytes vary: caller preparation stays outside the allocator
@@ -404,7 +454,7 @@ fn short_messages_fed_by_turns_and_finished_together_allocate_nothing() {
 /// opens once every worker is parked.
 fn pool_ready(threads: usize) {
     blake3_servil::initialize_multithreaded(std::num::NonZeroUsize::new(threads));
-    while !blake3_servil::__all_workers_parked() {
+    while !blake3_servil::__private::all_workers_parked() {
         std::thread::yield_now();
     }
 }
@@ -484,17 +534,13 @@ fn single_threaded_calls_allocate_as_the_memory_section_says() {
     let bytes = Block::bytes(&input);
     let mut out = [0u8; 100];
     for len in [0, 1, 64, 1024, 1025, 16 * 1024, 64 * 1024] {
-        // On SME2, the very first flat walk (>= 32 KiB) on a thread allocates
-        // its one-time 64 KiB aligned scratch box; every call thereafter
-        // allocates nothing.
+        // Every single-threaded core call allocates zero bytes from the Rust
+        // global allocator (on SME2 hosts, the one-time 64 KiB flat-walk
+        // scratch is mapped directly via POSIX `mmap`/`pthread_key`).
         let first = allocated(|| {
             std::hint::black_box(convenience::hash(&bytes[..len]));
         });
-        if len >= 32 * 1024 && blake3_servil_core::thread_support::Platform::detect().name() == "SME2" {
-            assert!(first <= 64 * 1024 + 4096, "first SME2 flat walk allocated {first} B");
-        } else {
-            assert_eq!(first, 0, "convenience::hash of {len} B");
-        }
+        assert_eq!(first, 0, "convenience::hash of {len} B");
         assert_eq!(
             allocated(|| {
                 std::hint::black_box(convenience::hash(&bytes[..len]));
@@ -504,10 +550,10 @@ fn single_threaded_calls_allocate_as_the_memory_section_says() {
         );
         assert_eq!(
             allocated(|| {
-                std::hint::black_box(throughput::hash(Mode::Plain, &input, len));
+                std::hint::black_box(throughput::hash_blocks(Mode::Plain, &input, len));
             }),
             0,
-            "throughput::hash of {len} B"
+            "throughput::hash_blocks of {len} B"
         );
         let mut hasher = Hasher::new(Mode::Plain, None);
         assert_eq!(
@@ -524,11 +570,8 @@ fn single_threaded_calls_allocate_as_the_memory_section_says() {
     let mut digests = vec![[0u8; 32]; batch.len()];
     assert_eq!(allocated(|| throughput::hash_many(Mode::Plain, &batch, &mut digests)), 0, "hash_many");
 
-    // A collection of items of up to a chunk allocates nothing (they go by
-    // their blocks). Messages of 2 to 15 chunks keep their chunk values in
-    // the thread's storage: the first such collection grows it (32 bytes a
-    // chunk, 16 a message, at most doubled), and the same collection again,
-    // or a smaller one, allocates nothing.
+    // Every collection call — both short items and multi-chunk middle items —
+    // uses bounded stack waves and allocates zero bytes on the heap.
     let lens = [0usize, 1, 63, 64, 65, 300, 700, 1000, 1024];
     let small: Vec<Vec<Block>> = (0..100).map(|i| blocks(lens[i % lens.len()], i as u8)).collect();
     let items: Vec<(&[Block], usize)> = small.iter().zip((0..100).map(|i| lens[i % lens.len()])).map(|(b, l)| (&b[..], l)).collect();
@@ -536,10 +579,12 @@ fn single_threaded_calls_allocate_as_the_memory_section_says() {
     assert_eq!(allocated(|| throughput::hash_each(Mode::Plain, &items, &mut digests)), 0, "hash_each of 100 items of up to a chunk");
     let long = blocks(20 * 1024, 9);
     let longs: Vec<(&[Block], usize)> = (0..150).map(|i| (&long[..], [2 * 1024, 5 * 1024 + 1, 15 * 1024, 20 * 1024, 1024 + 1][i % 5])).collect();
-    let chunks: usize = longs.iter().map(|l| l.1.div_ceil(1024)).filter(|c| (2..16).contains(c)).sum();
     let mut digests = vec![[0u8; 32]; longs.len()];
-    let first = allocated(|| throughput::hash_each(Mode::Plain, &longs, &mut digests));
-    assert!(first > 0 && first <= 2 * (32 * chunks + 16 * longs.len()), "the first collection of 150 messages of 2 to 20 chunks grows the storage: {first} B");
+    assert_eq!(
+        counts(|| throughput::hash_each(Mode::Plain, &longs, &mut digests)),
+        Counts::default(),
+        "first collection of 150 messages of 2 to 20 chunks allocates nothing"
+    );
     assert_eq!(counts(|| throughput::hash_each(Mode::Plain, &longs, &mut digests)), Counts::default(), "the same collection again");
     let mut mixed = items.clone();
     mixed.push((&long[..5 * 16], 5 * 1024));
@@ -548,6 +593,20 @@ fn single_threaded_calls_allocate_as_the_memory_section_says() {
     for (item, digest) in longs.iter().zip(&digests).take(5) {
         assert_eq!(*digest, *blake3::hash(&Block::bytes(item.0)[..item.1]).as_bytes());
     }
+    // Counter-tweaked BLINCS-0x63 primitives allocate nothing across Plain, Keyed, and TreeHasher.
+    let t_key = [0x7eu8; 32];
+    let t_tree = throughput::TreeHasher::new(Mode::Keyed(&t_key)).on_this_core();
+    let chain_in = vec![[0x3au8; 16]; 64];
+    let mut chain_out = vec![[0u8; 16]; 64];
+    let mut rng_out = vec![[0u8; 32]; 64];
+    assert_eq!(
+        counts(|| {
+            t_tree.compress_chains_16_strided_trunc16(&chain_in, 100, 16, 4, &mut chain_out);
+            t_tree.compress_counter_range(&[], 100, &mut rng_out);
+        }),
+        Counts::default(),
+        "counter-tweaked chains and counter range allocate nothing"
+    );
 }
 
 #[test]
@@ -555,13 +614,13 @@ fn pipeline_allocates_nothing_after_creation() {
     use blake3_servil::throughput::{Event, Limits, Pipeline, ROOM_LEN, block_on};
 
     pool_ready(4);
-    let mut pipeline = Pipeline::<usize, Vec<u8>>::with_owners(Mode::Plain, Limits { messages: 8, rooms: 6 });
+    let mut pipeline = Pipeline::<usize, Vec<u8>>::new(Mode::Plain, Limits { messages: 8, rooms: 6 });
     let mut owned_bufs: Vec<Vec<u8>> = vec![vec![0x11; 64], vec![0x22; 200_000], vec![0x33; 1 << 20]];
     let lent_short = vec![0x44u8; 512];
     let lent_long = vec![0x55u8; (1 << 20) + 123];
     let custom_key = [0x77u8; 32];
-    let custom_dk = [0x88u8; 32];
-    let mut batch_holder = Some((Batch::new(64, 512), vec![[0u8; 32]; 512].into_boxed_slice()));
+    let custom_dk = blake3_servil::throughput::context_key("allocations custom derive");
+    let mut batch_holder = Some((OwnedBatch::new(64, 512), vec![[0u8; 32]; 512].into_boxed_slice()));
     let stream_data = vec![0x66u8; 3 * ROOM_LEN + 700];
 
     let work = counts_with_workers(|| {
@@ -665,36 +724,96 @@ fn prepare_after_pooled_job_allocates_nothing() {
     assert_eq!(prep, Counts::default(), "already-sufficient pool scratch must not reallocate after pooled job: {prep:?}");
 }
 
-/// Dropping a quiescent `Pipeline` holding an unreaped pending `Batch` must
-/// deallocate every per-Pipeline allocation (including `RawSlots` backing and
-/// both the pending `Batch` and digest box) with zero leaked allocations.
+/// Dropping `Pipeline`s across varied `Limits.rooms`, with pending batches,
+/// surviving `Room`s, and surviving `Lent`s, must free every per-Pipeline
+/// `PipeStorage` allocation (including `Rooms`, `groups`, `pieces`, `slots`,
+/// and pending `Batch`/digest boxes) cleanly with zero leaked allocations
+/// beyond the reused `PipeSlot`.
 #[test]
-fn dropping_pipeline_frees_raw_slots_and_pending_batches() {
+fn dropping_pipeline_frees_storage_and_pending_batches_across_varied_limits() {
     use blake3_servil::throughput::{Limits, Pipeline, block_on};
     pool_ready(2);
-    // Warm up reusable storage and FREE_STORAGES capacity first.
-    let warm = Pipeline::<u32, [u8; 64]>::with_owners(Mode::Plain, Limits { messages: 4, rooms: 0 });
-    drop(warm);
-    let mut pipe = None;
-    let create = counts(|| {
-        pipe = Some(Pipeline::<u32, [u8; 64]>::with_owners(Mode::Plain, Limits { messages: 4, rooms: 0 }));
+    // Warm up one reusable PipeSlot (1024-action bucket).
+    drop(Pipeline::<u32, [u8; 64]>::new(Mode::Plain, Limits { messages: 4, rooms: 0 }));
+
+    // 1. Pending batch + per-Pipeline storage freed completely across one
+    //    whole create -> submit -> drop window, with zero allocations in Drop.
+    let mut drop_counts = Counts::default();
+    let lifecycle = counts(|| {
+        let mut pipe = Pipeline::<u32, [u8; 64]>::new(Mode::Plain, Limits { messages: 4, rooms: 2 });
+        let msg = block_on(pipe.message(1, None));
+        let (batch, digests) = (OwnedBatch::new(64, 2), vec![[0u8; 32]; 2].into_boxed_slice());
+        pipe.batch(msg, batch, digests);
+        drop_counts = counts(|| drop(pipe));
     });
-    let mut pipe = pipe.unwrap();
-    let msg = block_on(pipe.message(1, None));
-    let (batch_allocs, (batch, digests)) = {
-        let mut out = None;
-        let c = counts(|| {
-            out = Some((Batch::new(64, 2), vec![[0u8; 32]; 2].into_boxed_slice()));
-        });
-        (c, out.unwrap())
-    };
-    // Short batch stays buffered locally in open_group, so Pipeline::drop drops
-    // it quietly and frees both allocations alongside RawSlots.
-    pipe.batch(msg, batch, digests);
-    let dropped = counts(|| drop(pipe));
-    assert_eq!(
-        dropped.deallocations,
-        create.allocations + batch_allocs.allocations,
-        "Pipeline::drop must free every per-Pipeline allocation (create={create:?}, batch={batch_allocs:?}, dropped={dropped:?})"
-    );
+    assert!(lifecycle.allocations > 0 && lifecycle.bytes > 0, "expected per-Pipeline + batch allocations: {lifecycle:?}");
+    assert_eq!(drop_counts.allocations, 0, "Pipeline::drop must not allocate once PipeSlot is warmed: {drop_counts:?}");
+    assert_eq!(drop_counts.reallocations, 0, "Pipeline::drop must not reallocate once PipeSlot is warmed: {drop_counts:?}");
+    assert_eq!(lifecycle.deallocations, lifecycle.allocations, "whole create->submit->drop window must balance allocations and deallocations: {lifecycle:?}");
+    assert_eq!(lifecycle.freed_bytes, lifecycle.bytes, "whole create->submit->drop window must free every allocated byte: {lifecycle:?}");
+
+    // 2. Varying Limits.rooms (1..=40) reuses the single PipeSlot and frees every
+    //    PipeStorage / Rooms allocation immediately on drop (#465). Completed
+    //    `Lent` guards outliving their `Pipeline` pin zero `PipeStorage` bytes.
+    let loan_buf = [0x3Cu8; 64];
+    let mut surviving_lents = Vec::with_capacity(40);
+    let varied = counts(|| {
+        for rooms in 1..=40 {
+            let mut p = Pipeline::<u32>::new(Mode::Plain, Limits { messages: 2, rooms });
+            let mut m = block_on(p.message(rooms as u32, None));
+            let mut r = block_on(p.room());
+            r.bytes_mut()[..64].fill(rooms as u8);
+            p.commit(&mut m, &mut r, 64);
+            p.end(m);
+            let m_lent = block_on(p.message(100 + rooms as u32, None));
+            // Sound: `loan_buf` outlives every guard in `surviving_lents`.
+            let guard = unsafe { p.lent(m_lent, &loan_buf) };
+            let mut seen = 0;
+            while seen < 2 {
+                match p.next_event() {
+                    Some(_) => seen += 1,
+                    None => block_on(p.ready()),
+                }
+            }
+            // Let `r` and `guard` outlive `p`; dropping `r` frees `PipeStorage`
+            // immediately while `guard` remains alive.
+            drop(p);
+            drop(r);
+            surviving_lents.push(guard);
+        }
+    });
+    drop(surviving_lents);
+    assert!(varied.allocations > 0 && varied.bytes > 0, "expected PipeStorage allocations across varied limits");
+    assert_eq!(varied.failed_allocations, 0, "varied Limits.rooms should see zero failed allocations: {varied:?}");
+    assert_eq!(varied.deallocations, varied.allocations, "varied Limits.rooms must free every PipeStorage allocation cleanly: {varied:?}");
+    assert_eq!(varied.freed_bytes, varied.bytes, "varied Limits.rooms must free every PipeStorage byte while Lent guards survive: {varied:?}");
+}
+
+#[test]
+fn failed_allocator_results_are_not_charged_as_live_memory() {
+    // Exercise the GlobalAlloc implementation end-to-end: a declined fallible
+    // allocation must still register in `failed_allocations` (so zero-alloc
+    // assertions reject it) without charging live `allocations` or `bytes`.
+    let mut v: Vec<u8> = Vec::new();
+    let fail_alloc = counts(|| {
+        DECLINE_NEXT.with(|f| f.set(true));
+        assert!(v.try_reserve_exact(4096).is_err(), "declined alloc must fail try_reserve_exact");
+    });
+    assert_eq!(fail_alloc, Counts { failed_allocations: 1, ..Counts::default() }, "declined alloc must record failed_allocations without charging live memory");
+
+    // Exercise a declined realloc through GlobalAlloc::realloc.
+    let mut growing: Vec<u8> = Vec::with_capacity(64);
+    let fail_realloc = counts(|| {
+        DECLINE_NEXT.with(|f| f.set(true));
+        assert!(growing.try_reserve_exact(8192).is_err(), "declined realloc must fail try_reserve_exact");
+    });
+    assert_eq!(fail_realloc, Counts { failed_allocations: 1, ..Counts::default() }, "declined realloc must record failed_allocations without moving bytes");
+    drop(growing);
+
+    let mut sentinel = 0u8;
+    let non_null = core::ptr::addr_of_mut!(sentinel);
+    let ok_alloc = counts(|| account_alloc(non_null, 4096));
+    assert_eq!(ok_alloc, Counts { allocations: 1, bytes: 4096, ..Counts::default() });
+    let ok_realloc = counts(|| account_realloc(non_null, 4096, 8192));
+    assert_eq!(ok_realloc, Counts { reallocations: 1, bytes: 8192, freed_bytes: 4096, ..Counts::default() });
 }

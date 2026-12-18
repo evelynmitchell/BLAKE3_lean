@@ -13,12 +13,11 @@ use super::waker_sync::{AtomicUsize, Ordering, UnsafeCell, fence, spin, with_mut
 use core::task::{Context, Waker};
 
 const IDLE: usize = 0;
+use super::aligned::Aligned128 as Line;
+
 const WRITING: usize = 1;
 const REGISTERED: usize = 2;
 const WAKING: usize = 3;
-
-#[repr(align(128))]
-pub(crate) struct Line<T>(pub(crate) T);
 
 /// Ends the process if it is dropped: held across a call that must not
 /// unwind, and forgotten when the call returns.
@@ -40,9 +39,14 @@ pub(crate) struct WakerSlot {
 // WRITING (`register`, `clear`) or to WAKING (`wake_slow`). That is one
 // thread at a time, and it leaves the state by its own store when it has
 // done with the cell. The `Waker` in it is `Send` and `Sync` itself.
-unsafe impl Send for WakerSlot {}
-// Sound: as above. Every method takes `&self` and goes through `state`.
+// (`Send` is derived automatically by the compiler because `UnsafeCell<Option<Waker>>: Send`.)
 unsafe impl Sync for WakerSlot {}
+
+#[cfg(test)]
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<WakerSlot>();
+};
 
 impl WakerSlot {
     pub(crate) fn new() -> Self {

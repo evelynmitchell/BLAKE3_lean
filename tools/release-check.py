@@ -33,25 +33,30 @@ and the rest timed out or have no verdict.
   pass never stands in.
 - The logs, each named for the commit it ran on (C: the commit's first 12
   hex digits), so an earlier commit's log cannot stand in for it:
-  - Full mutation run: tmp/night/mutants-C.log, with one complete section
-    per crate (core and threads), each naming this commit and matching its
-    survivor and timeout lists, from
-    `python3 tools/mutants/check.py --whole` with the commit checked out.
   - check-builds: tmp/night/check-builds-C.log ending "every build passes".
   - Publish dry run: tmp/night/publish-dry-run-C.log, from the
     packages' dry-run in CONTRIBUTING.md, followed by "publish-dry-run: ok"
     only on success.
 - The release's artifacts, gathered in this checkout's dist/ before any
-  is published: b3sum for each machine (tools/b3sum-release.sh writes it
-  there) and the four crates' archives (the packages' dry-run's, copied
-  there), each a clean build of this commit by tools/release_artifacts.py:
-  the programs by the build version they hold and, byte for byte, by the
-  builds GitHub's machines made of the commit in the CI run above (the
-  build is reproducible, so two honest builders agree, and neither's
-  word is taken alone); the crates file by file against the commit. 0.9.0's two b3sum programs were built in checkouts
+  is published: the three library crates' archives (`tools/crates-release.sh`,
+  plus `b3sum` binaries and `b3sums` crate for historical pre-split tags
+  through 0.11.0), each a clean build of this commit by
+  `tools/release_artifacts.py`: file by file against the commit and, byte
+  for byte, matching both Linux CI builders in the CI run above (the
+  packaging is reproducible, so two honest builders agree, and neither's
+  word is taken alone). 0.9.0's two b3sum programs were built in checkouts
   holding untracked files and say "dirty" (BLAKE3 #435); no step looked.
-- The pages: README.md, QUALITY.md, CHANGELOG.md changed since the
-  previous release (a release rewrites them for its readers).
+- The pages & release hygiene: README.md, QUALITY.md, CHANGELOG.md changed
+  since the previous release (a release rewrites them for its readers),
+  the README benchmark SVG (`docs/images/hash-epyc-128mib.svg`) matches this
+  release's X.Y.Z version (`python3 tools/sync_readme_charts.py`), all crate
+  manifests (`Cargo.toml`, `version/Cargo.toml`, `threads/Cargo.toml`),
+  `tools/release/Cargo.lock`, and `CHANGELOG.md`'s top heading agree on the
+  exact release version, shipped documentation contains zero forbidden
+  terminology (`trust`/`trusted`/`untrusted`/`trustworthy`), and the commit
+  carries valid `git-bolt` headers (verified by `git-bolt check` when
+  installed, with any digest-bound tag `vX.Y.Z+blake3-<64-hex>` matching its
+  canonical BLAKE3 ID).
 
 By default the previous release is the nearest reachable v* tag other
 than the candidate. If a patch release is on a separate line, pass its
@@ -73,11 +78,13 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import urllib.request
 import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import release_artifacts  # noqa: E402 (beside this file)
+import sync_readme_charts  # noqa: E402 (beside this file)
 
 ROOT = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()
 # The main checkout holds the token, the runner's jobs and results, and the
@@ -150,105 +157,221 @@ def log_ends_with(path, line):
     return bool(lines) and lines[-1].rstrip("\r") == line
 
 
-def mutation_crate(lines, commit):
-    """One crate's whole run, from its commit identity through both summaries."""
-    if not lines:
-        return None
-    if lines[0] != f"mutants: BLAKE3-Servil at {commit}":
-        return False
-    if "mutants: the whole run" not in lines:
-        return False
-    if len(lines) < 2:
-        return None
-    survivors, timeouts = lines[-2:]
-    if survivors == "mutants: the list and this run differ, or a listed mutant has no reason":
-        return False
-    if not re.fullmatch(r"mutants: \d+ survive, each known and explained", survivors):
-        return None
-    if re.fullmatch(r"mutants: \d+ time out, each known \([^)]+\)", timeouts):
-        return True
-    if re.fullmatch(r"mutants: the time-outs differ from .+ \(no verdict on those mutants\)", timeouts):
-        return NO_VERDICT
-    return None
+def expected_builders(release):
+    """The two CI builder artifact names and their target triples for `release`."""
+    prefix = "b3sum" if release.has_b3sum() else "crates"
+    return [f"{prefix}-X64=x86_64-unknown-linux-gnu", f"{prefix}-ARM64=aarch64-unknown-linux-gnu"]
 
 
-def mutation_result(path, commit):
-    """Both crates must pass. The last crate's result cannot stand for the first."""
-    full = Path(MAIN) / path
-    if not full.exists():
-        return None
-    lines = full.read_text(errors="replace").splitlines()
-    headers = ["mutants: the crate at the root", "mutants: the crate in threads/"]
-    found = [(i, line) for i, line in enumerate(lines) if line.startswith("mutants: the crate ")]
-    if [line for _, line in found] != headers:
-        return None
-    if found[0][0] != 0 or not re.fullmatch(r"mutants: 2 crates took \d+ s in all", lines[-1]):
-        return None
-    middle = found[1][0]
-    results = [mutation_crate(lines[1:middle], commit), mutation_crate(lines[middle + 1:-1], commit)]
-    # A failure stays visible beside an incomplete or undecided run.
-    return next((r for r in (False, None, NO_VERDICT) if r in results), True)
+def _safe_builder_name(name):
+    """Whether `name` is a single safe path component (no slashes, NUL, or dot dirs)."""
+    return bool(name) and name not in (".", "..") and "/" not in name and "\\" not in name and "\x00" not in name
 
 
-def unpack_builds(archives, into):
-    """Write into the folder `into` each b3sum program and crate of the
-    zips `archives` ((artifact name, bytes) pairs, each one job's dist/),
-    and name where the builders do not bear each other out. Both Linux
-    builders package the crates, and each crate is to be the same bytes
-    from both:
-    - a crate two builders made with different bytes (the later copy once
-      replaced the earlier unread, so a builder that disagreed went unseen
-      whenever the other's crate was the local one's);
-    - a crate one builder made and another builder of crates did not (the
-      union of their files would still hold every crate, each seen once);
-    - crates from one builder alone;
-    - a zip that holds a name twice (reading by name reads one of them)."""
-    made_by, crates, differ = {}, {}, []
+def _validate_zip_inventory(artifact, files, required_primary=None, optional_sidecars=None):
+    """Validate an unflattened CI builder ZIP inventory before extracting
+    anything: rejects NUL-truncated or normalized entry names, duplicate entry
+    names or basenames, unsafe/nested/mixed paths, symlinks or non-regular
+    file kinds, empty inventories, missing required primary artifacts,
+    unexpected files outside the builder's allowed release artifacts and
+    their .sha256/.b3 sidecars, and orphan or mismatched digest sidecars.
+
+    Returns `(validated_files, problems)` where `validated_files` is a list of
+    `(base, data)` tuples for the builder's release artifacts (programs and
+    crates), empty when `problems` is non-empty."""
+    infos = files.infolist()
+    raw_names = [getattr(info, "orig_filename", info.filename) for info in infos]
+    problems = []
+    for name in sorted({n for n in raw_names if raw_names.count(n) > 1}):
+        problems.append(f"{os.path.basename(name)} ({artifact} holds it {raw_names.count(name)} times)")
+
+    prefixes = set()
+    seen_bases = {}
+    file_entries = []
+    for info in infos:
+        orig_name = getattr(info, "orig_filename", info.filename)
+        name = info.filename
+        if orig_name != name or "\x00" in orig_name:
+            problems.append(f"{orig_name!r} ({artifact} holds a normalized or NUL-containing entry name)")
+            continue
+        mode = info.external_attr >> 16
+        fmt = stat.S_IFMT(mode)
+        if "\\" in name or name.startswith("/") or ".." in name.split("/"):
+            problems.append(f"{name} ({artifact} holds an unsafe path)")
+            continue
+        if info.is_dir():
+            if fmt not in (0, stat.S_IFDIR):
+                problems.append(f"{name} ({artifact} holds what is no plain directory)")
+            elif name != "dist/":
+                problems.append(f"{name} ({artifact} holds an unexpected directory)")
+            continue
+        if fmt not in (0, stat.S_IFREG):
+            problems.append(f"{name} ({artifact} holds what is no plain file)")
+            continue
+        parts = name.split("/")
+        if len(parts) == 1 and parts[0]:
+            prefix, base = "", parts[0]
+        elif len(parts) == 2 and parts[0] == "dist" and parts[1]:
+            prefix, base = "dist/", parts[1]
+        else:
+            problems.append(f"{name} ({artifact} holds an unexpected path layout)")
+            continue
+        prefixes.add(prefix)
+        if base in seen_bases:
+            # Avoid duplicating the raw-name duplicate message already recorded above.
+            if seen_bases[base] != name:
+                problems.append(f"{base} ({artifact} holds duplicate entries {seen_bases[base]} and {name})")
+            continue
+        seen_bases[base] = name
+        file_entries.append((base, info))
+
+    if len(prefixes) > 1:
+        problems.append(f"{artifact} mixes root and dist/ layouts")
+    if problems:
+        return [], problems
+
+    allowed_files = (required_primary | (optional_sidecars or set())) if required_primary is not None else None
+    artifact_bytes = {}
+    digest_entries = []
+    for base, info in file_entries:
+        if allowed_files is not None and base not in allowed_files:
+            problems.append(f"{base} ({artifact} holds an unexpected file)")
+            continue
+        if release_artifacts.is_digest(base):
+            digest_entries.append((base, info))
+            continue
+        if not (base.startswith("b3sum-") or base.endswith(".crate")):
+            problems.append(f"{base} ({artifact} holds an unexpected file)")
+            continue
+        artifact_bytes[base] = files.read(info)
+
+    if required_primary is not None:
+        missing = sorted(required_primary - set(artifact_bytes))
+        for name in missing:
+            problems.append(f"{name} ({artifact} is missing required release artifact)")
+    elif not artifact_bytes:
+        problems.append(f"{artifact} holds no release artifacts")
+
+    for base, info in digest_entries:
+        data = files.read(info)
+        for p in release_artifacts.digest_problems(base, data, artifact_bytes):
+            problems.append(f"{base} ({artifact}: {p})")
+
+    if problems:
+        return [], problems
+    return sorted(artifact_bytes.items()), []
+
+
+def unpack_builds(archives, into, expected_names=None, release=None):
+    """Validate every CI builder name and complete unflattened zip inventory
+    before extracting any files into `into/<artifact>/`, and name where the
+    builders do not bear each other out. Rejects:
+    - unsafe, repeated, missing, or unexpected builder artifact names (no
+      files or directories created for rejected builders);
+    - NUL-truncated/unsafe paths, nested or mixed layouts, symlinks or
+      non-regular entries, empty zips, missing required release artifacts,
+      unexpected files, or orphan/mismatched digest sidecars;
+    - a zip that holds a name or basename twice;
+    - a crate two builders made with different bytes;
+    - a crate one builder made and another builder of crates did not;
+    - crates from one builder alone."""
+    made_by, made_bytes, crates, differ = {}, {}, {}, []
+    seen_builders = set()
+    rejected_builders = set()
+    expected_set = set(expected_names) if expected_names is not None else None
+    required_by_builder = None
+    sidecars_by_builder = None
+    if release is not None:
+        crate_names = {f"{release.crate(folder)}-{release.version}.crate" for folder in release.crate_dirs()}
+        required_by_builder = {}
+        sidecars_by_builder = {}
+        for spec in expected_builders(release):
+            bname, target = spec.split("=", 1)
+            primary = set(crate_names)
+            if release.has_b3sum():
+                primary.add(f"b3sum-{release.tag}-{target}")
+            required_by_builder[bname] = primary
+            sidecars_by_builder[bname] = {n + suffix for n in primary for suffix in release_artifacts.DIGEST_SUFFIXES}
+        if expected_set is None:
+            expected_set = set(required_by_builder)
+
+    staged = []
     for artifact, archive in archives:
+        if not _safe_builder_name(artifact):
+            rejected_builders.add(artifact)
+            differ.append(f"unsafe builder artifact name {artifact!r}")
+            continue
+        if artifact in seen_builders:
+            rejected_builders.add(artifact)
+            differ.append(f"duplicate builder artifact {artifact}")
+            continue
+        seen_builders.add(artifact)
+        if expected_set is not None and artifact not in expected_set:
+            rejected_builders.add(artifact)
+            differ.append(f"unexpected builder artifact {artifact}")
+            continue
         with zipfile.ZipFile(io.BytesIO(archive)) as files:
-            names = files.namelist()
-            for name in sorted({n for n in names if names.count(n) > 1}):
-                differ.append(f"{os.path.basename(name)} ({artifact} holds it {names.count(name)} times)")
-            for name in names:
-                base = os.path.basename(name)
-                if not (base.startswith("b3sum-") or name.endswith(".crate")) or release_artifacts.is_digest(name):
-                    continue
-                if name.endswith(".crate"):
-                    crates.setdefault(artifact, set()).add(base)
-                data, path = files.read(name), os.path.join(into, base)
-                if base in made_by:
-                    if release_artifacts.read(path) != data:
-                        differ.append(f"{base} ({made_by[base]} and {artifact})")
-                    continue
-                made_by[base] = artifact
-                with open(path, "wb") as f:
-                    f.write(data)
-    every = set().union(*crates.values())
+            req_primary = required_by_builder[artifact] if required_by_builder is not None else None
+            opt_sidecars = sidecars_by_builder[artifact] if sidecars_by_builder is not None else None
+            validated, zip_problems = _validate_zip_inventory(
+                artifact, files, required_primary=req_primary, optional_sidecars=opt_sidecars
+            )
+        if zip_problems:
+            rejected_builders.add(artifact)
+            differ.extend(zip_problems)
+            continue
+        staged.append((artifact, validated))
+
+    if expected_set is not None:
+        for missing in sorted(expected_set - seen_builders):
+            differ.append(f"builder {missing} is absent from CI's artifacts")
+
+    # Compare validated artifacts across builders and extract only validated entries.
+    for artifact, validated in staged:
+        for base, data in validated:
+            if base.endswith(".crate"):
+                crates.setdefault(artifact, set()).add(base)
+            if base in made_by:
+                if made_bytes[base] != data:
+                    differ.append(f"{base} ({made_by[base]} and {artifact})")
+                continue
+            made_by[base] = artifact
+            made_bytes[base] = data
+
+    every = set().union(*crates.values()) if crates else set()
     for artifact in sorted(crates):
         for base in sorted(every - crates[artifact]):
             differ.append(f"{base} ({made_by[base]} made it and {artifact} did not)")
-    if len(crates) == 1:
+    if len(crates) == 1 and not rejected_builders:
         differ.append(f"the crates ({next(iter(crates))} alone made them: no second builder bears them out)")
+
+    if not differ:
+        for artifact, validated in staged:
+            sub = os.path.join(into, artifact)
+            os.makedirs(sub, exist_ok=True)
+            for base, data in validated:
+                with open(os.path.join(sub, base), "wb") as f:
+                    f.write(data)
     return differ
 
 
-def ci_builds(run, into):
-    """Write into the folder `into` the b3sum programs and the crates
-    that the CI run `run` made (its `b3sum release build` jobs' artifacts,
-    each a zip of that job's dist/); return what its jobs disagree on
-    (unpack_builds)."""
+def ci_builds(run, into, release=None):
+    """Write into per-builder subfolders of `into` the release artifacts
+    that the CI run `run` made; return what its jobs disagree on."""
     token = open(os.path.join(MAIN, "ghtokenclassic.txt")).read().strip()
+    prefixes = ("b3sum-",) if (release is not None and release.has_b3sum()) else ("crates-",) if release is not None else ("b3sum-", "crates-")
+    expected_names = [spec.split("=", 1)[0] for spec in expected_builders(release)] if release is not None else None
 
     def archives():
         for artifact in github(f"/repos/servil-software-factory/BLAKE3/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]:
-            if not artifact["name"].startswith("b3sum-"):
+            if not artifact["name"].startswith(prefixes):
                 continue
             # GitHub answers with a redirect to its storage, which refuses the
             # token: gh follows it without.
             yield artifact["name"], subprocess.run(["gh", "api", f"repos/servil-software-factory/BLAKE3/actions/artifacts/{artifact['id']}/zip"],
                                                    env={**os.environ, "GH_TOKEN": token}, capture_output=True, check=True, timeout=300).stdout
 
-    return unpack_builds(archives(), into)
+    return unpack_builds(archives(), into, expected_names=expected_names, release=release)
 
 
 def version_at(commit):
@@ -261,23 +384,27 @@ def artifacts_result(commit, run=None):
     build of `commit`, False where one is not (or `commit` is no version
     commit), None where some are not there yet; and what to say of it.
     `run`: the commit's dispatched CI run, where it has completed. Each
-    b3sum program and each crate must be, byte for byte, the one that run
-    made: two builders, ours and GitHub's, and neither's word alone."""
+    expected artifact must match both CI builders byte for byte."""
     try:
         release = release_artifacts.Release("v" + version_at(commit), ROOT, commit)
     except release_artifacts.NotARelease as e:
         return False, f"{e} (python3 tools/gen-ver.py X.Y.Z makes a version commit)"
     dist = os.path.join(ROOT, "dist")
+    builders = expected_builders(release) if run is not None else None
     with tempfile.TemporaryDirectory() as second:
-        differ = (ci_builds(run, second) or []) if run is not None else []
+        differ = (ci_builds(run, second, release) or []) if run is not None else []
         if differ:
             return False, "CI's own builders do not bear each other out on " + ", ".join(differ) + ": their files are no witness of the version commit's"
-        ok, lines = release_artifacts.directory(dist, release, rebuilt=None if run is None else second)
+        ok, lines = release_artifacts.directory(dist, release, rebuilt=None if run is None else second, builders=builders)
     if ok is None:
-        return None, (f"not in {dist} yet: {', '.join(lines)}. On each machine `sh tools/b3sum-release.sh` writes b3sum to its dist/, "
-                      "and `sh tools/crates-release.sh` writes the crates' archives there. Gather them here")
+        if release.has_b3sum():
+            how = "On each machine `sh tools/b3sum-release.sh` writes b3sum to its dist/, and `sh tools/crates-release.sh` writes the crates' archives there"
+        else:
+            how = "`sh tools/crates-release.sh` writes the crates' archives to dist/"
+        return None, f"not in {dist} yet: {', '.join(lines)}. {how}. Gather them here"
     if ok and run is None:
-        return None, "each is clean by its own word; CI's builds, which each b3sum program and crate must equal byte for byte, are not there yet (dispatch the tests workflow on the commit)"
+        what = "each b3sum program and crate" if release.has_b3sum() else "each crate"
+        return None, f"each is clean by its own word; CI's builds, which {what} must equal byte for byte, are not there yet (dispatch the tests workflow on the commit)"
     return ok, "; ".join(line.replace(second, "CI's run") for line in lines)
 
 
@@ -597,6 +724,224 @@ def mac_check(exchange, commit, old):
     return (NO_VERDICT if notes or status in ("no verdict", "cancelled") else False), note
 
 
+def _show_optional(commit, rel):
+    try:
+        return git("show", f"{commit}:{rel}")
+    except (subprocess.CalledProcessError, UnicodeDecodeError):
+        return None
+
+
+README_IMAGE_RE = re.compile(
+    r'!\[[^\]]*\]\((docs/images/[^)\s]+)\)|<img\b[^>]*\bsrc=["\'](docs/images/[^"\']+)["\']',
+    re.I,
+)
+
+
+def readme_charts_result(commit):
+    """Verify every README benchmark chart at `commit` is SVG (never PNG),
+    exists in the tree, and carries the Cargo.toml [package].version X.Y.Z."""
+    cargo_text = _show_optional(commit, "Cargo.toml")
+    ok, msg = sync_readme_charts.check_chart_texts(
+        cargo_text,
+        _show_optional(commit, sync_readme_charts.CHARTS[0][1]),
+    )
+    if not ok:
+        return ok, msg
+    readme = _show_optional(commit, "README.md") or ""
+    ver = None
+    if cargo_text:
+        doc, err = _parse_toml_dict(cargo_text, "Cargo.toml")
+        if not err:
+            raw_ver = (doc.get("package") or {}).get("version")
+            if isinstance(raw_ver, str):
+                m = re.match(r"^(\d+\.\d+\.\d+)", raw_ver)
+                if m:
+                    ver = m.group(1)
+    ver_re = re.compile(rf"(?<![0-9.]){re.escape(ver)}(?![0-9.])") if ver else None
+    problems = []
+    images = sorted({a or b for a, b in README_IMAGE_RE.findall(readme)})
+    for rel in images:
+        if rel.lower().endswith(".png"):
+            problems.append(f"README links raster PNG {rel} (embed vector SVG instead)")
+            continue
+        svg = _show_optional(commit, rel)
+        if svg is None:
+            problems.append(f"README links missing chart {rel}")
+        elif ver_re and not ver_re.search(svg):
+            problems.append(f"{rel} does not mention release version {ver}")
+    if problems:
+        return False, "; ".join(problems)
+    return True, ""
+
+
+# ASCII-letter word boundaries catch Markdown emphasis such as `__trusted__`
+# while avoiding false positives on words like `distrust` / `entrust`.
+FORBIDDEN_TERMINOLOGY = re.compile(r"(?<![A-Za-z])(?:trust|trusted|untrusted|trustworthy)(?![A-Za-z])", re.I)
+SHIPPED_DOCS = ("README.md", "QUALITY.md", "CHANGELOG.md", "CONTRIBUTING.md", "docs/quality-manual.md")
+VERSION_RE = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\+(?:[0-9a-f]{40}|dev)$")
+CHANGELOG_HEADING_RE = re.compile(
+    r"^# blake3-servil ((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\+(?:[0-9a-f]{40}|dev))(?:[ \t,].*)?$"
+)
+PARITY_PACKAGES = (
+    ("blake3-servil-core", "Cargo.toml"),
+    ("blake3-servil-version", "version/Cargo.toml"),
+    ("blake3-servil", "threads/Cargo.toml"),
+)
+PARITY_PINS = (
+    ("Cargo.toml", "blake3-servil-version"),
+    ("threads/Cargo.toml", "blake3-servil-core"),
+)
+
+
+def _parse_toml_dict(text, path):
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        return None, f"{path} is invalid TOML ({e})"
+    if not isinstance(doc, dict):
+        return None, f"{path} did not parse to a TOML table"
+    return doc, None
+
+
+def version_parity_result(commit):
+    """Verify Cargo.toml, version/Cargo.toml, threads/Cargo.toml (plus exact
+    `=version` inter-crate pins), tools/release/Cargo.lock (all entries,
+    order-independently), and CHANGELOG.md's top heading all exist and agree on
+    the exact release version at `commit`."""
+    core_text = _show_optional(commit, "Cargo.toml")
+    if core_text is None:
+        return False, "Cargo.toml is missing or unreadable UTF-8 at this commit"
+    core_doc, err = _parse_toml_dict(core_text, "Cargo.toml")
+    if err:
+        return False, err
+    pkg = core_doc.get("package")
+    expected = pkg.get("version") if isinstance(pkg, dict) else None
+    if not isinstance(expected, str) or not VERSION_RE.fullmatch(expected):
+        return False, f"Cargo.toml package.version {expected!r} does not match X.Y.Z+(<40 hex>|dev)"
+
+    problems = []
+    parsed_manifests = {"Cargo.toml": core_doc}
+    for pkg_name, path in PARITY_PACKAGES[1:]:
+        text = _show_optional(commit, path)
+        if text is None:
+            problems.append(f"{path} ({pkg_name}) is missing at this commit")
+            continue
+        doc, perr = _parse_toml_dict(text, path)
+        if perr:
+            problems.append(perr)
+            continue
+        parsed_manifests[path] = doc
+        p = doc.get("package")
+        got = p.get("version") if isinstance(p, dict) else None
+        if not isinstance(got, str) or got != expected:
+            problems.append(f"{path} ({pkg_name}) has version {got!r}, expected {expected!r}")
+
+    for path, dep_name in PARITY_PINS:
+        doc = parsed_manifests.get(path)
+        if not doc:
+            continue
+        deps = doc.get("dependencies")
+        dep = deps.get(dep_name) if isinstance(deps, dict) else None
+        if dep is None:
+            problems.append(f"{path} is missing required dependency pin for {dep_name}")
+            continue
+        got_dep = dep.get("version") if isinstance(dep, dict) else (dep if isinstance(dep, str) else None)
+        if got_dep != f"={expected}":
+            problems.append(f"{path} pins {dep_name} to {got_dep!r}, expected '={expected}'")
+
+    lock_text = _show_optional(commit, "tools/release/Cargo.lock")
+    if lock_text is None:
+        problems.append("tools/release/Cargo.lock is missing at this commit")
+    else:
+        lock, lerr = _parse_toml_dict(lock_text, "tools/release/Cargo.lock")
+        if lerr:
+            problems.append(lerr)
+        else:
+            entries = lock.get("package")
+            if not isinstance(entries, list):
+                problems.append("tools/release/Cargo.lock has no [[package]] list")
+            else:
+                by_name = {}
+                for item in entries:
+                    if isinstance(item, dict) and isinstance(item.get("name"), str):
+                        by_name.setdefault(item["name"], []).append(item.get("version"))
+                for pkg_name, _path in PARITY_PACKAGES:
+                    vers = by_name.get(pkg_name, [])
+                    if vers != [expected]:
+                        problems.append(
+                            f"tools/release/Cargo.lock has {pkg_name}={vers!r}, expected [{expected!r}]"
+                        )
+
+    changelog = _show_optional(commit, "CHANGELOG.md")
+    if changelog is None:
+        problems.append("CHANGELOG.md is missing at this commit")
+    else:
+        first_line = changelog.replace("\r\n", "\n").split("\n", 1)[0]
+        hm = CHANGELOG_HEADING_RE.fullmatch(first_line)
+        if not hm:
+            problems.append(f"CHANGELOG.md top heading is malformed: {first_line!r}")
+        elif not expected.endswith("+dev") and hm.group(1) != expected:
+            problems.append(f"CHANGELOG.md heading has {hm.group(1)!r}, expected {expected!r}")
+
+    if problems:
+        return False, "; ".join(problems)
+    return True, ""
+
+
+def terminology_result(commit):
+    """Verify every required shipped doc at `commit` exists and contains zero
+    forbidden trust-wording (including Markdown `_trusted_` / `__trusted__`)."""
+    missing = []
+    hits = []
+    for path in SHIPPED_DOCS:
+        text = _show_optional(commit, path)
+        if text is None:
+            missing.append(path)
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            m = FORBIDDEN_TERMINOLOGY.search(line)
+            if m:
+                hits.append(f"{path}:{lineno} ({m.group(0)!r})")
+                if len(hits) >= 5:
+                    break
+        if len(hits) >= 5:
+            break
+    problems = []
+    if missing:
+        problems.append("missing required shipped doc(s): " + ", ".join(missing))
+    if hits:
+        problems.append("forbidden wording found in " + ", ".join(hits) + " (use reliance/relying on/verify)")
+    if problems:
+        return False, "; ".join(problems)
+    return True, ""
+
+
+def bolt_integrity_result(commit):
+    """Verify `commit` carries valid `git-bolt` headers, passes `git-bolt check`
+    (fail-closed if `git-bolt` is unavailable), and agrees with any local
+    digest-bound tag pointing at `commit`."""
+    try:
+        raw = git("cat-file", "-p", commit)
+    except subprocess.CalledProcessError as e:
+        return False, f"cannot read commit object {commit}: {e}"
+    hdr_err = release_artifacts.bolt_headers_problems(raw)
+    if hdr_err:
+        return False, f"commit {commit[:12]} lacks valid git-bolt headers: {hdr_err}"
+    try:
+        tags = git("tag", "--points-at", commit).split()
+    except subprocess.CalledProcessError as e:
+        return False, f"cannot enumerate tags on {commit[:12]}: {e}"
+    try:
+        bid = release_artifacts.bolt_commit_id(ROOT, commit)
+    except release_artifacts.NotARelease as e:
+        return False, str(e)
+    for tag in tags:
+        m = release_artifacts.TAG_DIGEST_BOUND.fullmatch(tag)
+        if m and m.group(2) != bid:
+            return False, f"digest-bound tag {tag} disagrees with git-bolt id {bid}"
+    return True, ""
+
+
 def main():
     parser = argparse.ArgumentParser(description="Check the evidence for a BLAKE3-Servil release.")
     parser.add_argument("commit", nargs="?", default="main")
@@ -642,8 +987,6 @@ def main():
          f"in {EXCHANGE} (pulled), a check job (cells all) on {TIMING_MAC} with old_commit {old or '<the commit of the main line before this release>'} and new_commit {commit}, both in full, "
          f"and old_bench_commit when the old side predates the bench's calls" + mac_note)
 
-    step("full mutation run, core and threads", mutation_result(f"tmp/night/mutants-{commit[:12]}.log", commit),
-         f"python3 tools/mutants/check.py --whole > tmp/night/mutants-{commit[:12]}.log, the commit checked out (both crates; --whole, since the default covers the change since origin/next)")
     step("check-builds", log_ends_with(f"tmp/night/check-builds-{commit[:12]}.log", "check-builds: every build passes"),
          f"sh tools/check-builds.sh > tmp/night/check-builds-{commit[:12]}.log")
     step("cargo publish --dry-run", log_ends_with(f"tmp/night/publish-dry-run-{commit[:12]}.log", "publish-dry-run: ok"),
@@ -660,6 +1003,10 @@ def main():
             step(f"{page} rewritten since {previous}", page in changed, "a release rewrites it for its readers")
     else:
         step("pages read fresh for the first release", None, "no previous release: read README.md, QUALITY.md and CHANGELOG.md as a newcomer would, and record it in the release issue")
+    step("README benchmark charts match this release", *readme_charts_result(commit))
+    step("version parity across manifests, lockfile, and CHANGELOG", *version_parity_result(commit))
+    step("shipped docs terminology hygiene", *terminology_result(commit))
+    step("git-bolt carrying commit and digest-bound tag integrity", *bolt_integrity_result(commit))
 
     failing = sum(1 for r in results if r is False or r is None)
     undecided = sum(1 for r in results if r in (TIMED_OUT, NO_VERDICT))

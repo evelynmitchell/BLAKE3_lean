@@ -12,22 +12,24 @@
                               symbolic links; DIR holds nothing else
     ... --commit COMMIT  the version commit, where its tag is not made yet
 
-TAG is a release's tag, vX.Y.Z+<code commit>: it names the version commit
+TAG is a release's tag — either digest-bound (`vX.Y.Z+blake3-<64 hex>`) or
+legacy (`vX.Y.Z+<code commit 40 hex>`): it names the version commit
 (tools/gen-ver.py), whose parent is the code commit. Run this from a clone
 that has the tag; anyone can. It prints one line an artifact. Exit status
 0: every artifact is a clean build of the version commit; 1: one is not,
 or one a release has is missing.
 
-The tag's name is the release's source. The 40 hex digits in it (which a
-program's --version prints too) are the code commit's hash, and this
-check holds the version commit to that commit: the same files, but for
-the release's version written where a version stood. So a tag that was
-moved, or a version commit with anything else in it, is no release here,
-and every check below is then of the source the name commits to. With
---published the version commit must also be in the history of the
-remote's main branch, which only a release moves.
+The tag's name is the release's source. For legacy tags, the 40 hex digits in
+it name the code commit; for digest-bound tags (`+blake3-<64 hex>`), the 64 hex
+digits bind the commit's canonical `git-bolt` BLAKE3 ID and the version commit's
+`Cargo.toml` names the 40-hex parent code commit. This check holds the version
+commit to that code commit: the same files, but for the release's version
+written where a version stood. So a tag that was moved, or a version commit
+with anything else in it, is no release here, and every check below is then of
+the source the name commits to. With --published the version commit must also
+be in the history of the remote's main branch, which only a release moves.
 
-Take this checker from a commit you trust, not from the tag's own: the
+Take this checker from a commit you rely on, not from the tag's own: the
 code commit the name gives (git checkout <those 40 digits>) or main. A
 forged version commit could carry a checker that passes it.
 
@@ -80,9 +82,11 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -109,9 +113,86 @@ B3SUM_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 # A version as tools/gen-ver.py writes one: a release's, or the
 # development line's.
 STAMP = re.compile(rb"\d+\.\d+\.\d+\+(?:[0-9a-f]{40}|dev)")
+TAG_LEGACY = re.compile(r"v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\+([0-9a-f]{40})")
+TAG_DIGEST_BOUND = re.compile(r"v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\+blake3-([0-9a-f]{64})")
+TREE_HEADER_RE = re.compile(r"^tree ([0-9a-f]{40}|[0-9a-f]{64})$")
+PARENT_HEADER_RE = re.compile(r"^parent ([0-9a-f]{40}|[0-9a-f]{64})$")
+BOLT_TREE_RE = re.compile(r"^bolt-tree blake3 ([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{64})$")
+BOLT_PARENT_RE = re.compile(r"^bolt-parent blake3 ([0-9a-f]{64})$")
 LIBRARY = re.compile(r"\.(so|a|dylib)(\.[0-9.]+)?$")
 # Cargo's own files in a .crate: not the commit's.
 CARGOS = (".cargo_vcs_info.json", "Cargo.toml", "Cargo.lock")
+
+
+def bolt_headers_problems(raw_commit):
+    """Verify the raw `git cat-file -p <commit>` header block (strictly before
+    the first blank line separating headers from commit body, handling both LF
+    and CRLF) carries exactly one `tree` header, one matching
+    `bolt-tree blake3 <tree-oid> <64-hex>` header, and one
+    `bolt-parent blake3 <64-hex>` per `parent` header."""
+    normalized = raw_commit.replace("\r\n", "\n")
+    header_block = normalized.split("\n\n", 1)[0]
+    tree_oids = []
+    parents = 0
+    bolt_tree_oids = []
+    bolt_parents = 0
+    for line in header_block.splitlines():
+        if line.startswith("tree "):
+            m = TREE_HEADER_RE.fullmatch(line)
+            if not m:
+                return f"malformed tree header {line!r}"
+            tree_oids.append(m.group(1))
+        elif line.startswith("parent "):
+            if not PARENT_HEADER_RE.fullmatch(line):
+                return f"malformed parent header {line!r}"
+            parents += 1
+        elif line.startswith("bolt-tree "):
+            m = BOLT_TREE_RE.fullmatch(line)
+            if not m:
+                return f"malformed git-bolt header {line!r}"
+            bolt_tree_oids.append(m.group(1))
+        elif line.startswith("bolt-parent "):
+            if not BOLT_PARENT_RE.fullmatch(line):
+                return f"malformed git-bolt header {line!r}"
+            bolt_parents += 1
+    if len(tree_oids) != 1:
+        return f"expected 1 tree header, found {len(tree_oids)}"
+    if len(bolt_tree_oids) != 1:
+        return f"expected 1 bolt-tree header, found {len(bolt_tree_oids)}"
+    if bolt_tree_oids[0] != tree_oids[0]:
+        return f"bolt-tree OID {bolt_tree_oids[0]} disagrees with commit tree {tree_oids[0]}"
+    if bolt_parents != parents:
+        return f"expected {parents} bolt-parent header(s) to match {parents} parent(s), found {bolt_parents}"
+    return None
+
+
+def bolt_commit_id(repo, commit):
+    """Verify `commit` via `git-bolt check` and return its canonical 64-hex
+    BLAKE3 ID. Raises NotARelease if `git-bolt` is missing, cannot start, or
+    rejects `commit` (fail-closed, safe against arbitrary non-UTF-8 output)."""
+    exe = shutil.which("git-bolt")
+    if not exe:
+        raise NotARelease("git-bolt is not on PATH; cannot verify digest-bound tag or carrying commit")
+    try:
+        chk = subprocess.run([exe, "check", commit], cwd=repo, capture_output=True)
+    except OSError as e:
+        raise NotARelease(f"failed to run git-bolt check for {commit}: {e}") from e
+    if chk.returncode != 0:
+        msg = (chk.stderr or chk.stdout or b"").decode("utf-8", errors="replace").strip().splitlines()
+        raise NotARelease(f"git-bolt check failed for {commit}: {msg[0] if msg else chk.returncode}")
+    try:
+        out = subprocess.run([exe, "id", commit], cwd=repo, capture_output=True)
+    except OSError as e:
+        raise NotARelease(f"failed to run git-bolt id for {commit}: {e}") from e
+    if out.returncode != 0:
+        msg = (out.stderr or out.stdout or b"").decode("utf-8", errors="replace").strip().splitlines()
+        raise NotARelease(f"git-bolt id failed for {commit}: {msg[0] if msg else out.returncode}")
+    raw_lines = out.stdout.strip().splitlines()
+    bid_bytes = raw_lines[-1].strip() if raw_lines else b""
+    if not re.fullmatch(rb"[0-9a-f]{64}", bid_bytes):
+        shown_bid = bid_bytes.decode("utf-8", errors="replace")
+        raise NotARelease(f"unexpected git-bolt id output for {commit}: {shown_bid!r}")
+    return bid_bytes.decode("ascii")
 
 
 class NotARelease(Exception):
@@ -127,19 +208,51 @@ class Release:
         """`commit`: the version commit where the caller has it (a
         candidate whose tag is not made yet); else the tag's, in `repo`
         (this checkout's repository unless another is named)."""
-        self.tag, self.repo, self.version = tag, repo or ROOT, tag[1:]
-        # Numbers as Cargo writes them: no zero before another digit.
-        named = re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\+([0-9a-f]{40})", tag)
-        if not named:
-            raise NotARelease(f"{tag} is no release tag (vX.Y.Z+<the code commit's 40 hex digits>)")
+        self.tag, self.repo = tag, repo or ROOT
+        self.digest_bound = None
+        legacy = TAG_LEGACY.fullmatch(tag)
+        bound = TAG_DIGEST_BOUND.fullmatch(tag)
+        if not legacy and not bound:
+            raise NotARelease(
+                f"{tag} is no release tag (vX.Y.Z+blake3-<64 hex> or vX.Y.Z+<the code commit's 40 hex digits>)"
+            )
         if commit is None:
             commit = self.found(tag + "^{commit}")
             if commit is None:
                 raise NotARelease(f"this clone has no tag {tag}: fetch it (git fetch origin tag {tag})")
         self.commit = commit
-        if self.found(commit + "^") != named.group(1):
-            raise NotARelease(f"{tag} names commit {commit}, whose parent is not {named.group(1)}: not a version commit")
-        more = self.stamp_problems(named.group(1))
+        if legacy:
+            self.version = tag[1:]
+            code_sha = legacy.group(2)
+        else:
+            semver, self.digest_bound = bound.group(1), bound.group(2)
+            raw_commit = self.git("cat-file", "-p", commit)
+            hdr_err = bolt_headers_problems(raw_commit)
+            if hdr_err:
+                raise NotARelease(f"{tag} names commit {commit} with invalid git-bolt headers: {hdr_err}")
+            bid = bolt_commit_id(self.repo, commit)
+            if bid != self.digest_bound:
+                raise NotARelease(f"{tag} expects git-bolt BLAKE3 {self.digest_bound}, but commit {commit} has {bid}")
+            manifest = self.file("Cargo.toml")
+            if manifest is None:
+                raise NotARelease(f"{tag} names commit {commit} with no Cargo.toml")
+            try:
+                doc = tomllib.loads(manifest.decode("utf-8"))
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+                raise NotARelease(f"{tag} names commit {commit} with invalid Cargo.toml: {e}") from e
+            pkg = doc.get("package")
+            cargo_ver = pkg.get("version") if isinstance(pkg, dict) else None
+            if not isinstance(cargo_ver, str):
+                raise NotARelease(f"{tag} names commit {commit} whose Cargo.toml has no string package.version")
+            vm = re.fullmatch(re.escape(semver) + r"\+([0-9a-f]{40})", cargo_ver)
+            if not vm:
+                raise NotARelease(f"{tag} expects Cargo.toml version {semver}+<40 hex>, found {cargo_ver!r}")
+            self.version = cargo_ver
+            code_sha = vm.group(1)
+        if self.found(commit + "^") != code_sha:
+            raise NotARelease(f"{tag} names commit {commit}, whose parent is not {code_sha}: not a version commit")
+        self.code = code_sha
+        more = self.stamp_problems(code_sha)
         if more:
             raise NotARelease(f"{tag} names commit {commit}, which is not its parent with the version written in: {more[0]}"
                               + (f" (and {len(more) - 1} more)" if len(more) > 1 else "") + ": not a version commit")
@@ -216,6 +329,15 @@ class Release:
                 return data
             path = os.path.join(os.path.dirname(path), data.decode())
         return None
+
+    def has_b3sum(self):
+        """Whether this release commit carries `b3sum/` in this repository
+        (historical releases through 0.11.0; from 0.12.0 b3sum lives in
+        servil-software-factory/b3sum)."""
+        return self.file("b3sum/Cargo.toml") is not None
+
+    def crate_dirs(self):
+        return CRATE_DIRS if self.has_b3sum() else tuple(d for d in CRATE_DIRS if d != "b3sum")
 
     def crate(self, folder):
         """The name of the crate in `folder`, from the commit's manifest."""
@@ -325,10 +447,10 @@ def problems(name, data, release):
 
 
 def expected(release):
-    """The file names a release has, as tools/b3sum-release.sh and Cargo
-    name them: b3sum for each machine, and the four crates."""
-    programs = [f"b3sum-{release.tag}-{target}" for target in B3SUM_TARGETS]
-    return programs + [f"{release.crate(folder)}-{release.version}.crate" for folder in CRATE_DIRS]
+    """The file names a release has: the library crates, plus historical
+    b3sum programs and `b3sums` crate for pre-split releases."""
+    programs = [f"b3sum-{release.tag}-{target}" for target in B3SUM_TARGETS] if release.has_b3sum() else []
+    return programs + [f"{release.crate(folder)}-{release.version}.crate" for folder in release.crate_dirs()]
 
 
 def expected_program_digests(release):
@@ -398,9 +520,9 @@ def request_for(url):
 
 def published(release):
     """What users download for the release, each as (name, bytes or None
-    where it is not there): the four crates from crates.io, and every
+    where it is not there): the release's crates from crates.io, and every
     asset of the GitHub release, each program's digest file among them."""
-    for folder in CRATE_DIRS:
+    for folder in release.crate_dirs():
         crate = release.crate(folder)
         name = f"{crate}-{release.version}.crate"
         try:
@@ -496,20 +618,25 @@ def rebuilt_problems(name, data, rebuilt, named=None, release=None):
     others = sorted(sub for sub in os.listdir(rebuilt) if sub not in builder_names)
     if others:
         return [f"{rebuilt} holds entries outside the builders named ({', '.join(others)}): with builders named, every copy is one builder's"]
-    crate_names = {f"{release.crate(folder)}-{release.version}.crate" for folder in CRATE_DIRS} if release is not None else None
+    crate_names = {f"{release.crate(folder)}-{release.version}.crate" for folder in release.crate_dirs()} if release is not None else None
     for builder, target in builders:
         entries = sorted(os.listdir(builder))
         non_plain = [e for e in entries if not _plain_file(os.path.join(builder, e))]
         if non_plain:
             return [f"{builder} holds what is no plain file ({non_plain[0]}): every rebuilt file is a plain file"]
         if release is not None:
-            own_program = f"b3sum-{release.tag}-{target}"
-            allowed = {own_program, *crate_names}
+            allowed = set(crate_names)
+            if release.has_b3sum():
+                own_program = f"b3sum-{release.tag}-{target}"
+                allowed.add(own_program)
+            else:
+                own_program = None
             allowed |= {n + suffix for n in allowed for suffix in DIGEST_SUFFIXES}
             extra = [e for e in entries if e not in allowed]
             if extra:
-                return [f"{builder} holds an unexpected file ({extra[0]}): a builder holds only its own target's program, the release's crates, and their digests"]
-            if own_program not in entries:
+                what = "its own target's program, the release's crates, and their digests" if own_program else "the release's crates and their digests"
+                return [f"{builder} holds an unexpected file ({extra[0]}): a builder holds only {what}"]
+            if own_program is not None and own_program not in entries:
                 return [f"{builder} holds no {own_program}: each builder named builds its own target's program"]
     if name.endswith(".crate"):
         target_builders = [builder for builder, _ in builders]

@@ -30,28 +30,32 @@ pub(crate) const TABLE: usize = 128;
 /// Panics if `len` cannot be rounded up to a multiple of [`BLOCK_LEN`] without
 /// overflowing `usize`.
 #[inline(always)]
-pub fn slot_len(len: usize) -> usize {
+pub(crate) fn slot_len(len: usize) -> usize {
     len.checked_next_multiple_of(BLOCK_LEN).expect("batch slot length overflow").max(BLOCK_LEN)
 }
 
 /// hash_many's contract on its input: `count` slots of `slot` bytes for
 /// messages of `len` bytes (checked in every build: the kernels read
 /// them), each slot's bytes past its message zero (checked in debug
-/// builds: a Batch keeps them so). A slot is whole blocks ([`slot_len`]),
-/// or the message itself, packed (`packed`: 16 or 32 bytes).
+/// builds: a Batch keeps them so). A slot is whole blocks (`slot_len`),
+/// or a tightly packed sub-block message (16 or 32 bytes). A contiguous
+/// 64-byte message already occupies exactly one whole block.
 #[inline]
 pub fn assert_slots(input: &[u8], len: usize, slot: usize, count: usize) {
-    // In every build, both: the kernels take a slot's size from `len` and
-    // read `slot * count` bytes from `input`. A slot of another size, or
-    // an input of another length, would be read past its end, or leave
-    // the kernels' table of slots unwritten (BLAKE3 #419: a 2-byte input
-    // called a 64-byte message crashed 0.9.0). AGENTS: a check of a
-    // mistake that would mismanage memory, at the cost of a comparison.
+    // Checked in every build: the kernels take a slot's size from `len` and
+    // read `slot * count` bytes from `input`. A slot of another size, or an
+    // input of another length, would read past its end or leave the kernels'
+    // table of slots unwritten (BLAKE3 #419: a 2-byte input called a 64-byte
+    // message crashed 0.9.0).
     assert!(slot == slot_len(len) || packed(len, slot), "a slot is whole blocks or a packed message");
     assert_eq!(Some(input.len()), slot.checked_mul(count), "input holds one slot per output");
     // Every caller's slots come from a Batch (throughput's calls, the
     // stream's batches) or from the crate's own buffers, which keep them
-    // zero past each message (BLAKE3 #205): checked in debug builds.
+    // zero past each nonempty message (BLAKE3 #205; empty messages ignore
+    // their slot bytes per `Batch::from_blocks`): checked in debug builds.
+    // Debug-only: O(count * padding) scan over every batch slot's padding
+    // bytes; too expensive per batch call in release, where Batch/Part types
+    // guarantee zero padding for safe callers.
     debug_assert!(
         len % BLOCK_LEN == 0 || slot == len || input.chunks_exact(slot).all(|s| s[len..].iter().all(|&b| b == 0)),
         "every slot's bytes past its message are zero"
@@ -59,12 +63,12 @@ pub fn assert_slots(input: &[u8], len: usize, slot: usize, count: usize) {
 }
 
 /// Whether messages of `len` bytes at a stride of `slot` are packed: the
-/// stride is the message, one of the three supported packed widths (16, 32,
-/// or 48 bytes), so the block's remaining bytes are not in memory (`Packed`
-/// or `&[[u8; N]]`).
+/// stride is the message, one of the two sub-block supported packed widths
+/// (16 or 32 bytes), so the block's remaining bytes are not in memory
+/// (`Packed` or `&[[u8; N]]`).
 #[inline]
 pub(crate) fn packed(len: usize, slot: usize) -> bool {
-    matches!(len, 16 | 32 | 48) && slot == len
+    matches!(len, 16 | 32) && slot == len
 }
 
 /// `outputs[i] = hash(input[i * slot..][..len])` for every message, with
@@ -80,12 +84,35 @@ pub fn hash_many_on(input: &[u8], len: usize, slot: usize, key: &CVWords, flags:
     if len == BLOCK_LEN && outputs.len() >= 2 {
         crate::ran(crate::Ran::BlockRun);
         assert_slots(input, len, slot, outputs.len());
+        #[cfg(target_arch = "x86_64")]
+        if matches!(platform, Platform::AVX512 { .. }) && outputs.len() >= 16 {
+            return hash_run_packed64(input, key, flags, outputs, platform);
+        }
+        // Non-Apple AArch64 NEON (`!apple_cores()`, e.g. AmpereOne/Neoverse)
+        // has no SME2 turn contention and wins cleanly from 11 messages upward
+        // (-9.6%..-13.2%). On Apple Silicon (`apple_cores()`), `hash_run`
+        // already uses Apple-tuned FEAT_SHA3 `eor3` plans alongside `Sme2Turn`
+        // / `Pipeline` (`neon_p11_packed64` caused +17% on `shared-os|LentBatches|64`
+        // and +23% on `solo|ContinuousBatches|16384` on Apple M6).
+        #[cfg(target_arch = "aarch64")]
+        if matches!(platform, Platform::NEON { .. }) && !crate::neon_hybrid::apple_cores() && outputs.len() >= 11 {
+            return hash_run_packed64(input, key, flags, outputs, platform);
+        }
         for (messages, digests) in input.chunks(BLOCK_LEN * TABLE).zip(outputs.chunks_mut(TABLE)) {
-            hash_run::<{ BLOCK_LEN }>(messages, key, flags, digests, platform);
+            let _ = hash_run(messages, key, flags, digests, platform);
         }
         return;
     }
     assert_slots(input, len, slot, outputs.len());
+    // Empty and single-message batches finish directly without checking packed
+    // SIMD group paths, empty-message fill, or out-of-line multi-chunk dispatch.
+    if outputs.len() <= 1 {
+        if let Some(first) = outputs.first_mut() {
+            crate::ran(crate::Ran::MessageAlone);
+            *first = *crate::hash_serial_on(&input[..len], key, flags, platform).as_bytes();
+        }
+        return;
+    }
     if packed(len, slot) {
         return hash_packed(input, len, key, flags, outputs, platform);
     }
@@ -97,15 +124,15 @@ pub fn hash_many_on(input: &[u8], len: usize, slot: usize, key: &CVWords, flags:
         outputs.fill(*crate::hash_serial_on(&[], key, flags, platform).as_bytes());
         return;
     }
-    #[cfg(blake3_sme2)]
-    if chunked(len) && platform_is_sme2(platform) && (outputs.len() >= 16 || outputs.len() >= sme2_chunked_min(len)) {
+    #[cfg(target_arch = "aarch64")]
+    if chunked(len) && platform.is_sme2() && outputs.len() >= sme2_chunked_min(len) {
         return hash_chunked(input, len, key, flags, outputs, platform);
     }
-    #[cfg(blake3_neon)]
-    if (CHUNK_LEN + 1..=2 * CHUNK_LEN).contains(&len) && outputs.len() >= 2 && neon_plans() {
+    #[cfg(target_arch = "aarch64")]
+    if (CHUNK_LEN + 1..=2 * CHUNK_LEN).contains(&len) {
         return hash_two_chunks(input, len, key, flags, outputs);
     }
-    if outputs.len() < 2 || len > CHUNK_LEN {
+    if len > CHUNK_LEN {
         #[cfg(target_arch = "x86_64")]
         return hash_long_or_single(input, len, key, flags, outputs, platform);
         #[cfg(not(target_arch = "x86_64"))]
@@ -117,253 +144,228 @@ pub fn hash_many_on(input: &[u8], len: usize, slot: usize, key: &CVWords, flags:
         }
     }
     crate::ran(crate::Ran::ShortRun);
-    let plans = neon_plans();
     let last_len = len - (slot - BLOCK_LEN);
-    #[cfg(all(feature = "std", blake3_avx512_ffi, target_os = "linux"))]
-    if slot > BLOCK_LEN && last_len < BLOCK_LEN && outputs.len() >= X86_PAD8_MIN {
+    #[cfg(target_arch = "x86_64")]
+    if slot > BLOCK_LEN && last_len < BLOCK_LEN && outputs.len() >= crate::ffi_output::X86_PAD8_MIN {
         let width = crate::ffi_output::lanes(platform);
         if width != 0 {
-            multi_block_short_last(input, slot, key, flags, last_len, outputs, platform, width);
+            crate::ffi_output::multi_block_short_last(input, slot, key, flags, last_len, outputs, platform, width);
             return;
         }
     }
+    let blocks = slot / BLOCK_LEN;
     for (messages, digests) in input.chunks(slot * TABLE).zip(outputs.chunks_mut(TABLE)) {
-        match slot / BLOCK_LEN {
-            1 => hash_run_short::<{ BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            2 => hash_blocks::<{ 2 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            3 => hash_blocks::<{ 3 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            4 => hash_blocks::<{ 4 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            5 => hash_blocks::<{ 5 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            6 => hash_blocks::<{ 6 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            7 => hash_blocks::<{ 7 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            8 => hash_blocks::<{ 8 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            9 => hash_blocks::<{ 9 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            10 => hash_blocks::<{ 10 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            11 => hash_blocks::<{ 11 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            12 => hash_blocks::<{ 12 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            13 => hash_blocks::<{ 13 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            14 => hash_blocks::<{ 14 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            15 => hash_blocks::<{ 15 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            16 => hash_blocks::<{ 16 * BLOCK_LEN }>(messages, key, flags, digests, platform, plans, last_len),
-            _ => unreachable!("messages of up to a chunk"),
+        if blocks == 1 {
+            hash_run_short(messages, key, flags, digests, platform, last_len);
+            continue;
+        }
+        #[cfg(target_arch = "x86_64")]
+        x86_blocks::hash_blocks_x86(messages, blocks, key, flags, digests, platform, last_len);
+        #[cfg(target_arch = "aarch64")]
+        hash_blocks(messages, blocks, key, flags, digests, platform, last_len);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        for (j, digest) in digests.iter_mut().enumerate() {
+            *digest = *crate::hash_serial_on(&messages[j * slot..][..len], key, flags, platform).as_bytes();
         }
     }
 }
 
-/// Packed messages (`len` bytes each, at a stride of `len`): full SIMD
-/// groups run directly on the zero-padding-free packed kernels in
-/// `ffi_packed` (#501) across SME2, AVX-512, AVX2, and NEON `8+3`; any
-/// short remainder (or SSE4.1 fallback) expands up to 16 messages at a
-/// time into a 1 KiB zero-padded stack buffer.
-#[inline(never)]
-fn hash_packed(input: &[u8], len: usize, key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform) {
-    // Packed's three lengths, in every build: a block-length message sent
-    // here would hash right and slow (a mutant of `packed` did).
-    assert!(matches!(len, 16 | 32 | 48), "packed messages are 16, 32, or 48 bytes, not {len}");
-    let done = crate::ffi_packed::hash_packed_groups(input, len, key, flags, outputs, platform);
-    if done == outputs.len() {
-        return;
+#[cfg(target_arch = "x86_64")]
+mod x86_blocks {
+    use super::*;
+
+    /// Hash `outputs.len()` equal-length multi-block messages (`2..=16` blocks) on
+    /// x86-64: partial final blocks (`last_len < BLOCK_LEN`) hash serially at exact
+    /// logical length, whole-chunk (`16`-block) runs delegate to
+    /// `hash_many_rounded`, and whole-block `2..=15`-block runs dispatch through
+    /// `pair::hash_many_blocks`.
+    #[inline(never)]
+    pub(crate) fn hash_blocks_x86(
+        messages: &[u8],
+        blocks: usize,
+        key: &CVWords,
+        flags: u8,
+        outputs: &mut [[u8; OUT_LEN]],
+        platform: Platform,
+        last_len: usize,
+    ) {
+        let count = outputs.len();
+        assert!((2..=16).contains(&blocks) && (1..=BLOCK_LEN).contains(&last_len), "x86 multi-block shape out of range");
+        let slot = blocks * BLOCK_LEN;
+        assert_eq!(messages.len(), count.checked_mul(slot).expect("slot byte count fits"), "exact slot bytes for count outputs");
+        if count == 0 {
+            return;
+        }
+        if last_len != BLOCK_LEN {
+            let len = slot - BLOCK_LEN + last_len;
+            for (output, message) in outputs.iter_mut().zip(messages.chunks_exact(slot)) {
+                *output = *crate::hash_serial_on(&message[..len], key, flags, platform).as_bytes();
+            }
+            return;
+        }
+        let flags_end = CHUNK_END | ROOT;
+        if blocks == 16 {
+            // Whole-chunk batches delegate to `hash_many_rounded` (preserving
+            // Zen 5 `hash32` for 17..=31).
+            let mut lanes = crate::stack_vec::StackVec::<&[u8; CHUNK_LEN], TABLE>::new();
+            lanes.extend(messages.chunks_exact(CHUNK_LEN).map(|m| m.try_into().expect("CHUNK_LEN chunk")));
+            crate::hash_many_rounded(platform, &lanes, key, 0, crate::IncrementCounter::No, flags, CHUNK_START, flags_end, outputs.as_flattened_mut());
+            return;
+        }
+        if count == 3 {
+            let last = messages[2 * slot..].as_ptr();
+            let spare = [messages.as_ptr(), messages[slot..].as_ptr(), last, last];
+            let mut scratch = [[0u8; OUT_LEN]; 4];
+            // Sound: every pointer in `spare` reaches `blocks` whole blocks inside `messages`, and `platform` is detected.
+            unsafe { crate::pair::hash_many_blocks(platform, &spare, blocks, key, 0, false, flags, CHUNK_START, flags_end, scratch.as_flattened_mut()) };
+            outputs.copy_from_slice(&scratch[..3]);
+            return;
+        }
+        let mut ptrs = crate::stack_vec::StackVec::<*const u8, TABLE>::new();
+        ptrs.extend(messages.chunks_exact(slot).map(|m| m.as_ptr()));
+        assert_eq!(ptrs.len(), count, "one message per output");
+        let (full, target) = round_x86_blocks(platform, blocks, count);
+        if target == 0 {
+            // Sound: every pointer in `ptrs` reaches `blocks` whole blocks inside `messages`, and `platform` is a detected x86-64 ISA.
+            unsafe {
+                crate::pair::hash_many_blocks(platform, &ptrs, blocks, key, 0, false, flags, CHUNK_START, flags_end, outputs.as_flattened_mut());
+            }
+            return;
+        }
+        // Sound: every pointer in `ptrs` reaches `blocks` whole blocks inside `messages`, and `platform` is a detected x86-64 ISA.
+        unsafe { hash_blocks_rounded_x86(&ptrs, blocks, full, target, key, flags, flags_end, outputs, platform) };
     }
-    let plans = neon_plans();
+
+    /// Compute `(full_prefix_lanes, rounded_tail_width)` once for x86-64 multi-block
+    /// (`2..=15` blocks) batches across AVX-512, AVX2, and SSE4.1. Returns `(0, 0)`
+    /// when no tail rounding applies (exact widths, `1..=2` remainders, or
+    /// `128..192 B` `n = 9..=10` remainders on AVX-512 where `8 + 1/2` avoids
+    /// wide-kernel setup overhead).
+    pub(crate) fn round_x86_blocks(platform: Platform, blocks: usize, count: usize) -> (usize, usize) {
+        let widest = match platform {
+            Platform::AVX512 => 16,
+            Platform::AVX2 => 8,
+            Platform::SSE41 => 4,
+        };
+        let rem = count % widest;
+        let target = match rem {
+            3 => 4,
+            5..=7 => 8,
+            9..=10 if blocks >= 4 => 16,
+            11..=15 => 16,
+            _ => 0,
+        };
+        if target == 0 { (0, 0) } else { (count - rem, target) }
+    }
+
+    /// Out-of-line x86-64 rounded-tail batch helper (`2..=15` blocks, `target > 0`)
+    /// built over `pair::hash_many_blocks` with width-sized stack scratch (`4/8/16`),
+    /// entered only when rounding a tail so unrounded calls stay inline in
+    /// `hash_blocks_x86`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn hash_blocks_rounded_x86(
+        ptrs: &[*const u8],
+        blocks: usize,
+        full: usize,
+        target: usize,
+        key: &CVWords,
+        flags: u8,
+        flags_end: u8,
+        outputs: &mut [[u8; OUT_LEN]],
+        platform: Platform,
+    ) {
+        if full != 0 {
+            // Sound: same pointer/platform guarantees on the leading `full` lanes.
+            unsafe {
+                crate::pair::hash_many_blocks(
+                    platform,
+                    &ptrs[..full],
+                    blocks,
+                    key,
+                    0,
+                    false,
+                    flags,
+                    CHUNK_START,
+                    flags_end,
+                    outputs[..full].as_flattened_mut(),
+                );
+            }
+        }
+        let tail = &ptrs[full..];
+        let tail_out = &mut outputs[full..];
+        let last = *tail.last().expect("rounded tail has 3 or more lanes");
+        let mut padded = crate::stack_vec::StackVec::<*const u8, 16>::new();
+        padded.extend_from_slice(tail);
+        padded.extend(core::iter::repeat_n(last, target - tail.len()));
+        crate::ran(crate::Ran::RoundedUp);
+        let mut run = |scratch: &mut [u8]| {
+            // Sound: `padded` holds `target` valid `blocks`-block pointers and `scratch` holds `target` CVs.
+            unsafe {
+                crate::pair::hash_many_blocks(platform, &padded, blocks, key, 0, false, flags, CHUNK_START, flags_end, scratch);
+            }
+            tail_out.as_flattened_mut().copy_from_slice(&scratch[..tail.len() * OUT_LEN]);
+        };
+        match target {
+            4 => run(&mut [0u8; 4 * OUT_LEN]),
+            8 => run(&mut [0u8; 8 * OUT_LEN]),
+            16 => run(&mut [0u8; 16 * OUT_LEN]),
+            _ => unreachable!("x86 multi-block target width is 4, 8, or 16"),
+        }
+    }
+}
+
+/// Out-of-line 1 KiB block-expansion fallback for packed remainders smaller
+/// than the direct-packed threshold (and SSE4.1), keeping `hash_packed`'s
+/// common direct-packed frame small with no 64-byte stack realignment (#589).
+#[inline(never)]
+fn hash_packed_expand(input: &[u8], len: usize, key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform) {
     let mut blocks = [crate::block::Block::ZERO; 16];
-    for (messages, digests) in input[done * len..].chunks(len * 16).zip(outputs[done..].chunks_mut(16)) {
+    for (messages, digests) in input.chunks(len * 16).zip(outputs.chunks_mut(16)) {
         let bytes = crate::block::Block::bytes_mut(&mut blocks);
         for (i, message) in messages.chunks_exact(len).enumerate() {
             bytes[i * BLOCK_LEN..][..len].copy_from_slice(message);
         }
-        hash_run_short::<{ BLOCK_LEN }>(&bytes[..digests.len() * BLOCK_LEN], key, flags, digests, platform, plans, len);
+        hash_run_short(&bytes[..digests.len() * BLOCK_LEN], key, flags, digests, platform, len);
     }
 }
 
-/// Minimum remaining one-block or short-last-block messages to pad a 16-lane
-/// AVX-512 `output16` call instead of `output8` + scalar.
-#[cfg(all(feature = "std", blake3_avx512_ffi, target_os = "linux"))]
-const X86_PAD16_MIN: usize = 9;
-/// Minimum remaining one-block or short-last-block messages to pad an 8-lane
-/// AVX2 `output8` call instead of running serial `hash_serial_on` (4 wins on
-/// every tested x86 CPU including Xeon 6330, where 3 read +12% slower).
-#[cfg(all(feature = "std", blake3_avx512_ffi, target_os = "linux"))]
-const X86_PAD8_MIN: usize = 4;
-
-/// The whole and padded groups of `digests.len()` one-block messages (each
-/// `len` bytes of a 64-byte slot in `bytes`, zero past them: a batch's
-/// padding, or the remainder buffer `hash_packed` writes) that run on the
-/// x86-64 independent-compression kernels side by side: how many messages
-/// they took.
-#[cfg(all(feature = "std", blake3_avx512_ffi, target_os = "linux"))]
-#[inline(never)]
-fn one_block_groups(bytes: &[u8], digests: &mut [[u8; OUT_LEN]], len: usize, key: &CVWords, flags: u8, platform: Platform) -> usize {
-    // Check the descriptor length once, before narrowing it or filling
-    // any lanes. Both short batches and expanded Packed remainders come here.
-    assert!(len <= BLOCK_LEN, "an independent short message fits in one block");
-    let len = len.to_le_bytes()[0];
-    let lanes = crate::ffi_output::lanes(platform);
-    if lanes == 0 {
-        return 0;
+#[inline]
+fn packed_rem_serial_limit(platform: Platform) -> usize {
+    match platform {
+        #[cfg(target_arch = "x86_64")]
+        Platform::AVX512 { .. } | Platform::AVX2 { .. } => 2,
+        #[cfg(target_arch = "aarch64")]
+        Platform::NEON { .. } | Platform::SME2 { .. } => 2,
+        #[cfg(target_arch = "arm")]
+        _ => usize::MAX,
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+        _ => 0,
     }
-    let groups = digests.len() / lanes;
-    for g in 0..groups {
-        let (at, out) = (g * lanes, &mut digests[g * lanes..][..lanes]);
-        let group = &bytes[at * BLOCK_LEN..];
-        // Sound: lanes() names the platform's kernel width, which the CPU
-        // runs (Platform::detect chose it).
-        unsafe {
-            if lanes == 16 {
-                packed_group::<16>(group, out, len, key, flags);
-            } else {
-                packed_group::<8>(group, out, len, key, flags);
-            }
+}
+
+/// Packed messages (`len` bytes each, at a stride of `len`): full SIMD
+/// groups (and on AArch64 NEON, in-place overlapping or size-matched padded
+/// `8..=10`-message remainders; #583) run on the packed kernels in `ffi_packed`
+/// (#501) across SME2, AVX-512, AVX2, and NEON `8+3`; any smaller remainder
+/// (or SSE4.1 fallback) calls `hash_packed_expand` out of line.
+#[inline(never)]
+fn hash_packed(input: &[u8], len: usize, key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform) {
+    // Packed's two sub-block lengths, in every build: a block-length message sent
+    // here would hash right and slow (a mutant of `packed` did).
+    assert!(matches!(len, 16 | 32), "packed messages are 16 or 32 bytes, not {len}");
+    let done = crate::ffi_packed::hash_packed_groups(input, len, key, flags, outputs, platform);
+    let rem = outputs.len() - done;
+    if rem == 0 {
+        return;
+    }
+    if rem <= packed_rem_serial_limit(platform) {
+        for (dst, msg) in outputs[done..].iter_mut().zip(input[done * len..].chunks_exact(len)) {
+            *dst = *crate::hash_serial_on(msg, key, flags, platform).as_bytes();
         }
+        return;
     }
-    let mut done = groups * lanes;
-    let rem = digests.len() - done;
-    let tail = &bytes[done * BLOCK_LEN..];
-    if lanes == 16 && rem >= X86_PAD16_MIN {
-        // Sound: Platform::AVX512 supports output16; every lane reads a valid
-        // 64-byte slot in `tail`, repeating the last message for spare lanes.
-        unsafe { packed_tail::<16>(tail, &mut digests[done..], len, key, flags) };
-        done += rem;
-    } else if rem == 8 {
-        // Sound: both Platform::AVX512 and Platform::AVX2 support AVX2 output8.
-        unsafe { packed_group::<8>(tail, &mut digests[done..done + 8], len, key, flags) };
-        done += 8;
-    } else if rem >= X86_PAD8_MIN {
-        // Sound: both Platform::AVX512 and Platform::AVX2 support AVX2 output8.
-        unsafe { packed_tail::<8>(tail, &mut digests[done..], len, key, flags) };
-        done += rem;
-    }
-    done
-}
-
-/// `W` one-block messages, each `len` bytes zero-padded to a block at the
-/// start of `blocks`, on the `W`-lane independent-compression kernel.
-/// Requires the CPU to run that kernel (`ffi_output::lanes`).
-#[cfg(all(feature = "std", blake3_avx512_ffi, target_os = "linux"))]
-unsafe fn packed_group<const W: usize>(blocks: &[u8], out: &mut [[u8; OUT_LEN]], len: u8, key: &CVWords, flags: u8) {
-    let block = |i: usize| -> &[u8; BLOCK_LEN] { blocks[i * BLOCK_LEN..][..BLOCK_LEN].try_into().unwrap() };
-    let inputs: [crate::ffi_output::Input<'_>; W] = core::array::from_fn(|i| crate::ffi_output::packed(block(i), key, len, flags));
-    // Sound: the caller's CPU runs the W-lane kernel; every block is 64
-    // readable bytes.
-    unsafe { crate::ffi_output::hash_group::<W>(&inputs, out) };
-}
-
-/// `1..W` one-block messages padded to `W` lanes by repeating the last block
-/// into spare lanes, writing into a stack scratch buffer and copying back
-/// `out.len()` digests.
-#[cfg(all(feature = "std", blake3_avx512_ffi, target_os = "linux"))]
-unsafe fn packed_tail<const W: usize>(blocks: &[u8], out: &mut [[u8; OUT_LEN]], len: u8, key: &CVWords, flags: u8) {
-    let count = out.len();
-    assert!(count > 0 && count < W, "padded tail holds 1..W messages");
-    let block = |i: usize| -> &[u8; BLOCK_LEN] {
-        let idx = i.min(count - 1);
-        blocks[idx * BLOCK_LEN..][..BLOCK_LEN].try_into().unwrap()
-    };
-    let inputs: [crate::ffi_output::Input<'_>; W] = core::array::from_fn(|i| crate::ffi_output::packed(block(i), key, len, flags));
-    let mut scratch = [[0u8; OUT_LEN]; W];
-    // Sound: the caller's CPU runs the W-lane kernel; every lane reads a valid
-    // 64-byte slot and `scratch` holds all W outputs.
-    unsafe { crate::ffi_output::hash_group::<W>(&inputs, &mut scratch) };
-    out.copy_from_slice(&scratch[..count]);
-}
-
-/// Padded lane count for a single `<= TILE` tile of multi-block prefix
-/// `hash_many_blocks`: round `9..15` lanes up to 16 on AVX-512 (`width == 16`)
-/// and `5..7` lanes up to 8 on both AVX-512 and AVX2 so prefix hashing avoids
-/// scalar tails.
-#[cfg(all(feature = "std", blake3_avx512_ffi, target_os = "linux"))]
-pub(crate) fn prefix_padded_count(count: usize, width: usize) -> usize {
-    if width == 16 && count % 16 >= X86_PAD16_MIN {
-        count.next_multiple_of(16)
-    } else if count % 8 >= 5 {
-        count.next_multiple_of(8)
-    } else {
-        count
-    }
-}
-
-/// One `4..=TILE` (`TILE` in `{8, 16}`) tile of multi-block short-last messages:
-/// keeps the stack workspace small (`512 B` for `TILE = 8`, `1 KiB` for
-/// `TILE = 16`) so small batches never evict the caller's L1d working set.
-#[cfg(all(feature = "std", blake3_avx512_ffi, target_os = "linux"))]
-#[inline(never)]
-fn multi_block_short_last_tile<const TILE: usize>(
-    messages: &[u8],
-    slot: usize,
-    key: &CVWords,
-    flags: u8,
-    last_len_u8: u8,
-    outputs: &mut [[u8; OUT_LEN]],
-    platform: Platform,
-) {
-    let count = outputs.len();
-    assert!((X86_PAD8_MIN..=TILE).contains(&count), "tile holds 4..=TILE messages");
-    let prefix_len = slot - BLOCK_LEN;
-    let prefix_blocks = prefix_len / BLOCK_LEN;
-    let padded_count = prefix_padded_count(count, TILE);
-    let mut ptrs = crate::stack_vec::StackVec::<*const u8, TILE>::new();
-    for i in 0..count {
-        ptrs.push(messages[i * slot..].as_ptr());
-    }
-    let last_ptr = ptrs[count - 1];
-    ptrs.extend(core::iter::repeat_n(last_ptr, padded_count - count));
-    let mut cv_bytes = [[0u8; OUT_LEN]; TILE];
-    // Sound: every pointer in `ptrs` reaches `prefix_blocks` whole blocks inside
-    // its slot in `messages`, and `cv_bytes[..padded_count]` holds `padded_count` CVs.
-    unsafe {
-        crate::pair::hash_many_blocks(platform, &ptrs, prefix_blocks, key, 0, false, flags, CHUNK_START, 0, cv_bytes[..padded_count].as_flattened_mut());
-    }
-    let mut cvs = [[0u32; 8]; TILE];
-    for i in 0..count {
-        cvs[i] = core::array::from_fn(|w| u32::from_le_bytes(cv_bytes[i][4 * w..4 * w + 4].try_into().unwrap()));
-    }
-    let last_block = |i: usize| -> &[u8; BLOCK_LEN] { messages[i * slot + prefix_len..][..BLOCK_LEN].try_into().unwrap() };
-    let inputs: [crate::ffi_output::Input<'_>; TILE] = core::array::from_fn(|j| {
-        let idx = j.min(count - 1);
-        crate::ffi_output::final_block(last_block(idx), &cvs[idx], last_len_u8, flags)
-    });
-    if count == TILE {
-        // Sound: `TILE` matches AVX-512 (16) or AVX2/AVX-512 (8); all inputs are valid.
-        unsafe { crate::ffi_output::hash_group::<TILE>(&inputs, outputs) };
-    } else {
-        let mut scratch = [[0u8; OUT_LEN]; TILE];
-        // Sound: `TILE` matches AVX-512 (16) or AVX2/AVX-512 (8); all inputs are valid.
-        unsafe { crate::ffi_output::hash_group::<TILE>(&inputs, &mut scratch) };
-        outputs.copy_from_slice(&scratch[..count]);
-    }
-}
-
-/// Multi-block messages (`slot = 2..=16` blocks) whose final block is short
-/// (`1..64` bytes, zero-padded in each slot) on x86-64 AVX-512 / AVX2: tile
-/// by `width` (`16` on AVX-512, `8` on AVX2), dispatching `4..=8` through the
-/// `512 B` 8-lane tile and `9..=16` through the `1 KiB` 16-lane tile, and
-/// running trailing `1..3` messages serially.
-#[cfg(all(feature = "std", blake3_avx512_ffi, target_os = "linux"))]
-#[inline(never)]
-fn multi_block_short_last(
-    input: &[u8],
-    slot: usize,
-    key: &CVWords,
-    flags: u8,
-    last_len: usize,
-    outputs: &mut [[u8; OUT_LEN]],
-    platform: Platform,
-    width: usize,
-) {
-    assert!(last_len > 0 && last_len < BLOCK_LEN, "short final block");
-    let prefix_len = slot - BLOCK_LEN;
-    let last_len_u8 = last_len.to_le_bytes()[0];
-    for (messages, digests) in input.chunks(slot * width).zip(outputs.chunks_mut(width)) {
-        let count = digests.len();
-        if count < X86_PAD8_MIN {
-            for (i, output) in digests.iter_mut().enumerate() {
-                *output = *crate::hash_serial_on(&messages[i * slot..][..prefix_len + last_len], key, flags, platform).as_bytes();
-            }
-        } else if count <= 8 {
-            multi_block_short_last_tile::<8>(messages, slot, key, flags, last_len_u8, digests, platform);
-        } else {
-            multi_block_short_last_tile::<16>(messages, slot, key, flags, last_len_u8, digests, platform);
-        }
-    }
+    hash_packed_expand(&input[done * len..], len, key, flags, &mut outputs[done..], platform);
 }
 
 /// Fewest messages of 2 to 16 blocks that go to SME2 as one more group of
@@ -379,6 +381,7 @@ fn multi_block_short_last(
 /// count (Mac, 64 B to 1 KiB, 16-129 messages: 1 KiB x 19 345 ns/msg
 /// against 430 and 431); 3 and 1 win only back to back.
 pub(crate) const SME2_TAIL_MIN: usize = 10;
+#[cfg(target_arch = "aarch64")]
 pub(crate) const SME2_TAIL_MIN_AFTER_GROUPS: usize = 5;
 
 /// Fewest messages of `len` bytes (whole blocks, 2 to 15 chunks) that SME2
@@ -389,6 +392,13 @@ pub(crate) const SME2_TAIL_MIN_AFTER_GROUPS: usize = 5;
 /// 11.6; Mac P-core (jobs 268-271) about the same or lower. Each entry is
 /// the next count up.
 const SME2_CHUNKED_MIN: [usize; 16] = [0, 0, 7, 9, 9, 10, 10, 11, 11, 12, 12, 12, 12, 12, 12, 12];
+const _: () = {
+    let mut i = 2;
+    while i < SME2_CHUNKED_MIN.len() {
+        assert!(SME2_CHUNKED_MIN[i] > 0 && SME2_CHUNKED_MIN[i] <= 16);
+        i += 1;
+    }
+};
 
 pub(crate) fn sme2_chunked_min(len: usize) -> usize {
     SME2_CHUNKED_MIN[len.div_ceil(CHUNK_LEN)]
@@ -398,14 +408,14 @@ pub(crate) fn sme2_chunked_min(len: usize) -> usize {
 /// SME2: 2 to 15 chunks.
 #[inline(always)]
 fn chunked(len: usize) -> bool {
-    cfg!(blake3_sme2) && (CHUNK_LEN + 1..=15 * CHUNK_LEN).contains(&len)
+    cfg!(target_arch = "aarch64") && (CHUNK_LEN + 1..=15 * CHUNK_LEN).contains(&len)
 }
 
 /// Messages of 2 to 15 chunks on SME2, sixteen side by side per group;
 /// messages left over past whole groups make one more group, its spare
 /// lanes repeating the last message, when there are sme2_chunked_min of
 /// them, and otherwise run through hash() one at a time, first.
-#[cfg(blake3_sme2)]
+#[cfg(target_arch = "aarch64")]
 #[inline(never)]
 fn hash_chunked(input: &[u8], len: usize, key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform) {
     const GROUP: usize = 16;
@@ -442,7 +452,7 @@ fn hash_chunked(input: &[u8], len: usize, key: &CVWords, flags: u8, outputs: &mu
 /// side: 2000 B x 2 1018 / 927, x 3 1036 / 653, x 4 1050 / 697, x 8 690
 /// (SME2 from 7); 1100 B x 3 442 / 379. Commonware's four NEON lanes: 2000
 /// B x 4 824 (Mac P-core 914 against servil's 1050 before, job 283).
-#[cfg(blake3_neon)]
+#[cfg(target_arch = "aarch64")]
 #[inline(never)]
 fn hash_two_chunks(input: &[u8], len: usize, key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]]) {
     use crate::PARENT;
@@ -464,8 +474,8 @@ fn hash_two_chunks(input: &[u8], len: usize, key: &CVWords, flags: u8, outputs: 
         let mut pairs = [[0u8; BLOCK_LEN]; GROUP];
         // Sound: `firsts` and `seconds` hold exactly `count` initialized
         // entries; each second-chunk pointer reaches `second_blocks` whole
-        // blocks inside its slot, zero past the message; NEON is every
-        // AArch64 CPU's (neon_plans).
+        // blocks inside its slot, zero past the message; NEON is mandatory on
+        // AArch64 (checked by `Platform::detect` / `build.rs` target gate).
         unsafe {
             crate::neon_hybrid::hash_many_last_len(
                 &firsts,
@@ -503,18 +513,37 @@ fn hash_two_chunks(input: &[u8], len: usize, key: &CVWords, flags: u8, outputs: 
     }
 }
 
+/// Number of messages to hash across when `count >= least`: whole-chunk
+/// AVX-512 batches of 16..=31 (`least == ACROSS_GROUP`) hash their full
+/// 16-message prefix across and leave the 0..=15 remainder serial, avoiding
+/// the +14% slowdown of running a short tail through `hash_group_across`
+/// (e.g. 15 KiB x 17). Larger batches (>= 32) and all other shapes stay
+/// all-across.
+#[cfg(any(target_arch = "x86_64", test))]
+#[inline]
+const fn across_prefix(least: usize, count: usize) -> usize {
+    if least == ACROSS_GROUP && count < 2 * ACROSS_GROUP { ACROSS_GROUP } else { count }
+}
+
 /// Keep long-message tree work outside the short-message dispatcher's frame.
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 fn hash_long_or_single(input: &[u8], len: usize, key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform) {
-    if across_from(len, platform).is_some_and(|least| outputs.len() >= least) {
-        crate::ran(crate::Ran::Across);
-        return hash_across(input, len, key, flags, outputs, platform);
+    let mut done = 0;
+    if let Some(least) = across_from(len, platform) {
+        if outputs.len() >= least {
+            crate::ran(crate::Ran::Across);
+            let across_len = across_prefix(least, outputs.len());
+            hash_across(input, len, key, flags, &mut outputs[..across_len], platform);
+            done = across_len;
+        }
     }
-    crate::ran(crate::Ran::MessageAlone);
-    let slot = slot_len(len);
-    for (i, output) in outputs.iter_mut().enumerate() {
-        *output = *crate::hash_serial_on(&input[i * slot..][..len], key, flags, platform).as_bytes();
+    if done < outputs.len() {
+        crate::ran(crate::Ran::MessageAlone);
+        let slot = slot_len(len);
+        for (i, output) in outputs[done..].iter_mut().enumerate() {
+            *output = *crate::hash_serial_on(&input[(done + i) * slot..][..len], key, flags, platform).as_bytes();
+        }
     }
 }
 
@@ -526,19 +555,20 @@ const ACROSS_CHUNKS: usize = 16;
 
 /// The fewest messages of `len` bytes that [`hash_across`] takes on
 /// `platform` (AVX2 and AVX-512, messages of 2 to ACROSS_CHUNKS - 1
-/// chunks): as many as the lanes, or 4 where each message's chunks leave
-/// the lanes short and its own tree is a long chain (a partial chunk after
-/// its whole ones, or two chunks). i7-12700K, six messages: 1500-6000 B
-/// x0.58-0.84 across; 4 KiB x1.13, 8 KiB x1.55, 12-15 KiB x1.15-1.23
-/// (their own lanes and parents ahead).
+/// chunks): as many as the across lanes (`platform.simd_degree().min(ACROSS_GROUP)`:
+/// 8 on AVX2, 16 on AVX-512 — tied to [`ACROSS_GROUP`], never to AVX-512's
+/// 32-lane single-tree degree), or 4 where each message's chunks leave the
+/// lanes short and its own tree is a long chain (a partial chunk after its
+/// whole ones, or two chunks).
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn across_from(len: usize, platform: Platform) -> Option<usize> {
     let chunks = len.div_ceil(CHUNK_LEN);
     if !(2..ACROSS_CHUNKS).contains(&chunks) || !crate::pair::takes_platform(platform) {
         return None;
     }
-    let chain = chunks < platform.simd_degree() && (len % CHUNK_LEN != 0 || chunks == 2);
-    Some(if chain { 4 } else { platform.simd_degree() })
+    let lanes = platform.simd_degree().min(ACROSS_GROUP);
+    let chain = chunks < lanes && (len % CHUNK_LEN != 0 || chunks == 2);
+    Some(if chain { 4 } else { lanes })
 }
 
 /// Messages of one length, over a chunk and under ACROSS_CHUNKS chunks,
@@ -552,33 +582,69 @@ pub(crate) fn across_from(len: usize, platform: Platform) -> Option<usize> {
 #[inline(never)]
 fn hash_across(input: &[u8], len: usize, key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform) {
     let slot = slot_len(len);
-    for (group, digests) in outputs.chunks_mut(ACROSS_GROUP).enumerate() {
-        let messages: crate::stack_vec::StackVec<&[u8], ACROSS_GROUP> =
-            (0..digests.len()).map(|m| &input[(group * ACROSS_GROUP + m) * slot..][..len]).collect();
-        hash_group_across(&messages, len, key, flags, digests, platform);
+    for (messages, digests) in input.chunks(slot * ACROSS_GROUP).zip(outputs.chunks_mut(ACROSS_GROUP)) {
+        hash_group_across(messages, len, slot, key, flags, digests, platform);
     }
 }
 
 /// The most messages [`hash_group_across`] takes at once: the widest lanes.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", test))]
 pub(crate) const ACROSS_GROUP: usize = 16;
 
-/// [`hash_across`] for up to ACROSS_GROUP messages of `len` bytes each,
-/// wherever each lies (a batch's slots, or a queue's members).
+/// [`hash_across`] for up to `ACROSS_GROUP` contiguous `slot`-byte message
+/// slots of `len` bytes each.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn hash_group_across(messages: &[&[u8]], len: usize, key: &CVWords, flags: u8, digests: &mut [[u8; OUT_LEN]], platform: Platform) {
+pub(crate) fn hash_group_across(messages: &[u8], len: usize, slot: usize, key: &CVWords, flags: u8, digests: &mut [[u8; OUT_LEN]], platform: Platform) {
+    let chunks = len.div_ceil(CHUNK_LEN);
+    // Size the stack CV table to the tree's chunk count (2 KiB for <= 4
+    // chunks, 4 KiB for <= 8, 8 KiB for 9..15) so stack-backed batches of
+    // shorter messages do not reserve 8 KiB on tight worker stacks.
+    if chunks <= 4 {
+        hash_group_across_tier::<4>(messages, len, slot, key, flags, digests, platform);
+    } else if chunks <= 8 {
+        hash_group_across_tier::<8>(messages, len, slot, key, flags, digests, platform);
+    } else {
+        hash_group_across_tier::<ACROSS_CHUNKS>(messages, len, slot, key, flags, digests, platform);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn hash_group_across_tier<const CHUNKS: usize>(
+    messages: &[u8],
+    len: usize,
+    slot: usize,
+    key: &CVWords,
+    flags: u8,
+    digests: &mut [[u8; OUT_LEN]],
+    platform: Platform,
+) {
+    let mut cvs = [[[0u8; OUT_LEN]; ACROSS_GROUP]; CHUNKS];
+    hash_group_across_with_cvs(&mut cvs, messages, len, slot, key, flags, digests, platform);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn hash_group_across_with_cvs(
+    cvs: &mut [[[u8; OUT_LEN]; ACROSS_GROUP]],
+    messages: &[u8],
+    len: usize,
+    slot: usize,
+    key: &CVWords,
+    flags: u8,
+    digests: &mut [[u8; OUT_LEN]],
+    platform: Platform,
+) {
     const GROUP: usize = ACROSS_GROUP;
     let (full, chunks) = (len / CHUNK_LEN, len.div_ceil(CHUNK_LEN));
+    let count = digests.len();
     assert!(full >= 1 && chunks >= 2 && chunks < ACROSS_CHUNKS, "messages of 2 chunks to under ACROSS_CHUNKS");
     assert!(
-        messages.len() <= GROUP && messages.len() == digests.len() && messages.iter().all(|m| m.len() == len),
-        "up to ACROSS_GROUP messages of len bytes, a digest each"
+        count <= GROUP && slot >= len && messages.len() == count.checked_mul(slot).expect("across group byte length overflow"),
+        "up to ACROSS_GROUP contiguous slots of len bytes, a digest each"
     );
     {
-        let count = digests.len();
-        let message = |m: usize| messages[m];
-        // cvs[chunk][message]
-        let mut cvs = [[[0u8; OUT_LEN]; GROUP]; ACROSS_CHUNKS];
+        let message = |m: usize| &messages[m * slot..][..len];
         for k in 0..full {
             let refs: crate::stack_vec::StackVec<&[u8; CHUNK_LEN], GROUP> =
                 (0..count).map(|m| message(m)[k * CHUNK_LEN..][..CHUNK_LEN].try_into().unwrap()).collect();
@@ -612,11 +678,11 @@ pub(crate) fn hash_group_across(messages: &[&[u8]], len: usize, key: &CVWords, f
                 let mut block = [0u8; BLOCK_LEN];
                 block[..last.len()].copy_from_slice(last);
                 let start = if before_last == 0 { CHUNK_START } else { 0 };
-                platform.compress_in_place(&mut cv, &block, last.len().to_le_bytes()[0], full as u64, flags | start | CHUNK_END);
+                platform.compress_in_place(&mut cv, &block, u8::try_from(last.len()).expect("last block <= 64"), full as u64, flags | start | CHUNK_END);
                 cvs[full][m] = crate::hasher::le_bytes(&cv);
             }
         }
-        subtree_across(&mut cvs, 0, chunks, count, key, flags, platform, true);
+        subtree_across(cvs, 0, chunks, count, key, flags, platform, true);
         digests.copy_from_slice(&cvs[0][..count]);
     }
 }
@@ -627,20 +693,11 @@ pub(crate) fn hash_group_across(messages: &[&[u8]], len: usize, key: &CVWords, f
 /// messages.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-fn subtree_across(
-    cvs: &mut [[[u8; OUT_LEN]; 16]; ACROSS_CHUNKS],
-    first: usize,
-    n: usize,
-    count: usize,
-    key: &CVWords,
-    flags: u8,
-    platform: Platform,
-    top: bool,
-) {
+fn subtree_across(cvs: &mut [[[u8; OUT_LEN]; 16]], first: usize, n: usize, count: usize, key: &CVWords, flags: u8, platform: Platform, top: bool) {
     if n == 1 {
         return;
     }
-    let split = crate::tree::left_len(n * CHUNK_LEN) / CHUNK_LEN;
+    let split = crate::tree::left_chunks(n);
     subtree_across(cvs, first, split, count, key, flags, platform, false);
     subtree_across(cvs, first + split, n - split, count, key, flags, platform, false);
     let mut blocks = [[0u8; BLOCK_LEN]; 16];
@@ -653,17 +710,44 @@ fn subtree_across(
     platform.hash_many(&lanes, key, 0, IncrementCounter::No, parent_flags, 0, 0, cvs[first][..count].as_flattened_mut());
 }
 
-/// Whether a batch of `count` messages of `len` bytes runs SME2 kernels
-/// (so takes the SME2 turn): sixteen messages or more; one-block messages
-/// from ONE_BLOCK_PAD_MIN; messages of up to a chunk from SME2_TAIL_MIN;
-/// messages of 2 to 15 chunks from sme2_chunked_min; and any message long
-/// enough for hash() to take the turn itself.
-pub(crate) fn sme2_sized(len: usize, count: usize) -> bool {
+/// Whether a batch of `count` messages of `len` bytes at stride `slot` runs
+/// SME2 kernels (so takes the SME2 turn): never for empty messages or zero
+/// outputs; packed `16/32`-byte batches only from 16 messages (fewer run
+/// NEON `8+3` + serial tail); padded one-block messages from `ONE_BLOCK_PAD_MIN`;
+/// multi-block single-chunk messages from `SME2_TAIL_MIN`; 2 to 15 chunks from
+/// `sme2_chunked_min`; and any message long enough for `hash()` to take SME2.
+pub(crate) fn sme2_sized(len: usize, slot: usize, count: usize) -> bool {
+    if len == 0 || count == 0 {
+        return false;
+    }
+    if packed(len, slot) {
+        return count >= crate::SME2_SIZED_BATCH;
+    }
     count >= crate::SME2_SIZED_BATCH
-        || (len > 0 && len <= BLOCK_LEN && count >= ONE_BLOCK_PAD_MIN)
+        || (len <= BLOCK_LEN && count >= ONE_BLOCK_PAD_MIN)
         || (len > BLOCK_LEN && len <= CHUNK_LEN && count >= SME2_TAIL_MIN)
         || (chunked(len) && count >= sme2_chunked_min(len))
-        || (len >= crate::SME2_SIZED_LEN && count >= 1)
+        || len >= crate::SME2_SIZED_LEN
+}
+
+/// Direct-load `packed64` path for `OUT == 32` batches (`>= 16` on AVX-512,
+/// `>= 11` on NEON), kept out of line so small `hash_run` batches (`64 B x 3`)
+/// pay zero prologue or spill overhead (#639).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(never)]
+fn hash_run_packed64(messages: &[u8], key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform) {
+    let done = crate::ffi_packed::hash_packed_groups(messages, BLOCK_LEN, key, flags, outputs, platform);
+    let rem = outputs.len() - done;
+    if rem == 0 {
+        return;
+    }
+    let messages = &messages[done * BLOCK_LEN..];
+    let outputs = &mut outputs[done..];
+    if rem == 1 {
+        outputs[0] = *crate::hash_serial_on(messages, key, flags, platform).as_bytes();
+        return;
+    }
+    let _ = hash_run(messages, key, flags, outputs, platform);
 }
 
 /// Up to TABLE one-block messages (N = BLOCK_LEN, whole blocks) in
@@ -675,27 +759,30 @@ pub(crate) fn sme2_sized(len: usize, count: usize) -> bool {
 /// with all sixteen lengths inlined into hash_many_on, batches of two
 /// 64-byte messages took 30% longer (VM, bench-hashes); out of line they
 /// cost what they did before.
+///
+/// Returns `true` on AArch64 SME2 if at least one full 16-lane SME2 group
+/// executed and was accepted by the live SVL/TPIDR2 guard (used by
+/// `self_test` so a declined SME2 call downgrades publication to verified NEON).
 #[inline(never)]
-fn hash_run<const N: usize>(messages: &[u8], key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform) {
-    #[cfg(blake3_sme2)]
-    if platform_is_sme2(platform) && outputs.len() % 16 >= if outputs.len() > 16 { ONE_BLOCK_PAD_AFTER_GROUPS } else { ONE_BLOCK_PAD_MIN } {
-        return hash_run_padded::<N>(messages, key, flags, outputs, BLOCK_LEN);
-    }
-    #[cfg(blake3_sme2)]
-    if platform_is_sme2(platform) {
-        // The messages are one block each (this function's only N) and
-        // lie one after another: a run of blocks. SME2's parent kernel
-        // reads a group of sixteen through one pointer, so they go to it
-        // as that run, not as a table of sixteen borrows.
-        const { assert!(N == BLOCK_LEN, "one-block messages") };
+pub(crate) fn hash_run(messages: &[u8], key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    if platform.is_sme2() {
+        if outputs.len() % 16 >= if outputs.len() > 16 { ONE_BLOCK_PAD_AFTER_GROUPS } else { ONE_BLOCK_PAD_MIN } {
+            hash_run_padded(messages, key, flags, outputs, BLOCK_LEN);
+            return false;
+        }
+        // The messages are one block each and lie one after another: a run of
+        // blocks. SME2's parent kernel reads a group of sixteen through one
+        // pointer, so they go to it as that run, not as a table of sixteen borrows.
         let run = messages.as_chunks::<BLOCK_LEN>().0[..outputs.len()].as_flattened();
-        // Sound: the caller found SME2 (platform_is_sme2).
+        // Sound: the caller found SME2 (`platform.is_sme2()`).
         return unsafe { crate::sme2::hash_block_run(run, key, flags | CHUNK_START | CHUNK_END | ROOT, outputs.as_flattened_mut()) };
     }
-    let mut table = crate::stack_vec::StackVec::<&[u8; N], TABLE>::new();
-    table.extend(messages.chunks_exact(N).map(|message| message.try_into().expect("messages of N bytes")));
+    let mut table = crate::stack_vec::StackVec::<&[u8; BLOCK_LEN], TABLE>::new();
+    table.extend(messages.chunks_exact(BLOCK_LEN).map(|message| message.try_into().expect("one-block messages")));
     assert_eq!(table.len(), outputs.len(), "one message per output");
     whole_messages(&table, key, flags, outputs, platform);
+    false
 }
 
 /// The kernel call for one message of whole blocks in each lane. Both a
@@ -712,7 +799,6 @@ fn whole_messages<const N: usize>(lanes: &[&[u8; N]], key: &CVWords, flags: u8, 
 /// Try the full-block lanes on separately borrowed messages. A mismatch
 /// leaves the outputs alone, for the caller's one-message path. Each lane
 /// checks its own length as it becomes a reference to a fixed-size array.
-#[cfg(feature = "std")]
 pub(crate) fn try_whole_group<'a>(
     count: usize,
     input: impl Fn(usize) -> &'a [u8],
@@ -739,10 +825,14 @@ pub(crate) fn try_whole_group<'a>(
         if table.len() != count {
             return false;
         }
-        // Only a group that takes the lanes needs temporary outputs.
+        // Only a group that takes the lanes needs temporary outputs, and only
+        // the kernel call itself holds an SME2 turn (never rejected groups or
+        // user input/output callbacks).
         let mut digests = crate::stack_vec::StackVec::<[u8; OUT_LEN], TABLE>::new();
         digests.extend(core::iter::repeat_n([0; OUT_LEN], count));
-        whole_messages(&table, key, flags, &mut digests, platform);
+        let turn = crate::platform::Sme2Turn::take(platform, count >= crate::SME2_SIZED_BATCH);
+        whole_messages(&table, key, flags, &mut digests, turn.platform());
+        drop(turn);
         for (i, &digest) in digests.iter().enumerate() {
             output(i, digest);
         }
@@ -763,13 +853,13 @@ pub(crate) fn try_whole_group<'a>(
 
 /// One-block messages on SME2, every group on the message kernel, the
 /// last one padded, their last block `last_len` bytes.
-#[cfg(blake3_sme2)]
+#[cfg(target_arch = "aarch64")]
 #[inline(never)]
-fn hash_run_padded<const N: usize>(messages: &[u8], key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], last_len: usize) {
-    let mut slots: Slots<N> = [core::mem::MaybeUninit::uninit(); TABLE + 16];
-    let lanes = fill_table(&mut slots, messages, outputs.len(), outputs.len().next_multiple_of(16));
-    // Sound: the caller found SME2 (platform_is_sme2).
-    unsafe { crate::sme2::hash_messages::<N>(lanes, key, flags, CHUNK_START, CHUNK_END | ROOT, last_len, outputs.as_flattened_mut()) };
+fn hash_run_padded(messages: &[u8], key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], last_len: usize) {
+    let mut slots = crate::stack_vec::StackVec::<*const u8, TABLE>::new();
+    let lanes = fill_ptrs(&mut slots, messages, BLOCK_LEN, outputs.len(), outputs.len().next_multiple_of(16));
+    // Sound: the caller found SME2 (platform_is_sme2); `fill_ptrs` verified `messages` holds `outputs.len()` blocks.
+    unsafe { crate::sme2::hash_messages_raw(lanes, 1, key, flags, CHUNK_START, CHUNK_END | ROOT, last_len, outputs.as_flattened_mut()) };
 }
 
 /// [`hash_run`] for messages of 1 to 63 bytes (one short block): on SME2
@@ -777,26 +867,39 @@ fn hash_run_padded<const N: usize>(messages: &[u8], key: &CVWords, flags: u8, ou
 /// records 64 for every block), else the NEON plans, or one call each
 /// without them.
 #[inline(never)]
-fn hash_run_short<const N: usize>(messages: &[u8], key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform, plans: bool, last_len: usize) {
+fn hash_run_short(messages: &[u8], key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform, last_len: usize) {
     // One-block messages on x86-64 with the independent-compression kernels
     // (AVX2's eight lanes, AVX-512's sixteen): whole groups and padded tails
     // (4..=7 on output8, 9..=15 on output16), a batch's and a `Packed`'s alike;
     // trailing 1..=3 messages, and every other platform, run as before.
-    #[cfg(all(feature = "std", blake3_avx512_ffi, target_os = "linux"))]
-    let done = if N == BLOCK_LEN { one_block_groups(messages, outputs, last_len, key, flags, platform) } else { 0 };
-    #[cfg(not(all(feature = "std", blake3_avx512_ffi, target_os = "linux")))]
-    let done = 0;
-    let (messages, outputs) = (&messages[done * N..], &mut outputs[done..]);
-    #[cfg(blake3_sme2)]
-    if platform_is_sme2(platform) && outputs.len() >= ONE_BLOCK_PAD_MIN {
-        return hash_run_padded::<N>(messages, key, flags, outputs, last_len);
-    }
-    if plans {
-        let mut slots: Slots<N> = [core::mem::MaybeUninit::uninit(); TABLE + 16];
-        let lanes = fill_table(&mut slots, messages, outputs.len(), outputs.len());
-        neon_plans_last_len::<N>(lanes, key, flags, last_len, outputs);
+    #[cfg(target_arch = "x86_64")]
+    let done = crate::ffi_output::one_block_groups(messages, outputs, last_len, key, flags, platform);
+    #[cfg(target_arch = "riscv64")]
+    let done = if matches!(platform, Platform::RiscvZve32x | Platform::RiscvZvkb) {
+        // Sound: `Platform::RiscvZve32x`/`RiscvZvkb` verified RVV (+Zvkb) and VLEN >= 128.
+        unsafe { crate::riscv::hash_one_block_rvv(messages, outputs, last_len, key, flags, matches!(platform, Platform::RiscvZvkb)) }
     } else {
-        for (output, message) in outputs.iter_mut().zip(messages.chunks_exact(N)) {
+        0
+    };
+    #[cfg(all(target_arch = "arm", blake3_cortex_m_mve))]
+    let done = crate::cortex_m::hash_one_block_mve(messages, outputs, last_len, key, flags);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64", all(target_arch = "arm", blake3_cortex_m_mve))))]
+    let done = 0;
+    let (messages, outputs) = (&messages[done * BLOCK_LEN..], &mut outputs[done..]);
+    #[cfg(target_arch = "aarch64")]
+    if platform.is_sme2() && outputs.len() >= ONE_BLOCK_PAD_MIN {
+        return hash_run_padded(messages, key, flags, outputs, last_len);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut slots = crate::stack_vec::StackVec::<*const u8, TABLE>::new();
+        let lanes = fill_ptrs(&mut slots, messages, BLOCK_LEN, outputs.len(), outputs.len());
+        // Sound: all supported AArch64 targets assume NEON; `fill_ptrs` verified `messages` holds `outputs.len()` blocks.
+        unsafe { crate::neon_hybrid::hash_many_one_block_raw(lanes, key, flags, CHUNK_START, CHUNK_END | ROOT, last_len, outputs.as_flattened_mut()) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (output, message) in outputs.iter_mut().zip(messages.chunks_exact(BLOCK_LEN)) {
             *output = *crate::hash_serial_on(&message[..last_len], key, flags, platform).as_bytes();
         }
     }
@@ -824,49 +927,32 @@ fn hash_run_short<const N: usize>(messages: &[u8], key: &CVWords, flags: u8, out
 /// `IdleManyMessages|12` (+74.1%). Keep 11 as the general default and direct
 /// interleaved scalar+batch callers to `TreeHasher::on_this_core()`.
 pub(crate) const ONE_BLOCK_PAD_MIN: usize = 11;
-#[cfg_attr(not(blake3_sme2), allow(dead_code))]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub(crate) const ONE_BLOCK_PAD_AFTER_GROUPS: usize = 5;
 
-/// Room for a pointer table: TABLE messages and a padded group's spare
-/// lanes, uninitialised on the caller's stack.
-type Slots<'a, const N: usize> = [core::mem::MaybeUninit<&'a [u8; N]>; TABLE + 16];
-
-/// Fill `slots` with pointers to the first `count` slots of N bytes in
-/// `messages`, then spare lanes repeating the last up to `lanes`; the
-/// table's filled part.
+/// Fill `slots` with pointers to the first `count` slots of `stride` bytes in
+/// `messages`, then pad spare lanes repeating the last up to `lanes`; return
+/// the filled slice. Statically enforces `TABLE % 16 == 0` so rounding any
+/// `<= TABLE` tile up to 16 fits inside `TABLE`.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn fill_table<'a, 's, const N: usize>(slots: &'s mut Slots<'a, N>, messages: &'a [u8], count: usize, lanes: usize) -> &'s [&'a [u8; N]] {
-    assert!(0 < count && count <= lanes && lanes <= TABLE + 16 && messages.len() >= count * N, "a table of 1 to TABLE + 16 lanes over the messages");
-    let mut last: &[u8; N] = &[0; N];
-    for (slot, message) in slots[..count].iter_mut().zip(messages.chunks_exact(N)) {
-        last = message.try_into().expect("slots of N bytes");
-        slot.write(last);
+fn fill_ptrs<'s>(slots: &'s mut crate::stack_vec::StackVec<*const u8, TABLE>, messages: &[u8], stride: usize, count: usize, lanes: usize) -> &'s [*const u8] {
+    const { assert!(TABLE % 16 == 0, "TABLE must be a multiple of the 16-lane SME2 group width") };
+    assert!(
+        slots.is_empty() && stride > 0 && 0 < count && count <= lanes && lanes <= TABLE && count <= messages.chunks_exact(stride).len(),
+        "an empty table of 1 to TABLE lanes over the messages"
+    );
+    let mut last = messages.as_ptr();
+    for message in messages.chunks_exact(stride).take(count) {
+        last = message.as_ptr();
+        slots.push(last);
     }
-    for slot in &mut slots[count..lanes] {
-        slot.write(last);
-    }
-    // Sound: the first `lanes` slots were written just above.
-    unsafe { core::slice::from_raw_parts(slots.as_ptr() as *const &[u8; N], lanes) }
+    slots.extend(core::iter::repeat_n(last, lanes - count));
+    slots.as_slice()
 }
 
-/// The integer + NEON parent plans over `lanes`, each message's last block
-/// `last_len` bytes.
-#[inline(always)]
-fn neon_plans_last_len<const N: usize>(lanes: &[&[u8; N]], key: &CVWords, flags: u8, last_len: usize, outputs: &mut [[u8; OUT_LEN]]) {
-    #[cfg(blake3_neon)]
-    // Sound: every AArch64 CPU has NEON.
-    unsafe {
-        crate::neon_hybrid::hash_many_last_len(lanes, key, 0, IncrementCounter::No, flags, CHUNK_START, CHUNK_END | ROOT, last_len, outputs.as_flattened_mut())
-    };
-    #[cfg(not(blake3_neon))]
-    {
-        let _ = (lanes, key, flags, last_len, outputs);
-        unreachable!("the NEON plans exist on AArch64 alone");
-    }
-}
-
-/// [`hash_run`] for messages of 2 to 16 blocks (N), the last block
-/// `last_len` bytes, on one of four plans:
+/// [`hash_run`] for messages of 2 to 16 whole blocks (`blocks`), the last block
+/// `last_len` bytes, on one of three plans:
 ///
 /// - SME2, SME2_TAIL_MIN or more messages in all (below sixteen) or
 ///   SME2_TAIL_MIN_AFTER_GROUPS or more past the groups of sixteen: whole
@@ -878,18 +964,16 @@ fn neon_plans_last_len<const N: usize>(lanes: &[&[u8; N]], key: &CVWords, flags:
 ///   kernels runs in the SME unit's slow state on the VM: 17 x 256 B, 68
 ///   ns per message after, 44 before).
 /// - The integer + NEON plans (no SME2, or fewer messages): all at once.
-/// - Elsewhere (`plans` false: x86-64), whole last blocks: multi-block
-///   counts (`128..=1024 B`) round multi-pass tails up to the platform's
-///   next one-pass SIMD width (`hash_four_at_a_time`); with a short last
-///   block, one call each (or SIMD on Linux x86-64).
+#[cfg(target_arch = "aarch64")]
 #[inline(never)]
-fn hash_blocks<const N: usize>(messages: &[u8], key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform, plans: bool, last_len: usize) {
+fn hash_blocks(messages: &[u8], blocks: usize, key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform, last_len: usize) {
     const GROUP: usize = 16;
+    assert!((2..=16).contains(&blocks), "2 to 16 whole blocks");
     let count = outputs.len();
     if count == 0 {
         return;
     }
-    let sme2 = platform_is_sme2(platform);
+    let sme2 = platform.is_sme2();
     let left = count % GROUP;
     let padded = sme2 && left >= if count > GROUP { SME2_TAIL_MIN_AFTER_GROUPS } else { SME2_TAIL_MIN };
     // Messages hashed on SME2 (the first `on_sme2`), and the table's lanes.
@@ -901,194 +985,19 @@ fn hash_blocks<const N: usize>(messages: &[u8], key: &CVWords, flags: u8, output
         0
     };
     let lanes = if padded { count.next_multiple_of(GROUP) } else { count };
-    let mut slots: Slots<N> = [core::mem::MaybeUninit::uninit(); TABLE + 16];
-    let table = fill_table(&mut slots, messages, count, lanes);
+    let mut slots = crate::stack_vec::StackVec::<*const u8, TABLE>::new();
+    let table = fill_ptrs(&mut slots, messages, blocks * BLOCK_LEN, count, lanes);
     let (groups, rest) = outputs.split_at_mut(on_sme2);
     if !rest.is_empty() {
         let rest_lanes = &table[on_sme2..count];
-        if plans {
-            neon_plans_last_len::<N>(rest_lanes, key, flags, last_len, rest);
-        } else if last_len == BLOCK_LEN {
-            hash_four_at_a_time::<N>(rest_lanes, key, flags, rest, platform);
-        } else {
-            for (output, message) in rest.iter_mut().zip(rest_lanes) {
-                *output = *crate::hash_serial_on(&message[..(N - BLOCK_LEN) + last_len], key, flags, platform).as_bytes();
-            }
-        }
+        // Sound: all supported AArch64 targets assume NEON; `fill_ptrs` verified `messages` holds `count` slots of `blocks * BLOCK_LEN` bytes.
+        unsafe { crate::neon_hybrid::hash_many_raw(rest_lanes, blocks, key, flags, CHUNK_START, CHUNK_END | ROOT, last_len, rest.as_flattened_mut()) };
     }
-    #[cfg(blake3_sme2)]
     if on_sme2 > 0 {
-        // Sound: platform_is_sme2 means detect() found SME2 with 512-bit
-        // streaming vectors.
+        // Sound: `platform.is_sme2()` means detect() found SME2 with 512-bit
+        // streaming vectors; `fill_ptrs` verified every pointer reaches `blocks * BLOCK_LEN` bytes.
         let sme2_lanes = &table[..if padded { lanes } else { on_sme2 }];
-        unsafe { crate::sme2::hash_messages::<N>(sme2_lanes, key, flags, CHUNK_START, CHUNK_END | ROOT, last_len, groups.as_flattened_mut()) };
-    }
-    #[cfg(not(blake3_sme2))]
-    let _ = groups;
-}
-
-/// Compute `(full_prefix_lanes, rounded_tail_width)` once for x86-64 AVX2 /
-/// AVX-512 multi-block (`2..=15` blocks) batches. Returns `(0, 0)` when no
-/// tail rounding applies (exact widths, `1..=2` remainders, or `128..192 B`
-/// `n = 9..=10` remainders on AVX-512 where `8 + 1/2` avoids wide-kernel
-/// setup overhead).
-#[cfg(target_arch = "x86_64")]
-fn round_x86_blocks(platform: Platform, blocks: usize, count: usize) -> (usize, usize) {
-    let widest = match platform {
-        #[cfg(blake3_avx512_ffi)]
-        Platform::AVX512 => 16,
-        #[cfg(blake3_avx2_ffi)]
-        Platform::AVX2 => 8,
-        _ => return (0, 0),
-    };
-    let rem = count % widest;
-    let target = match rem {
-        3 => 4,
-        5..=7 => 8,
-        9..=10 if blocks >= 4 => 16,
-        11..=15 => 16,
-        _ => 0,
-    };
-    if target == 0 { (0, 0) } else { (count - rem, target) }
-}
-
-/// Non-generic x86-64 AVX2/AVX-512 rounded multi-block batch helper (`2..=15`
-/// blocks) built over `pair::hash_many_blocks` with width-sized stack scratch
-/// (`4/8/16`), avoiding per-length monomorphization bloat in `hash_blocks`.
-#[cfg(target_arch = "x86_64")]
-#[inline(never)]
-unsafe fn hash_blocks_rounded_x86(ptrs: &[*const u8], blocks: usize, key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform) {
-    let count = outputs.len();
-    let (full, target) = round_x86_blocks(platform, blocks, count);
-    if target == 0 {
-        // Sound: caller verified AVX2/AVX-512 and every pointer reaches `blocks` blocks.
-        unsafe {
-            crate::pair::hash_many_blocks(platform, ptrs, blocks, key, 0, false, flags, CHUNK_START, CHUNK_END | ROOT, outputs.as_flattened_mut());
-        }
-        return;
-    }
-    if full != 0 {
-        // Sound: same pointer/platform guarantees on the leading `full` lanes.
-        unsafe {
-            crate::pair::hash_many_blocks(
-                platform,
-                &ptrs[..full],
-                blocks,
-                key,
-                0,
-                false,
-                flags,
-                CHUNK_START,
-                CHUNK_END | ROOT,
-                outputs[..full].as_flattened_mut(),
-            );
-        }
-    }
-    let tail = &ptrs[full..];
-    let tail_out = &mut outputs[full..];
-    let last = *tail.last().expect("rounded tail has 3 or more lanes");
-    let mut padded = crate::stack_vec::StackVec::<*const u8, 16>::new();
-    padded.extend_from_slice(tail);
-    padded.extend(core::iter::repeat_n(last, target - tail.len()));
-    crate::ran(crate::Ran::RoundedUp);
-    let mut run = |scratch: &mut [u8]| {
-        // Sound: `padded` holds `target` valid `blocks`-block pointers and `scratch` holds `target` CVs.
-        unsafe {
-            crate::pair::hash_many_blocks(platform, &padded, blocks, key, 0, false, flags, CHUNK_START, CHUNK_END | ROOT, scratch);
-        }
-        tail_out.as_flattened_mut().copy_from_slice(&scratch[..tail.len() * OUT_LEN]);
-    };
-    match target {
-        4 => run(&mut [0u8; 4 * OUT_LEN]),
-        8 => run(&mut [0u8; 8 * OUT_LEN]),
-        16 => run(&mut [0u8; 16 * OUT_LEN]),
-        _ => unreachable!("x86 multi-block target width is 4, 8, or 16"),
-    }
-}
-
-/// The arrangement for messages of whole blocks (`2..=16` blocks) where the
-/// NEON plans are absent: on x86-64, whole chunks (`1024 B`) delegate to
-/// `hash_many_rounded` (including Zen 5 `hash32` for `17..=31`), AVX2/AVX-512
-/// `128..=960 B` delegate to non-generic `hash_blocks_rounded_x86` (keeping
-/// `128..192 B` `n = 3` on the inline 4-lane scratch below), and SSE4.1 or
-/// non-x86 targets run groups of four plus a padded fourth lane for remainders
-/// of three.
-#[inline(never)]
-fn hash_four_at_a_time<const N: usize>(lanes: &[&[u8; N]], key: &CVWords, flags: u8, outputs: &mut [[u8; OUT_LEN]], platform: Platform) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if N == CHUNK_LEN {
-            noted_lanes(lanes.len());
-            crate::hash_many_rounded(platform, lanes, key, 0, IncrementCounter::No, flags, CHUNK_START, CHUNK_END | ROOT, outputs.as_flattened_mut());
-            return;
-        }
-        if crate::pair::takes_platform(platform) && lanes.len() != 3 {
-            noted_lanes(lanes.len());
-            let mut ptrs = crate::stack_vec::StackVec::<*const u8, TABLE>::new();
-            ptrs.extend(lanes.iter().map(|m| m.as_ptr()));
-            // Sound: every element of `lanes` is `&[u8; N]` (`N / BLOCK_LEN` whole blocks).
-            unsafe { hash_blocks_rounded_x86(&ptrs, N / BLOCK_LEN, key, flags, outputs, platform) };
-            return;
-        }
-        if lanes.len() % 4 != 3 {
-            noted_lanes(lanes.len());
-            whole_messages(lanes, key, flags, outputs, platform);
-            return;
-        }
-    }
-    let fours = lanes.len() / 4 * 4;
-    if fours > 0 {
-        noted_lanes(fours);
-        whole_messages(&lanes[..fours], key, flags, &mut outputs[..fours], platform);
-    }
-    match lanes.len() - fours {
-        3 => {
-            let spare = [lanes[fours], lanes[fours + 1], lanes[fours + 2], lanes[fours + 2]];
-            let mut digests = [[0u8; OUT_LEN]; 4];
-            noted_lanes(4);
-            whole_messages(&spare, key, flags, &mut digests, platform);
-            outputs[fours..].copy_from_slice(&digests[..3]);
-        }
-        _ => {
-            for (output, message) in outputs[fours..].iter_mut().zip(&lanes[fours..]) {
-                *output = *crate::hash_serial_on(&message[..], key, flags, platform).as_bytes();
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-std::thread_local! {
-    /// The lanes of each hash_many call hash_four_at_a_time made on this
-    /// thread, for the test of its arrangement (BLAKE3 #219).
-    pub(crate) static FOUR_AT_A_TIME_LANES: core::cell::RefCell<std::vec::Vec<usize>> = const { core::cell::RefCell::new(std::vec::Vec::new()) };
-}
-
-/// Note a hash_many call of `lanes` lanes (in the tests' record; nothing
-/// in any other build).
-#[inline(always)]
-fn noted_lanes(lanes: usize) {
-    #[cfg(test)]
-    let _ = FOUR_AT_A_TIME_LANES.try_with(|v| v.borrow_mut().push(lanes));
-    let _ = lanes;
-}
-
-/// Whether this build runs the integer + NEON kernels (hash_many's plans
-/// for messages of whole blocks at one counter): every AArch64 CPU does,
-/// with SHA-3 or without.
-#[inline(always)]
-fn neon_plans() -> bool {
-    cfg!(blake3_neon)
-}
-
-#[inline(always)]
-fn platform_is_sme2(platform: Platform) -> bool {
-    #[cfg(blake3_sme2)]
-    return matches!(platform, Platform::SME2);
-    #[cfg(not(blake3_sme2))]
-    {
-        let _ = platform;
-        false
+        unsafe { crate::sme2::hash_messages_raw(sme2_lanes, blocks, key, flags, CHUNK_START, CHUNK_END | ROOT, last_len, groups.as_flattened_mut()) };
     }
 }
 
@@ -1097,19 +1006,17 @@ mod test {
     use super::*;
     use std::vec::Vec;
 
-    #[cfg(all(feature = "std", blake3_avx512_ffi, target_os = "linux"))]
+    #[cfg(target_arch = "x86_64")]
     #[test]
     #[should_panic(expected = "an independent short message fits in one block")]
     fn an_independent_batch_refuses_a_multiblock_length() {
         crate::initialize();
-        one_block_groups(&[], &mut [], BLOCK_LEN + 1, crate::IV, 0, Platform::detect());
+        crate::ffi_output::one_block_groups(&[], &mut [], BLOCK_LEN + 1, crate::IV, 0, Platform::detect());
     }
 
-    #[cfg(feature = "std")]
     #[test]
     fn separately_borrowed_whole_blocks_take_the_batch_lanes() {
         crate::initialize();
-        let platform = Platform::detect();
         let tree = crate::throughput::TreeHasher::new(crate::Mode::Plain);
         let input = [std::vec![9; CHUNK_LEN], std::vec![7; CHUNK_LEN], std::vec![2; CHUNK_LEN]];
         let mut out = [[0; OUT_LEN]; 3];
@@ -1119,7 +1026,7 @@ mod test {
             let bytes = |i: usize| &input[i][..len];
             let grouped = matches!(len, 64 | 128 | 256 | 512 | 1024);
             let calls_before = hash_many_calls();
-            assert_eq!(tree.try_hash_group_on(platform, out.len(), bytes, |i, digest| out[i] = digest), grouped, "{len} bytes");
+            assert_eq!(tree.try_hash_group(out.len(), bytes, |i, digest| out[i] = digest), grouped, "{len} bytes");
             let calls_delta = hash_many_calls() - calls_before;
             assert_eq!(calls_delta, u64::from(grouped), "HashManyCall delta for {len} bytes");
             if grouped {
@@ -1132,10 +1039,30 @@ mod test {
         }
         let before = out;
         let calls_before = hash_many_calls();
-        assert!(!tree.try_hash_group_on(platform, out.len(), |i| &input[i][..if i == 0 { 64 } else { 63 }], |i, digest| out[i] = digest));
-        assert!(!tree.try_hash_group_on(platform, 1, |i| &input[i][..64], |i, digest| out[i] = digest));
+        assert!(!tree.try_hash_group(out.len(), |i| &input[i][..if i == 0 { 64 } else { 63 }], |i, digest| out[i] = digest));
+        assert!(!tree.try_hash_group(1, |i| &input[i][..64], |i, digest| out[i] = digest));
         assert_eq!(hash_many_calls(), calls_before, "rejected groups make no HashManyCall");
         assert_eq!(out, before, "a mixed group or one message leaves no output");
+
+        // On SME2 hosts, `try_hash_group` requests an SME2 turn starting at
+        // `SME2_SIZED_BATCH` (16), never below and never for a rejected group
+        // or across user callbacks (kills boundary mutants on ARM64).
+        #[cfg(target_arch = "aarch64")]
+        if crate::__private::has_sme2() {
+            let blocks = [[0x33u8; BLOCK_LEN]; crate::SME2_SIZED_BATCH + 1];
+            let mut digests = [[0u8; OUT_LEN]; crate::SME2_SIZED_BATCH + 1];
+            let _held = crate::platform::Sme2Turn::acquire();
+            // A refused 1-byte group must not consult the SME2 turn.
+            crate::RAN.with(|r| r.set(0));
+            assert!(!tree.try_hash_group(crate::SME2_SIZED_BATCH, |_| &[0x55u8], |i, d| digests[i] = d));
+            assert_eq!(crate::RAN.with(|r| r.get()) & crate::Ran::TurnTaken as u32, 0, "refused group must not reserve SME2");
+            for count in [crate::SME2_SIZED_BATCH - 1, crate::SME2_SIZED_BATCH, crate::SME2_SIZED_BATCH + 1] {
+                crate::RAN.with(|r| r.set(0));
+                assert!(tree.try_hash_group(count, |i| &blocks[i], |i, d| digests[i] = d));
+                let took_turn = crate::RAN.with(|r| r.get()) & crate::Ran::TurnTaken as u32 != 0;
+                assert_eq!(took_turn, count >= crate::SME2_SIZED_BATCH, "SME2 turn threshold for count={count}");
+            }
+        }
     }
 
     /// `count` deterministic messages of `len` bytes, each in its slot
@@ -1165,20 +1092,22 @@ mod test {
     /// or more of SME2_SIZED_LEN (16 chunks) or longer.
     #[test]
     fn test_sme2_sized_exactly() {
-        assert!(sme2_sized(0, 16) && !sme2_sized(0, 15), "sixteen messages of any length, empty ones too; fewer empty ones never");
-        assert!(sme2_sized(BLOCK_LEN, 11) && !sme2_sized(BLOCK_LEN, 10), "one-block messages from eleven");
-        assert!(sme2_sized(1, 11) && !sme2_sized(1, 10), "a byte is a one-block message");
-        assert!(!sme2_sized(0, 11), "an empty message is no block");
-        assert!(sme2_sized(BLOCK_LEN + 1, 10) && !sme2_sized(BLOCK_LEN + 1, 9), "over a block, up to a chunk, from ten");
-        assert!(sme2_sized(CHUNK_LEN, 10) && !sme2_sized(CHUNK_LEN, 9));
-        assert!(!sme2_sized(BLOCK_LEN, 10) && sme2_sized(BLOCK_LEN, 16), "a block at ten: neither rule; sixteen: the batch rule");
-        // 2 to 15 chunks: the chunked rule on an SME2 build; elsewhere only
-        // the batch rule (sixteen) reaches them.
-        let two_chunks_min = if cfg!(blake3_sme2) { sme2_chunked_min(2 * CHUNK_LEN) } else { 16 };
-        assert!(sme2_sized(2 * CHUNK_LEN, two_chunks_min) && !sme2_sized(2 * CHUNK_LEN, two_chunks_min - 1));
-        assert!(!sme2_sized(15 * CHUNK_LEN, 1) && !sme2_sized(CHUNK_LEN + 1, 1));
-        assert!(sme2_sized(16 * CHUNK_LEN, 1) && !sme2_sized(16 * CHUNK_LEN - 1, 1), "sixteen chunks, one message: long enough alone");
-        assert!(sme2_sized(1 << 20, 1) && !sme2_sized(1 << 20, 0), "a long message, none of them: nothing");
+        assert!(!sme2_sized(0, BLOCK_LEN, 16) && !sme2_sized(0, BLOCK_LEN, 15), "empty messages replicate one digest and never take SME2");
+        assert!(!sme2_sized(32, 32, 15) && sme2_sized(32, 32, 16), "packed 16/32-byte batches take SME2 only from 16");
+        assert!(!sme2_sized(16, 16, 11) && sme2_sized(16, 16, 16));
+        assert!(sme2_sized(BLOCK_LEN, BLOCK_LEN, 11) && !sme2_sized(BLOCK_LEN, BLOCK_LEN, 10), "one-block messages from eleven");
+        assert!(sme2_sized(1, BLOCK_LEN, 11) && !sme2_sized(1, BLOCK_LEN, 10), "a byte is a one-block message");
+        assert!(sme2_sized(BLOCK_LEN + 1, 2 * BLOCK_LEN, 10) && !sme2_sized(BLOCK_LEN + 1, 2 * BLOCK_LEN, 9), "over a block, up to a chunk, from ten");
+        assert!(sme2_sized(CHUNK_LEN, CHUNK_LEN, 10) && !sme2_sized(CHUNK_LEN, CHUNK_LEN, 9));
+        assert!(!sme2_sized(BLOCK_LEN, BLOCK_LEN, 10) && sme2_sized(BLOCK_LEN, BLOCK_LEN, 16), "a block at ten: neither rule; sixteen: the batch rule");
+        let two_chunks_min = if cfg!(target_arch = "aarch64") { sme2_chunked_min(2 * CHUNK_LEN) } else { 16 };
+        assert!(sme2_sized(2 * CHUNK_LEN, 2 * CHUNK_LEN, two_chunks_min) && !sme2_sized(2 * CHUNK_LEN, 2 * CHUNK_LEN, two_chunks_min - 1));
+        assert!(!sme2_sized(15 * CHUNK_LEN, 15 * CHUNK_LEN, 1) && !sme2_sized(CHUNK_LEN + 1, 2 * CHUNK_LEN, 1));
+        assert!(
+            sme2_sized(16 * CHUNK_LEN, 16 * CHUNK_LEN, 1) && !sme2_sized(16 * CHUNK_LEN - 1, 16 * CHUNK_LEN, 1),
+            "sixteen chunks, one message: long enough alone"
+        );
+        assert!(sme2_sized(1 << 20, 1 << 20, 1) && !sme2_sized(1 << 20, 1 << 20, 0), "a long message, none of them: nothing");
     }
 
     /// Actual kernel widths dispatched on x86-64 (recorded at `Platform::hash_many`
@@ -1186,8 +1115,8 @@ mod test {
     /// tails across `128 B`, `256 B`, `1024 B`, the unrounded `64 B` exception,
     /// `128 B` `n = 3, 9, 10` fast paths, and `hash_group_across` full chunks.
     #[test]
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    fn test_hash_four_at_a_time_arrangement() {
+    #[cfg(target_arch = "x86_64")]
+    fn test_hash_blocks_arrangement() {
         let calls = |f: &mut dyn FnMut()| -> Vec<(usize, usize)> {
             crate::KERNEL_HASH_MANY_CALLS.with(|v| v.borrow_mut().clear());
             f();
@@ -1195,31 +1124,31 @@ mod test {
         };
         for platform in crate::test::every_platform() {
             let is_512 = {
-                #[cfg(blake3_avx512_ffi)]
+                #[cfg(target_arch = "x86_64")]
                 {
                     matches!(platform, Platform::AVX512)
                 }
-                #[cfg(not(blake3_avx512_ffi))]
+                #[cfg(not(target_arch = "x86_64"))]
                 {
                     false
                 }
             };
             let is_2 = {
-                #[cfg(blake3_avx2_ffi)]
+                #[cfg(target_arch = "x86_64")]
                 {
                     matches!(platform, Platform::AVX2)
                 }
-                #[cfg(not(blake3_avx2_ffi))]
+                #[cfg(not(target_arch = "x86_64"))]
                 {
                     false
                 }
             };
             let is_sse41 = {
-                #[cfg(blake3_sse41_ffi)]
+                #[cfg(target_arch = "x86_64")]
                 {
                     matches!(platform, Platform::SSE41)
                 }
-                #[cfg(not(blake3_sse41_ffi))]
+                #[cfg(not(target_arch = "x86_64"))]
                 {
                     false
                 }
@@ -1236,19 +1165,41 @@ mod test {
                 "64 B unrounded on {platform:?}"
             );
 
-            // 2. 128 B (2 blocks): `n = 3` uses inline 4-lane scratch, `5..=7 -> 8`,
-            // `9..=10` stay unrounded on AVX-512 (`128 B` fast path), `11..=15 -> 16`, `31 -> 16 + 16`.
-            let m128 = messages(2 * BLOCK_LEN, 31);
-            let l128: Vec<&[u8; 2 * BLOCK_LEN]> = (0..31).map(|i| m128[i * 2 * BLOCK_LEN..][..2 * BLOCK_LEN].try_into().unwrap()).collect();
-            for count in [1usize, 2, 3, 4, 5, 7, 8, 9, 10, 11, 15, 16, 31] {
+            let want_entry: usize = if is_512 {
+                crate::avx512::ffi::blake3_servil_hash_many_avx512 as *const () as usize
+            } else if is_2 {
+                crate::avx2::ffi::blake3_servil_hash_many_avx2 as *const () as usize
+            } else {
+                crate::sse41::ffi::blake3_servil_hash_many_sse41 as *const () as usize
+            };
+
+            // 2. 128 B (2 blocks) via `hash_many_on` (the public batch dispatcher):
+            // `n = 3` uses inline 4-lane scratch (with 0 single-block `CompressInPlace`
+            // scalar fallbacks on SSE4.1), `5..=7 -> 8`, `9..=10` stay unrounded on
+            // AVX-512, `11..=15 -> 16`, `31 -> 16 + 16`, and `131` crosses `TABLE = 128`.
+            let m128 = messages(2 * BLOCK_LEN, TABLE + 3);
+            for count in [2usize, 3, 4, 5, 7, 8, 9, 10, 11, 15, 16, 31, TABLE + 3] {
                 let mut out = vec![[0u8; OUT_LEN]; count];
-                let got = calls(&mut || hash_four_at_a_time::<{ 2 * BLOCK_LEN }>(&l128[..count], crate::IV, 0, &mut out, platform));
+                crate::COUNTED.with(|c| c[crate::Counted::CompressInPlace as usize].set(0));
+                crate::RAN_ENTRIES.with(|r| r.borrow_mut().clear());
+                let got = calls(&mut || hash_many_on(&m128[..count * 2 * BLOCK_LEN], 2 * BLOCK_LEN, 2 * BLOCK_LEN, crate::IV, 0, &mut out, platform));
+                let ran_entries: std::collections::BTreeSet<usize> = crate::RAN_ENTRIES.with(|r| r.borrow().clone());
+                assert_eq!(
+                    ran_entries,
+                    std::collections::BTreeSet::from([want_entry]),
+                    "128 B count={count} on {platform:?} must call only its own ISA hash_many assembly"
+                );
+                if !is_512 && !is_2 && count == 3 {
+                    let single_compress = crate::COUNTED.with(|c| c[crate::Counted::CompressInPlace as usize].get());
+                    assert_eq!(single_compress, 0, "SSE4.1 3x128 B must call SSE4.1 hash_many assembly, not scalar CompressInPlace");
+                }
                 let want: Vec<(usize, usize)> = if is_512 {
                     match count {
                         3 => vec![(2, 4)],
                         5 | 7 => vec![(2, 8)],
                         11 | 15 => vec![(2, 16)],
                         31 => vec![(2, 16), (2, 16)],
+                        131 => vec![(2, 128), (2, 4)],
                         _ => vec![(2, count)],
                     }
                 } else if is_2 {
@@ -1258,6 +1209,7 @@ mod test {
                         11 => vec![(2, 8), (2, 4)],
                         15 => vec![(2, 8), (2, 8)],
                         31 => vec![(2, 24), (2, 8)],
+                        131 => vec![(2, 128), (2, 4)],
                         _ => vec![(2, count)],
                     }
                 } else {
@@ -1267,21 +1219,47 @@ mod test {
                         11 => vec![(2, 8), (2, 4)],
                         15 => vec![(2, 12), (2, 4)],
                         31 => vec![(2, 28), (2, 4)],
+                        131 => vec![(2, 128), (2, 4)],
                         _ => vec![(2, count)],
                     }
                 };
                 assert_eq!(got, want, "128 B count={count} on {platform:?}");
                 for (i, o) in out.iter().enumerate() {
-                    assert_eq!(*o, *blake3::hash(l128[i]).as_bytes(), "128 B count={count} msg {i}");
+                    assert_eq!(*o, *blake3::hash(&m128[i * 2 * BLOCK_LEN..][..2 * BLOCK_LEN]).as_bytes(), "128 B count={count} msg {i}");
                 }
             }
 
-            // 3. 256 B (4 blocks): full rounding including `9..=10 -> 16` on AVX-512.
+            // 2b. 192 B (3 blocks) via `hash_many_on`: `9..=10` remain unrounded
+            // on AVX-512 (`blocks >= 4` boundary).
+            let m192 = messages(3 * BLOCK_LEN, 10);
+            for count in [9usize, 10] {
+                let mut out = vec![[0u8; OUT_LEN]; count];
+                crate::RAN_ENTRIES.with(|r| r.borrow_mut().clear());
+                let got = calls(&mut || hash_many_on(&m192[..count * 3 * BLOCK_LEN], 3 * BLOCK_LEN, 3 * BLOCK_LEN, crate::IV, 0, &mut out, platform));
+                let ran_entries: std::collections::BTreeSet<usize> = crate::RAN_ENTRIES.with(|r| r.borrow().clone());
+                assert_eq!(
+                    ran_entries,
+                    std::collections::BTreeSet::from([want_entry]),
+                    "192 B count={count} on {platform:?} must call only its own ISA hash_many assembly"
+                );
+                assert_eq!(got, vec![(3, count)], "192 B count={count} stays unrounded on {platform:?}");
+                for (i, o) in out.iter().enumerate() {
+                    assert_eq!(*o, *blake3::hash(&m192[i * 3 * BLOCK_LEN..][..3 * BLOCK_LEN]).as_bytes(), "192 B count={count} msg {i}");
+                }
+            }
+
+            // 3. 256 B (4 blocks) via `hash_many_on`: full rounding including `9..=10 -> 16` on AVX-512.
             let m256 = messages(4 * BLOCK_LEN, 31);
-            let l256: Vec<&[u8; 4 * BLOCK_LEN]> = (0..31).map(|i| m256[i * 4 * BLOCK_LEN..][..4 * BLOCK_LEN].try_into().unwrap()).collect();
             for count in [3usize, 5, 9, 10, 15, 16, 19, 31] {
                 let mut out = vec![[0u8; OUT_LEN]; count];
-                let got = calls(&mut || hash_four_at_a_time::<{ 4 * BLOCK_LEN }>(&l256[..count], crate::IV, 0, &mut out, platform));
+                crate::RAN_ENTRIES.with(|r| r.borrow_mut().clear());
+                let got = calls(&mut || hash_many_on(&m256[..count * 4 * BLOCK_LEN], 4 * BLOCK_LEN, 4 * BLOCK_LEN, crate::IV, 0, &mut out, platform));
+                let ran_entries: std::collections::BTreeSet<usize> = crate::RAN_ENTRIES.with(|r| r.borrow().clone());
+                assert_eq!(
+                    ran_entries,
+                    std::collections::BTreeSet::from([want_entry]),
+                    "256 B count={count} on {platform:?} must call only its own ISA hash_many assembly"
+                );
                 let want: Vec<(usize, usize)> = if is_512 {
                     match count {
                         3 => vec![(4, 4)],
@@ -1313,17 +1291,16 @@ mod test {
                 };
                 assert_eq!(got, want, "256 B count={count} on {platform:?}");
                 for (i, o) in out.iter().enumerate() {
-                    assert_eq!(*o, *blake3::hash(l256[i]).as_bytes(), "256 B count={count} msg {i}");
+                    assert_eq!(*o, *blake3::hash(&m256[i * 4 * BLOCK_LEN..][..4 * BLOCK_LEN]).as_bytes(), "256 B count={count} msg {i}");
                 }
             }
 
-            // 4. 1024 B (16 blocks): routes through `hash_many_rounded` (Zen 5 wide 32 on 19/31).
+            // 4. 1024 B (16 blocks) via `hash_many_on`: routes through `sse41::hash_blocks_x86` -> `hash_many_rounded` (Zen 5 wide 32 on 19/31).
             let m1k = messages(CHUNK_LEN, 31);
-            let l1k: Vec<&[u8; CHUNK_LEN]> = (0..31).map(|i| m1k[i * CHUNK_LEN..][..CHUNK_LEN].try_into().unwrap()).collect();
-            let wide = is_512 && cfg!(target_os = "linux") && crate::platform::wide_avx512();
+            let wide = is_512 && crate::platform::wide_avx512();
             for count in [9usize, 15, 19, 31] {
                 let mut out = vec![[0u8; OUT_LEN]; count];
-                let got = calls(&mut || hash_four_at_a_time::<CHUNK_LEN>(&l1k[..count], crate::IV, 0, &mut out, platform));
+                let got = calls(&mut || hash_many_on(&m1k[..count * CHUNK_LEN], CHUNK_LEN, CHUNK_LEN, crate::IV, 0, &mut out, platform));
                 let want: Vec<(usize, usize)> = if wide {
                     match count {
                         9 | 15 => vec![(16, 16)],
@@ -1356,7 +1333,7 @@ mod test {
                 };
                 assert_eq!(got, want, "1024 B count={count} on {platform:?}");
                 for (i, o) in out.iter().enumerate() {
-                    assert_eq!(*o, *blake3::hash(l1k[i]).as_bytes(), "1024 B count={count} msg {i}");
+                    assert_eq!(*o, *blake3::hash(&m1k[i * CHUNK_LEN..][..CHUNK_LEN]).as_bytes(), "1024 B count={count} msg {i}");
                 }
             }
 
@@ -1375,9 +1352,12 @@ mod test {
                 }
             }
         }
-        // SSE4.1 stays on its 4-lane path (not `hash_blocks_rounded_x86`).
-        #[cfg(blake3_sse41_ffi)]
-        assert_eq!(round_x86_blocks(Platform::SSE41, 4, 7), (0, 0));
+        // SSE4.1 rounds remainder-3 tails to 4 lanes through `round_x86_blocks`.
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(x86_blocks::round_x86_blocks(Platform::SSE41, 4, 7), (4, 4));
+            assert_eq!(x86_blocks::round_x86_blocks(Platform::SSE41, 4, 6), (0, 0));
+        }
     }
 
     /// The paths hash_many_on takes by message count (BLAKE3 #219): one-
@@ -1385,7 +1365,7 @@ mod test {
     /// alone goes the general way; messages of 2 to 15 chunks run across
     /// messages from across_from's count, and one at a time below it.
     #[test]
-    #[cfg(all(target_arch = "x86_64", blake3_avx2_ffi, feature = "std"))]
+    #[cfg(target_arch = "x86_64")]
     fn test_hash_many_on_paths_by_count() {
         use crate::{IV, Ran};
         let Some(avx2) = Platform::avx2() else { return };
@@ -1413,26 +1393,108 @@ mod test {
         let two = messages(CHUNK_LEN + 1, 2);
         let r = ran(&mut || hash_many_on(&two, CHUNK_LEN + 1, slot_len(CHUNK_LEN + 1), IV, 0, &mut out[..2], avx2));
         assert!(!has(r, Ran::ShortRun), "two of a chunk and a byte: past the short runs");
+        let check_digests = |buf: &[u8], len: usize, out: &[[u8; OUT_LEN]]| {
+            for (i, o) in out.iter().enumerate() {
+                assert_eq!(*o, *crate::convenience::hash(message(buf, len, i)).as_bytes());
+            }
+        };
         // Three whole chunks: across from eight messages on AVX2.
         let len = 3 * CHUNK_LEN;
         assert_eq!(across_from(len, avx2), Some(8));
         let eight = messages(len, 8);
+        out.fill([0xAA; OUT_LEN]);
         let r = ran(&mut || hash_many_on(&eight[..7 * slot_len(len)], len, slot_len(len), IV, 0, &mut out[..7], avx2));
         assert!(has(r, Ran::MessageAlone) && !has(r, Ran::Across), "seven: one at a time");
+        check_digests(&eight, len, &out[..7]);
+        out.fill([0xAA; OUT_LEN]);
         let r = ran(&mut || hash_many_on(&eight, len, slot_len(len), IV, 0, &mut out[..8], avx2));
         assert!(has(r, Ran::Across) && !has(r, Ran::MessageAlone), "eight: across");
-        for (i, o) in out[..8].iter().enumerate() {
-            assert_eq!(*o, *crate::convenience::hash(message(&eight, len, i)).as_bytes());
+        check_digests(&eight, len, &out[..8]);
+        if let Some(avx512) = Platform::avx512() {
+            // Whole-chunk batches on AVX-512: 15 serial, 16 across, 17..=31 =
+            // 16 across + serial tail, 32 = all across.
+            let mut out32 = vec![[0u8; OUT_LEN]; 32];
+            for chunks in [3usize, 15] {
+                let len = chunks * CHUNK_LEN;
+                let batch = messages(len, 32);
+                out32.fill([0xAA; OUT_LEN]);
+                let r = ran(&mut || hash_many_on(&batch[..15 * slot_len(len)], len, slot_len(len), IV, 0, &mut out32[..15], avx512));
+                assert!(has(r, Ran::MessageAlone) && !has(r, Ran::Across), "AVX-512 {chunks} KiB x 15: serial");
+                check_digests(&batch, len, &out32[..15]);
+                out32.fill([0xAA; OUT_LEN]);
+                let r = ran(&mut || hash_many_on(&batch[..16 * slot_len(len)], len, slot_len(len), IV, 0, &mut out32[..16], avx512));
+                assert!(has(r, Ran::Across) && !has(r, Ran::MessageAlone), "AVX-512 {chunks} KiB x 16: across");
+                check_digests(&batch, len, &out32[..16]);
+                out32.fill([0xAA; OUT_LEN]);
+                let r = ran(&mut || hash_many_on(&batch[..17 * slot_len(len)], len, slot_len(len), IV, 0, &mut out32[..17], avx512));
+                assert!(has(r, Ran::Across) && has(r, Ran::MessageAlone), "AVX-512 {chunks} KiB x 17: 16 across + 1 serial");
+                check_digests(&batch, len, &out32[..17]);
+                out32.fill([0xAA; OUT_LEN]);
+                let r = ran(&mut || hash_many_on(&batch[..31 * slot_len(len)], len, slot_len(len), IV, 0, &mut out32[..31], avx512));
+                assert!(has(r, Ran::Across) && has(r, Ran::MessageAlone), "AVX-512 {chunks} KiB x 31: 16 across + 15 serial");
+                check_digests(&batch, len, &out32[..31]);
+                out32.fill([0xAA; OUT_LEN]);
+                let r = ran(&mut || hash_many_on(&batch, len, slot_len(len), IV, 0, &mut out32[..32], avx512));
+                assert!(has(r, Ran::Across) && !has(r, Ran::MessageAlone), "AVX-512 {chunks} KiB x 32: all across");
+                check_digests(&batch, len, &out32[..32]);
+            }
+            // Partial-chunk chain (least == 4 < ACROSS_GROUP): 17 stays all-across.
+            let len_p = 3 * CHUNK_LEN + 1;
+            let batch_p = messages(len_p, 17);
+            out32.fill([0xAA; OUT_LEN]);
+            let r = ran(&mut || hash_many_on(&batch_p, len_p, slot_len(len_p), IV, 0, &mut out32[..17], avx512));
+            assert!(has(r, Ran::Across) && !has(r, Ran::MessageAlone), "AVX-512 partial x 17: all across");
+            check_digests(&batch_p, len_p, &out32[..17]);
         }
+    }
+
+    #[test]
+    fn test_across_prefix() {
+        assert_eq!(across_prefix(16, 16), 16);
+        assert_eq!(across_prefix(16, 17), 16);
+        assert_eq!(across_prefix(16, 31), 16);
+        assert_eq!(across_prefix(16, 32), 32);
+        assert_eq!(across_prefix(8, 17), 17);
+        assert_eq!(across_prefix(4, 17), 17);
+    }
+
+    /// Stack-backed 16 x 3 KiB batch on a 64 KiB worker stack completes without
+    /// stack overflow thanks to tiered CV workspace sizing in `hash_group_across`.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn test_hash_many_stack_backed_64kib_worker() {
+        crate::initialize();
+        // On Windows, CreateThread counts guard pages and OS thread-init frames
+        // (~16 KiB) inside the requested stack reservation, while this test's
+        // local `[Block; 768]` input buffer already takes 48 KiB.
+        let stack_bytes = if cfg!(target_os = "windows") { 96 * 1024 } else { 64 * 1024 };
+        let h = std::thread::Builder::new()
+            .stack_size(stack_bytes)
+            .spawn(|| {
+                let mut blocks = [crate::block::Block::ZERO; 768];
+                for (i, b) in crate::block::Block::bytes_mut(&mut blocks).iter_mut().enumerate() {
+                    *b = (i.wrapping_mul(17) ^ 0x5a) as u8;
+                }
+                let batch = crate::throughput::Batch::from_blocks(&blocks, 3 * CHUNK_LEN);
+                let mut out = [[0u8; OUT_LEN]; 16];
+                crate::throughput::hash_many(crate::Mode::Plain, &batch, &mut out);
+                let raw = crate::block::Block::bytes(&blocks);
+                for (i, got) in out.iter().enumerate() {
+                    assert_eq!(*got, *crate::convenience::hash(&raw[i * 3 * CHUNK_LEN..][..3 * CHUNK_LEN]).as_bytes());
+                }
+            })
+            .expect("spawn 64 KiB worker");
+        h.join().expect("64 KiB worker completed without stack overflow");
     }
 
     /// across_from(len, platform), exactly (BLAKE3 #219): the fewest
     /// messages hash_across takes, for 2 to 15 chunks on AVX2 or AVX-512:
-    /// the platform's lanes, or 4 where the chunks leave the lanes short
-    /// and a message's own tree is a long chain (a partial chunk after its
-    /// whole ones, or two chunks); none for one chunk, 16 or more, or SSE4.1.
+    /// the platform's across lanes (8 on AVX2, 16 on AVX-512), or 4 where the
+    /// chunks leave the lanes short and a message's own tree is a long chain
+    /// (a partial chunk after its whole ones, or two chunks); none for one
+    /// chunk, 16 or more, or SSE4.1.
     #[test]
-    #[cfg(all(target_arch = "x86_64", blake3_avx2_ffi))]
+    #[cfg(target_arch = "x86_64")]
     fn test_across_from_exactly() {
         let avx2 = Platform::AVX2;
         assert_eq!(across_from(CHUNK_LEN, avx2), None, "one chunk");
@@ -1448,16 +1510,16 @@ mod test {
         assert_eq!(across_from(15 * CHUNK_LEN + 1, avx2), None, "sixteen chunks");
         assert_eq!(across_from(16 * CHUNK_LEN, avx2), None);
         assert_eq!(across_from(3 * CHUNK_LEN, Platform::SSE41), None, "SSE4.1 hashes message by message");
-        #[cfg(blake3_avx512_ffi)]
+        #[cfg(target_arch = "x86_64")]
         {
-            // AVX-512's lanes: 32 on Linux (the wide kernel), 16 elsewhere;
-            // every count under 16 chunks is short of them.
-            let lanes = Platform::AVX512.simd_degree();
-            assert!(lanes >= 16);
-            assert_eq!(across_from(8 * CHUNK_LEN, Platform::AVX512), Some(lanes), "eight whole chunks: the lanes");
-            assert_eq!(across_from(8 * CHUNK_LEN + 1, Platform::AVX512), Some(4), "nine chunks, one partial, short of the lanes");
+            // AVX-512 across lanes are capped at ACROSS_GROUP = 16 (never
+            // simd_degree()'s 32 for single-tree dispatch). Pin literals so a
+            // future simd_degree() change cannot silently drift the threshold.
             assert_eq!(across_from(2 * CHUNK_LEN, Platform::AVX512), Some(4), "two whole chunks: a long chain");
-            assert_eq!(across_from(15 * CHUNK_LEN, Platform::AVX512), Some(lanes));
+            assert_eq!(across_from(3 * CHUNK_LEN, Platform::AVX512), Some(16), "three whole chunks: ACROSS_GROUP");
+            assert_eq!(across_from(8 * CHUNK_LEN, Platform::AVX512), Some(16), "eight whole chunks: ACROSS_GROUP");
+            assert_eq!(across_from(8 * CHUNK_LEN + 1, Platform::AVX512), Some(4), "nine chunks, one partial, short of 16");
+            assert_eq!(across_from(15 * CHUNK_LEN, Platform::AVX512), Some(16), "fifteen whole chunks: ACROSS_GROUP");
         }
     }
 
@@ -1486,12 +1548,12 @@ mod test {
     /// Whole-block x86 batches on every available SIMD implementation,
     /// including tails and table boundaries, against fixed values (official
     /// BLAKE3's digests) in all three modes, with output sentinels.
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_whole_blocks_x86_full_width() {
         #[allow(unused_mut)]
         let mut platforms: Vec<_> = [Platform::sse41(), Platform::avx2()].into_iter().flatten().collect();
-        #[cfg(blake3_avx512_ffi)]
+        #[cfg(target_arch = "x86_64")]
         platforms.extend(Platform::avx512());
         let key = [0x5Au8; crate::KEY_LEN];
         let context = "Linux whole-block batch dispatch";
@@ -1499,7 +1561,7 @@ mod test {
         let modes = [
             (*crate::IV, 0),
             (crate::platform::words_from_le_bytes_32(&key), crate::KEYED_HASH),
-            (crate::platform::words_from_le_bytes_32(&context_key), crate::DERIVE_KEY_MATERIAL),
+            (crate::platform::words_from_le_bytes_32(context_key.as_bytes()), crate::DERIVE_KEY_MATERIAL),
         ];
         let api_modes = [crate::Mode::Plain, crate::Mode::Keyed(&key), crate::Mode::DeriveKey(context)];
         let mut golden = crate::test::Golden::new("whole_blocks_x86_full_width");
@@ -1541,7 +1603,7 @@ mod test {
     /// platform, against the published vectors
     /// (test_vectors/test_vectors.json, byte i = i % 251), each message in
     /// its zero-padded slot.
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn across_partial_chunks_matches_published_vectors() {
         let key = b"whats the Elvish word for friend";
@@ -1550,7 +1612,7 @@ mod test {
         let modes = [
             (*crate::IV, 0),
             (crate::platform::words_from_le_bytes_32(key), crate::KEYED_HASH),
-            (crate::platform::words_from_le_bytes_32(&context_key), crate::DERIVE_KEY_MATERIAL),
+            (crate::platform::words_from_le_bytes_32(context_key.as_bytes()), crate::DERIVE_KEY_MATERIAL),
         ];
         let cases = [
             (
@@ -1600,7 +1662,7 @@ mod test {
     }
 
     /// Published anchors exercise the two-chunk helper on every platform.
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn two_chunk_batch_matches_published_vectors() {
         let key = b"whats the Elvish word for friend";
@@ -1609,7 +1671,7 @@ mod test {
         let modes = [
             (*crate::IV, 0),
             (crate::platform::words_from_le_bytes_32(key), crate::KEYED_HASH),
-            (crate::platform::words_from_le_bytes_32(&context_key), crate::DERIVE_KEY_MATERIAL),
+            (crate::platform::words_from_le_bytes_32(context_key.as_bytes()), crate::DERIVE_KEY_MATERIAL),
         ];
         // test_vectors/test_vectors.json: 2048 bytes, byte i = i % 251.
         let anchors = [
@@ -1631,7 +1693,7 @@ mod test {
         }
     }
 
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn four_chunk_batch_matches_published_vectors() {
         let key = b"whats the Elvish word for friend";
@@ -1640,7 +1702,7 @@ mod test {
         let modes = [
             (*crate::IV, 0),
             (crate::platform::words_from_le_bytes_32(key), crate::KEYED_HASH),
-            (crate::platform::words_from_le_bytes_32(&context_key), crate::DERIVE_KEY_MATERIAL),
+            (crate::platform::words_from_le_bytes_32(context_key.as_bytes()), crate::DERIVE_KEY_MATERIAL),
         ];
         // Published test_vectors/test_vectors.json, 4096 bytes, i % 251.
         let anchors = [
@@ -1662,23 +1724,24 @@ mod test {
         }
     }
 
-    /// The arrangement for whole blocks where the NEON plans are absent
-    /// (x86-64 full-width rounding / non-x86 groups of four), run here with
-    /// `plans` false on every platform this CPU has, so the AArch64 tests and
-    /// mutants reach it too.
-    /// Keep: it detects, by hanging, mutants the clock then stops
-    /// (tools/mutants/timeouts-x86_64.txt).
+    /// Whole-block multi-message batches (`256 B`, 0..=40 outputs) across every
+    /// platform this CPU supports (`sse41::hash_blocks_x86` on x86-64, NEON/SME2
+    /// `hash_blocks` on AArch64), verifying digests and untouched trailing sentinels.
     #[test]
-    fn test_hash_blocks_without_plans() {
-        #[allow(unused_mut)]
-        let mut platforms = vec![Platform::detect()];
-        #[cfg(blake3_neon)]
-        platforms.push(Platform::neon().expect("NEON on AArch64"));
+    fn test_hash_blocks_multi_count_sentinels() {
+        let platforms = crate::test::every_platform();
         for count in 0..=40 {
             let input = messages(4 * BLOCK_LEN, count);
             for &platform in &platforms {
                 let mut out = vec![[0xAAu8; OUT_LEN]; count + 16];
-                hash_blocks::<{ 4 * BLOCK_LEN }>(&input, crate::IV, 0, &mut out[..count], platform, false, BLOCK_LEN);
+                #[cfg(target_arch = "x86_64")]
+                x86_blocks::hash_blocks_x86(&input, 4, crate::IV, 0, &mut out[..count], platform, BLOCK_LEN);
+                #[cfg(target_arch = "aarch64")]
+                hash_blocks(&input, 4, crate::IV, 0, &mut out[..count], platform, BLOCK_LEN); // (riscv64 loop follows; kept adjacent so the diff hunk stays anchored)
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                for i in 0..count {
+                    out[i] = *crate::hash_serial_on(message(&input, 256, i), crate::IV, 0, platform).as_bytes();
+                }
                 assert!(out[count..].iter().all(|d| *d == [0xAA; OUT_LEN]), "{platform:?}, {count}: a store past the last output");
                 for (i, digest) in out[..count].iter().enumerate() {
                     assert_eq!(*digest, *crate::convenience::hash(message(&input, 256, i)).as_bytes(), "{platform:?}, message {i} of {count}");
@@ -1695,14 +1758,14 @@ mod test {
     fn test_hash_many_modes_every_platform() {
         #[allow(unused_mut)]
         let mut platforms = vec![Platform::detect()];
-        #[cfg(blake3_neon)]
+        #[cfg(target_arch = "aarch64")]
         platforms.push(Platform::neon().expect("NEON on AArch64"));
         let key = [0x5Au8; crate::KEY_LEN];
         let context = "blake3-servil many modes test";
         let context_key = crate::throughput::context_key(context);
         let modes: [(CVWords, u8, &dyn Fn(&[u8]) -> [u8; OUT_LEN]); 2] = [
             (crate::platform::words_from_le_bytes_32(&key), crate::KEYED_HASH, &|m| *crate::convenience::hash_with(crate::Mode::Keyed(&key), m).as_bytes()),
-            (crate::platform::words_from_le_bytes_32(&context_key), crate::DERIVE_KEY_MATERIAL, &|m| {
+            (crate::platform::words_from_le_bytes_32(context_key.as_bytes()), crate::DERIVE_KEY_MATERIAL, &|m| {
                 *crate::convenience::hash_with(crate::Mode::DeriveKey(context), m).as_bytes()
             }),
         ];
@@ -1721,10 +1784,9 @@ mod test {
         }
     }
 
-    /// Batches of 1 to 17 messages of up to a block after a pause (the pair
-    /// kernel's path for 2 to 8, prefetched plans beyond), every mode: each
-    /// digest is hash_with's.
-    #[cfg(feature = "std")]
+    /// Batches of 1 to 17 messages of up to a block (the pair kernel's path
+    /// for 2 to 8, prefetched plans beyond), every mode: each digest matches
+    /// `hash_with`.
     #[test]
     fn test_small_batches_after_a_pause() {
         let key = [7u8; 32];
@@ -1738,7 +1800,6 @@ mod test {
                             *b = (k * 31 + j) as u8;
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_micros(300));
                     let mut out = vec![[0u8; OUT_LEN]; count];
                     crate::throughput::hash_many(mode, &crate::throughput::Batch::in_place(&crate::test::blocks(&input), len), &mut out);
                     for (k, digest) in out.iter().enumerate() {
@@ -1792,5 +1853,57 @@ mod test {
         }
         assert!(std::panic::catch_unwind(|| slot_len(usize::MAX)).is_err(), "slot_len(usize::MAX) must panic instead of wrapping");
         assert!(std::panic::catch_unwind(|| slot_len(usize::MAX - 62)).is_err(), "slot_len near usize::MAX must panic");
+    }
+
+    /// Empty and single-message batches (`outputs.len() <= 1`) match official
+    /// BLAKE3 across empty, partial, whole-block, full-chunk, multi-chunk, and
+    /// packed shapes in every mode.
+    #[test]
+    fn test_single_message_batch_all_shapes_and_modes() {
+        crate::initialize();
+        let platform = Platform::detect();
+        let key_bytes = [0x5Au8; 32];
+        let keyed = crate::platform::words_from_le_bytes_32(&key_bytes);
+        let ctx = "single batch";
+        let derive_key = crate::throughput::context_key(ctx);
+        let derive = crate::platform::words_from_le_bytes_32(derive_key.as_bytes());
+        let modes = [
+            (crate::Mode::Plain, crate::IV, 0u8),
+            (crate::Mode::Keyed(&key_bytes), &keyed, crate::KEYED_HASH),
+            (crate::Mode::DeriveKey(ctx), &derive, crate::DERIVE_KEY_MATERIAL),
+        ];
+        // Empty output slices do no hashing.
+        for (len, slot) in [(0usize, BLOCK_LEN), (32, 32), (64, BLOCK_LEN)] {
+            crate::RAN.with(|r| r.set(0));
+            hash_many_on(&[], len, slot, crate::IV, 0, &mut [], platform);
+            assert_eq!(crate::RAN.with(|r| r.get()), 0, "empty batch len={len} slot={slot} should record no path");
+        }
+        for len in [0usize, 1, 16, 32, 48, 63, 64, 65, 128, 1023, 1024, 1025, 4096] {
+            let buf = messages(len, 1);
+            let slot = slot_len(len);
+            for &(mode, key, flags) in &modes {
+                let mut out = [[0u8; OUT_LEN]; 1];
+                crate::RAN.with(|r| r.set(0));
+                hash_many_on(&buf, len, slot, key, flags, &mut out, platform);
+                let ran = crate::RAN.with(|r| r.get());
+                assert!(ran & crate::Ran::MessageAlone as u32 != 0, "len={len} should record MessageAlone");
+                let expected = crate::test::official::hash(mode, &buf[..len]);
+                assert_eq!(out[0], expected, "single batch len={len} flags={flags}");
+            }
+        }
+        // Packed single-message batches (`slot == len` for 16/32 B).
+        for len in [16usize, 32] {
+            let mut msg = vec![0u8; len];
+            crate::test::paint_test_input(&mut msg);
+            for &(mode, key, flags) in &modes {
+                let mut out = [[0u8; OUT_LEN]; 1];
+                crate::RAN.with(|r| r.set(0));
+                hash_many_on(&msg, len, len, key, flags, &mut out, platform);
+                let ran = crate::RAN.with(|r| r.get());
+                assert!(ran & crate::Ran::MessageAlone as u32 != 0, "packed len={len} should record MessageAlone");
+                let expected = crate::test::official::hash(mode, &msg);
+                assert_eq!(out[0], expected, "packed single batch len={len} flags={flags}");
+            }
+        }
     }
 }

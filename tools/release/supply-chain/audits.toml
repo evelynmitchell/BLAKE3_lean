@@ -22,11 +22,53 @@ criteria = "agent-safe-to-run"
 delta = "0.7.6 -> 0.7.8"
 notes = "Fixes ZST double-free in extend via mem::forget, adds safe spare_capacity_mut, 16-bit LenUint, and lifetime annotations."
 
+[[audits.assoc]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-run"
+version = "0.1.3"
+notes = "Full line-by-line review of src/{lib.rs,vec/mod.rs,vec/entry.rs,vec/ext.rs} (zero unsafe, no build.rs, no OS/FS/network). Pure safe Vec<(K, V)> associative-map extension traits and Entry API."
+
+[[audits.binary-merge]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-run"
+version = "0.1.2"
+notes = "Full line-by-line review of src/lib.rs (125 lines, zero unsafe, no build.rs, no OS/FS/network). Pure safe sorted-slice binary/tape merge trait."
+
+[[audits.constant_time_eq]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.4.2"
+notes = "Full line-by-line review of src/{lib,classic,generic,sse2,neon,dit}.rs (no build.rs, deny(clippy::undocumented_unsafe_blocks)). All unaligned/SIMD loads assert exact slice lengths, inline asm uses pure/nomem/nostack/preserves_flags behind matching target_feature guards, and aarch64 DIT uses RAII restoration with valid AtomicU8 discriminant caching."
+
+[[audits.find-msvc-tools]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-run"
+version = "0.1.16"
+notes = "Full line-by-line review of Cargo.toml (build = false, zero dependencies) and all 11 src/*.rs files (2,956 LOC) with independent cross-family adversarial review (claude-fable-5.2). Fixes the 0.1.11 null empty BSTR UB (src/com.rs) and COM IEnumSetupInstances::Next infinite loop (src/setup_config.rs, src/vs_instances.rs; cc-rs#2119). Zero memory unsafety, UB, or security vulnerabilities. Non-blocking caveat noted: legacy HKLM RegEnumKeyExW iterator in src/registry.rs can spin up to 2^32 calls if a key vanishes mid-enumeration in find_old_msbuild."
+
+[[audits.funty]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-run"
+version = "2.0.0"
+notes = "Full review of src/lib.rs (no_std, zero unsafe, no build.rs, no OS/FS/network). Pure safe fundamental numeric trait hierarchy."
+
+[[audits.log]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "0.4.29 -> 0.4.35"
+notes = "Shipped-code delta review off Mozilla 0.4.29 safe-to-deploy: adds alloc feature for Box<dyn Log>/set_boxed_logger, Key::from_str_static/to_static_str via value-comparing MaybeStaticStr, Display-based ToValue for std::net address types, and typo fixes; zero new unsafe."
+
 [[audits.proc-macro2]]
 who = "Devon Jonte <devonjonte@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
 delta = "1.0.106 -> 1.0.107"
 notes = "MSRV 1.68->1.71, is_some_and cleanup, removes redundant else after panic, docs/CI updates."
+
+[[audits.radium]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-run"
+version = "0.7.0"
+notes = "Full review of build.rs and src/{lib,macros,types}.rs (no_std, zero unsafe, no OS/FS/network). build.rs reads only TARGET and CARGO_CFG_TARGET_ARCH to emit radium_atomic_* cfgs; library provides safe Cell/Atomic* trait wrappers."
 
 [[audits.rand]]
 who = "Devon Jonte <devonjonte@users.noreply.github.com>"
@@ -34,8 +76,62 @@ criteria = "agent-safe-to-run"
 delta = "0.8.6 -> 0.8.8"
 notes = "Fixes UniformChar deserialization soundness by validating sampler.max() <= char::MAX - CHAR_SURROGATE_LEN plus tests."
 
+[[audits.ref-cast]]
+who = "Devon Jonte (AI coding agent)"
+criteria = "agent-safe-to-run"
+version = "1.0.27"
+notes = "Line-by-line review of build.rs (48 lines: writes OUT_DIR/private.rs and checks $RUSTC --version for cfg flags, no network or external writes) and all 5 src/*.rs files (#![no_std] RefCast/RefCastCustom/Layout/Trivial). Trivial is implemented only for (), PhantomData, and PhantomPinned; RefCast checks size and alignment in debug builds."
+
+[[audits.ref-cast-impl]]
+who = "Devon Jonte (AI coding agent)"
+criteria = "agent-safe-to-run"
+version = "1.0.27"
+notes = "Line-by-line review of src/lib.rs (555 lines, no build script, no network/FS/env besides CARGO_PKG_VERSION_PATCH). Derive macros enforce #[repr(transparent)] or #[repr(C)], reject aligned/enum/union/unit/multi-field structs, type-check Trivial bounds on #[trivial] fields, and guard #[ref_cast_custom] casts with RefCastOkay lifetime checks and crate-private CurrentCrate tokens."
+
 [[audits.rustversion]]
 who = "Devon Jonte <devonjonte@users.noreply.github.com>"
 criteria = "agent-safe-to-run"
 delta = "1.0.22 -> 1.0.23"
 notes = "Sets RUSTVERSION=1 when running rustc --version in build.rs plus docs/CI updates."
+
+[[audits.smallvec]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "1.15.2 -> 1.16.5"
+notes = "Shipped-code delta review off Mozilla 1.15.2 safe-to-deploy: adds PhantomData<A::Item> fixing #[may_dangle] dropck soundness for zero-len inline arrays, makes try_grow(new_cap < len) a no-op, splits push spilled/inline paths, and rewrites retain with a Miri-sound PanicGuard (advances read before drop_in_place, non-overlapping copy with read > write)."
+
+[[audits.syn]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-run"
+delta = "2.0.98 -> 2.0.119"
+notes = "Shipped-code delta review of Cargo.toml and all 49 changed src/**/*.rs files (4,872 diff lines) off Google/Mozilla 2.0.98 safe-to-run plus independent adversarial check (GPT Astra): build = false, no_std/alloc/core import migration, ptr::eq and add(1)/sub(1) cursor cleanups in src/buffer.rs, fallible literal parsers returning Lit::Verbatim, Rust grammar updates ([const] trait bounds, builtin# types, attributed expr grouping, rejecting negative inherent impls), Punctuated::index checked_add underflow fix, and fold/visit_token_stream. Zero UB, zero host FS/network/env/process calls in shipped paths. Non-blocking note: #[cfg(fuzzing)] #[doc(hidden)] Lit::from_str_for_fuzzing pairs a dummy Literal::u8_unsuffixed(0) token (unreachable under ordinary Cargo builds)."
+
+[[audits.tracing]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "0.1.41 -> 0.1.44"
+notes = "Shipped-code delta review off Mozilla 0.1.41 safe-to-deploy: adds record_all!/valueset_all!, fixes STATIC_MAX_LEVEL fallthrough from unset release_max_level_* to max_level_*, no_std cleanup (removing src/stdlib.rs), and FieldName stripping ASCII 'r#' with sound from_utf8_unchecked (ASCII r/# cannot split multi-byte UTF-8 and assert!(write == N))."
+
+[[audits.unicode-ident]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-run"
+version = "1.0.24"
+notes = "Full review of src/lib.rs (no_std, no build.rs) and static table bounds verification on src/tables.rs: CHUNK=64, LEAF.len()=7808, max(TRIE_START)=max(TRIE_CONTINUE)=242, giving max get_unchecked offset 242*32+63=7807 < 7808."
+
+[[audits.windows-implement]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-run"
+version = "0.100.0"
+notes = "Full line-by-line review of Cargo.toml and src/{lib,gen}.rs (1,026 LOC): build = false, pure proc-macro transforming #[implement(...)] structs into COM vtable/QueryInterface tokens; zero unsafe executed at compile time, zero host FS/network/env/process calls in shipped macro paths."
+
+[[audits.windows-interface]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-run"
+version = "0.100.0"
+notes = "Full line-by-line review of Cargo.toml and src/{lib,guid,generation}.rs (774 LOC): build = false, pure proc-macro transforming #[interface('guid')] traits into COM struct/vtable tokens; zero unsafe executed at compile time, zero host FS/network/env/process calls in shipped macro paths."
+
+[[audits.windows-link]]
+who = "Devon Jonte (AI coding agent)"
+criteria = "agent-safe-to-run"
+version = "0.100.0"
+notes = "Line-by-line review of Cargo.toml and src/lib.rs (63 lines, Edition 2024, #![no_std], no build script, zero dependencies, no binary artifacts). Single declarative macro_rules! link! expanding to unsafe extern declarations and matching function-pointer type aliases."

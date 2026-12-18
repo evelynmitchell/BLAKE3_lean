@@ -16,18 +16,9 @@
 
 use super::park_sync::{AtomicU64, OnceLock, Ordering, fence, thread};
 
+use super::aligned::Aligned128 as Line;
+
 const OWED_COUNT_MASK: u64 = u32::MAX as u64;
-
-/// Any value on a cache line of its own.
-#[repr(align(128))]
-pub(crate) struct Line<T>(pub(crate) T);
-
-impl<T> std::ops::Deref for Line<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
 
 pub(crate) struct Park {
     /// Workers parked: bit w of word w / 64 for worker w. A worker sets its
@@ -89,7 +80,7 @@ impl Park {
 
     /// Worker `me`'s word and its bit in it.
     fn place(&self, me: usize) -> (&AtomicU64, u64) {
-        (&self.parked[me / 64], 1u64.wrapping_shl(u32::from(me.to_le_bytes()[0])))
+        (&self.parked[me / 64], 1u64.wrapping_shl(u32::try_from(me).expect("worker index fits in u32")))
     }
 
     /// How many workers are parked.
@@ -100,7 +91,6 @@ impl Park {
     /// Wake one parked worker, if any: whether one was. With none parked,
     /// one load a word.
     pub(crate) fn wake_one(&self) -> bool {
-        // The waker's own place first, where the workers have places.
         // The waker's own place first, then the places beside it (its
         // socket's), where the workers have places.
         if let Some((places, beside, here)) = self.near.get() {
@@ -130,6 +120,25 @@ impl Park {
             }
         }
         woken
+    }
+
+    /// Best-effort speculative wake: if the workers have places (Linux
+    /// multi-L3 topologies, where `assign` installs at least two places) and
+    /// every worker in the caller's own place is currently parked, wake one
+    /// worker of that place. Concurrent local publishers can each observe all
+    /// local bits set and wake an extra local worker; progress never depends on
+    /// this check because the existing progress wake remains unconditional.
+    pub(crate) fn wake_if_place_asleep(&self) -> bool {
+        let Some((places, _, here)) = self.near.get() else {
+            return false;
+        };
+        let Some(mine) = places.get(here()) else {
+            return false;
+        };
+        if self.parked.iter().zip(mine.iter()).any(|(word, &mask)| mask != 0 && (word.load(Ordering::SeqCst) & mask) != mask) {
+            return false;
+        }
+        self.wake_one_of(Some(mine))
     }
 
     /// Wake one parked worker of the waker's own place, if any (any
@@ -166,16 +175,16 @@ impl Park {
         false
     }
 
-    /// Wake workers for `wanted` pieces of new work, given `workers`
-    /// workers in all: up to `fanout` now, the rest owed, which the woken
+    /// Wake workers for `wanted` pieces of new work, using this `Park`'s
+    /// total worker count: up to `fanout` now, the rest owed, which the woken
     /// workers pay, `fanout` each, before they work. How many it woke. A
     /// publisher's read of `parked` follows its publication (a SeqCst store
     /// or a fence), as a parking worker's re-check follows its bit: one of
     /// the two sees the other.
-    pub(crate) fn wake_for(&self, wanted: usize, workers: usize) -> usize {
+    pub(crate) fn wake_for(&self, wanted: usize) -> usize {
         let parked = self.parked_count();
         // Nobody parked, or enough awake: nothing to wake.
-        let (now, later) = split(wanted.saturating_sub(workers - parked).min(parked), self.fanout);
+        let (now, later) = split(wanted.saturating_sub(self.handles.len() - parked).min(parked), self.fanout);
         if later > 0 {
             let add = later.min(u32::MAX as usize) as u64;
             loop {
@@ -335,6 +344,77 @@ pub(crate) mod test {
         HERE.with(|h| h.set(0));
     }
 
+    /// `wake_if_place_asleep` wakes one local worker only when places are set
+    /// and every worker of the caller's place is parked; once one local worker
+    /// is awake (or without places, or for an empty/unlisted place), it wakes
+    /// nobody. Covers multi-word (>64 worker) place masks in both directions
+    /// (word-0 awake vs word-1 awake, and a word-1-only place).
+    #[test]
+    #[cfg(not(shuttle))]
+    fn wake_if_place_asleep_wakes_only_when_own_place_is_all_parked() {
+        let parked_in = |park: &Park, n: usize| (0..n).filter(|&w| (park.parked[w / 64].load(Ordering::SeqCst) >> (w % 64)) & 1 == 1).collect::<Vec<_>>();
+        // Without places, wakes nobody even when all workers are parked.
+        let no_places = park_with(3, 4, &[0, 1, 2]);
+        assert!(!no_places.wake_if_place_asleep());
+        assert_eq!(no_places.parked_count(), 3);
+
+        // Two places + an empty place: place 0 = {0, 1} (worker 0 awake,
+        // worker 1 parked), place 1 = {2, 3} (both parked), place 2 = {}.
+        let park = park_with(4, 4, &[1, 2, 3]);
+        let places: Box<[Box<[u64]>]> = [0b0011u64, 0b1100, 0].iter().map(|&w| vec![w].into_boxed_slice()).collect();
+        let beside: Box<[Box<[u64]>]> = [0b1111u64, 0b1111, 0].iter().map(|&w| vec![w].into_boxed_slice()).collect();
+        park.set_places(places, beside, || HERE.with(|h| h.get()));
+
+        // Place 0 already has worker 0 awake: worker 1 stays parked.
+        HERE.with(|h| h.set(0));
+        assert!(!park.wake_if_place_asleep());
+        assert_eq!(parked_in(&park, 4), [1, 2, 3]);
+
+        // Place 1 has both workers parked: wakes exactly one (worker 2);
+        // a second call sees worker 2 awake and leaves worker 3 parked.
+        HERE.with(|h| h.set(1));
+        assert!(park.wake_if_place_asleep());
+        assert_eq!(parked_in(&park, 4), [1, 3]);
+        assert!(!park.wake_if_place_asleep());
+        assert_eq!(parked_in(&park, 4), [1, 3]);
+
+        // Empty place (2) and unlisted place (9) wake nobody.
+        HERE.with(|h| h.set(2));
+        assert!(!park.wake_if_place_asleep());
+        HERE.with(|h| h.set(9));
+        assert!(!park.wake_if_place_asleep());
+        assert_eq!(parked_in(&park, 4), [1, 3]);
+
+        // Multi-word (>64 workers) with three places:
+        //   place 0 = {0, 65} (both parked -> wakes 0, then word-0 awake suppresses 65)
+        //   place 1 = {1, 66} (worker 1 parked, worker 66 awake -> word-1 awake suppresses 1)
+        //   place 2 = {67}    (word-1 only, parked -> wakes 67)
+        let big = park_with(70, 4, &[0, 1, 65, 67]);
+        let big_places: Box<[Box<[u64]>]> =
+            [vec![1u64 << 0, 1u64 << 1], vec![1u64 << 1, 1u64 << 2], vec![0u64, 1u64 << 3]].into_iter().map(Vec::into_boxed_slice).collect();
+        let big_beside = big_places.clone();
+        big.set_places(big_places, big_beside, || HERE.with(|h| h.get()));
+
+        // Place 1: word-0 worker 1 is parked, but word-1 worker 66 is awake -> no wake.
+        HERE.with(|h| h.set(1));
+        assert!(!big.wake_if_place_asleep());
+        assert_eq!(parked_in(&big, 70), [0, 1, 65, 67]);
+
+        // Place 2: word-0 mask is zero, word-1 worker 67 is parked -> wakes 67.
+        HERE.with(|h| h.set(2));
+        assert!(big.wake_if_place_asleep());
+        assert_eq!(parked_in(&big, 70), [0, 1, 65]);
+        assert!(!big.wake_if_place_asleep());
+
+        // Place 0: both words parked -> wakes 0; word-0 awake then suppresses 65.
+        HERE.with(|h| h.set(0));
+        assert!(big.wake_if_place_asleep());
+        assert_eq!(parked_in(&big, 70), [1, 65]);
+        assert!(!big.wake_if_place_asleep());
+        assert_eq!(parked_in(&big, 70), [1, 65]);
+        HERE.with(|h| h.set(0));
+    }
+
     /// (Outside the Shuttle build, where park.rs is compiled again under
     /// Shuttle's threads and this thread has no handle to register.)
     /// The wakes a publisher makes and owes, exactly (BLAKE3 #219): of the
@@ -347,11 +427,11 @@ pub(crate) mod test {
     fn wakes_made_and_owed_exactly() {
         let all: Vec<usize> = (0..12).collect();
         let park = park_with(12, 4, &all);
-        assert_eq!(park.wake_for(1, 12), 1, "one wanted, twelve parked: one wake");
+        assert_eq!(park.wake_for(1), 1, "one wanted, twelve parked: one wake");
         assert_eq!((park.parked_count(), park.owed_count()), (11, 0));
         // Ten wanted, one worker awake already: nine to wake, four now
         // and five owed.
-        assert_eq!(park.wake_for(10, 12), 4);
+        assert_eq!(park.wake_for(10), 4);
         assert_eq!((park.parked_count(), park.owed_count()), (7, 5));
         // A woken worker pays four of the five, then another the last.
         assert_eq!(park.pay_owed(), 4);
@@ -360,10 +440,10 @@ pub(crate) mod test {
         assert_eq!((park.parked_count(), park.owed_count()), (2, 0));
         assert_eq!(park.pay_owed(), 0, "nothing owed: nothing paid");
         // Five wanted with ten awake: they cover it.
-        assert_eq!(park.wake_for(5, 12), 0);
+        assert_eq!(park.wake_for(5), 0);
         assert_eq!((park.parked_count(), park.owed_count()), (2, 0));
         // A hundred wanted, two parked: those two, nothing owed.
-        assert_eq!(park.wake_for(100, 12), 2);
+        assert_eq!(park.wake_for(100), 2);
         assert_eq!((park.parked_count(), park.owed_count()), (0, 0));
         // Owed wakes with no one parked are dropped, preserving generation.
         let before_gen = park.owed.load(Ordering::SeqCst) >> 32;
@@ -375,19 +455,19 @@ pub(crate) mod test {
         // carrying an older generation with the same numeric count cannot ABA-clear it.
         let park = park_with(8, 2, &[0, 1, 2, 3, 4, 5, 6, 7]);
         let gen0 = park.owed.load(Ordering::SeqCst) >> 32;
-        assert_eq!(park.wake_for(5, 8), 2);
+        assert_eq!(park.wake_for(5), 2);
         assert_eq!(park.owed_count(), 3);
         let gen1 = park.owed.load(Ordering::SeqCst) >> 32;
         assert_eq!(gen1, gen0.wrapping_add(1));
         // A second publisher addition on the same Park bumps gen1 -> gen2
         // (proving high-32 generation bits are read with `>> 32`, not `<< 32`).
-        assert_eq!(park.wake_for(8, 8), 2);
+        assert_eq!(park.wake_for(8), 2);
         assert_eq!(park.owed_count(), 7);
         let gen2 = park.owed.load(Ordering::SeqCst) >> 32;
         assert_eq!(gen2, gen1.wrapping_add(1));
         // Exactly the fan-out wanted of as many parked: all now, none owed.
         let park = park_with(4, 4, &[0, 1, 2, 3]);
-        assert_eq!(park.wake_for(4, 4), 4);
+        assert_eq!(park.wake_for(4), 4);
         assert_eq!((park.parked_count(), park.owed_count()), (0, 0));
     }
 

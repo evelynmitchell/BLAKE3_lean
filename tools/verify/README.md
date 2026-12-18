@@ -6,7 +6,7 @@ input, key, counter, and flags value under its harness's contract.
 
 Commands:
 
-    python3 tools/verify/prove_hybrid.py [KERNEL...]   # c/blake3_neon_hybrid_aarch64.S: c1, k1-k10, p2-p9, q1-q9, l2-l9, kn, pn, x1, x4, x8 (723 cases, about 15 minutes on 4 CPUs)
+    python3 tools/verify/prove_hybrid.py [KERNEL...]   # c/blake3_neon_hybrid_aarch64.S: c1, c1u, k1-k10, p2-p9, q2-q9, l2-l9, kn, pn, x1, x4, x8 (739 cases)
     python3 tools/verify/prove_sme2.py [KERNEL...]     # c/blake3_sme2_aarch64.S: chunks, chunks_at, messages (one group at every length and stored count), parents, xof, and the chunk and parent kernels at every group count (277 cases, minutes); c/blake3_sme2_hybrid_aarch64.S: chunks_x2 (2 cases, 2 min)
     python3 tools/verify/prove_sme2.py xof_every messages_every x2_every  # the other kernels at every group count (x2_every about 12 minutes)
     python3 tools/verify/lean/emit.py                   # the definition, from the Lean specification, and the tree algorithms' proofs (Algorithms.lean) (needs Lean)
@@ -21,14 +21,17 @@ Commands:
     python3 tools/verify/prove_x86.py [CASE...]         # the x86-64 kernels: compressions, hash_many at fixed counts, xof_many, the chunk root, the partial pass and the wide kernels (390 cases; --representative: 203 of them)
     python3 tools/contracts.py                          # each proof's contract, clause by clause, beside the wrapper check that enforces it and the test that sees it fail
     python3 tools/verify/prove_x86_loop.py              # hash_many at every input count, by induction (51 cases)
-    python3 tools/verify/prove_counter_aarch64.py       # the SME2 and NEON counter kernels: 0 to 3 groups, one group at every counter word, and every group count at every counter word by induction (about 8 minutes on 4 CPUs)
-    python3 tools/verify/prove_counter_x86.py           # the AVX-512 and AVX2 counter kernels, likewise (about 11 minutes on 4 CPUs)
-    python3 tools/verify/prove_packed_aarch64.py        # the SME2 and NEON packed kernels (16, 32, 48 bytes): 0 to 2 groups, and every group count by induction (about 7 minutes)
-    python3 tools/verify/prove_packed_x86.py            # the AVX-512 and AVX2 packed kernels, likewise (about 8 minutes)
-    python3 tools/verify/prove_output.py                # 16 independent CV/root outputs; four fault controls
+    python3 tools/verify/prove_output.py                # 16 independent AVX-512 CV/root outputs; four fault controls
     python3 tools/verify/prove_output8.py               # 8 independent AVX2 CV/root outputs; four fault controls
+    python3 tools/verify/prove_output_aarch64.py        # independent NEON (8+3) & SME2 (16-lane) CV/root outputs + induction (23 cases)
+    python3 tools/verify/prove_packed_x86.py            # direct-load Packed, counter-tweak, xof0, and AVX2 xof_many kernels on AVX2/AVX-512 at 0 to 2 groups, and the plain Packed kernels at every group count by induction (257 cases)
+    python3 tools/verify/prove_packed_aarch64.py        # direct-load Packed, counter-tweak, and xof0 kernels on NEON/SME2 at 0 to 2 groups, and the plain Packed kernels at every group count by induction (178 cases)
+    python3 tools/verify/prove_riscv.py                 # RISC-V scalar (c/blake3_scalar_riscv64.S) and RVV 1.0 Zve32x/Zvkb (c/blake3_rvv_riscv64.S) kernels
+    python3 tools/verify/cross_check_riscv.py           # RISC-V scalar and RVV symbolic models against QEMU (qemu-riscv64)
+    python3 tools/verify/prove_thumb.py                 # Arm Cortex-M Thumb-2 scalar (c/blake3_scalar_thumbv8m.S) and Helium MVE (c/blake3_mve_thumbv8m.S) kernels
+    python3 tools/verify/cross_check_thumb.py           # Thumb-2 and Helium MVE symbolic models against QEMU Cortex-M33 & Cortex-M55
     python3 tools/verify/cross_check_x86.py             # the x86-64 model against the CPU (needs an x86-64 CPU; AVX-512 forms need one with AVX-512)
-    sh tools/verify/long-proofs.sh [COMMIT]             # the proofs, the Arm CPU cross-check and the controls together (Isla and the x86 CPU check apart); posts the commit's "long proofs" status, from an earlier run when the proofs' inputs (c/, c2sp/, tools/verify/, the checked NEON, SME2-hybrid and x86 generators, and the executing driver's contents) are the same
+    sh tools/verify/long-proofs.sh [COMMIT]             # all proof drivers above, the Arm CPU cross-check and the controls together (Isla and the x86 CPU check apart); posts the commit's "long proofs" status, from an earlier run when the proofs' inputs (c/, c2sp/, tools/verify/, the checked generators, and the executing driver's contents) are the same
 
 Logs are retained in `tmp/long-proofs/COMMIT-INPUTS/`. Distinct drivers can
 check the same target commit without overwriting each other's evidence;
@@ -140,8 +143,8 @@ inputs, pointers are (region, offset) pairs. The run checks:
 - **The instruction models** (`aarch64.py`, `vector.py`, `sme.py`), each
   a few lines following the Arm architecture reference manual.
   `cross_check.py` and `cross_check_sme.py` run every register form the
-  kernels use (83 NEON and integer, 73 streaming, ZA moves, slice loads
-  and stores, and predicates among them), with their own immediates, on
+  kernels use (NEON, integer, and streaming SME2 forms — including ZA
+  moves, slice loads and stores, and predicates), with their own immediates, on
   the CPU and in the model over random states. The SME2 check found one
   model error: a four-register ZA move rounds its slice base down to a
   multiple of four (the kernels use aligned bases, so no proof was

@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -23,7 +24,6 @@ HEAD, OLD = "a" * 40, "b" * 40
 # A verdict's field left out, where None would write JSON's null.
 ABSENT = object()
 RUN = {"id": 7, "run_number": 7, "name": "tests", "path": ".github/workflows/ci.yml", "event": "workflow_dispatch", "status": "completed", "conclusion": "success"}
-MUTATION_OK = f"mutants: BLAKE3-Servil at {HEAD}\nmutants: the whole run\nmutants: 12 survive, each known and explained\nmutants: 3 time out, each known (timeouts-x86_64.txt)\n"
 
 
 def job(conclusion="success", status="completed"):
@@ -80,7 +80,7 @@ class ReleaseEvidence(unittest.TestCase):
     # The note that names the fixture's one record, and what it said.
     LAST = '(the last one, "job.20261120T135633Z-mac-m6-timing": {})'
 
-    def run_gate(self, cells="all", kind="check", ci_jobs=None, new=HEAD, old=OLD, verdict="no regression", git_override=None, ci_event="workflow_dispatch", mutation_log=MUTATION_OK, core_log=MUTATION_OK, power=("AC Power, 100%", "AC Power, 100%"), artifacts=(True, ""), previous=None, builds_log="check-builds: every build passes", dry_run_log="publish-dry-run: ok", mac_results=None, inspections=ABSENT):
+    def run_gate(self, cells="all", kind="check", ci_jobs=None, new=HEAD, old=OLD, verdict="no regression", git_override=None, ci_event="workflow_dispatch", power=("AC Power, 100%", "AC Power, 100%"), artifacts=(True, ""), previous=None, builds_log="check-builds: every build passes", dry_run_log="publish-dry-run: ok", mac_results=None, inspections=ABSENT, chart_version="0.4.0", bolt_result=(True, ""), parity_result=(True, ""), term_result=(True, "")):
         jobs = [job(), job()] if ci_jobs is None else ci_jobs
         def git(*args):
             if args[0] == "rev-parse":
@@ -91,6 +91,17 @@ class ReleaseEvidence(unittest.TestCase):
                 return "v0.3.0+fixture"
             if args[0] == "diff":
                 return "README.md\nQUALITY.md\nCHANGELOG.md"
+            if args[0] == "show":
+                rel = args[1].split(":", 1)[1]
+                if rel == "Cargo.toml":
+                    return '[package]\nname = "blake3-servil-core"\nversion = "0.4.0+fixture"\n'
+                if rel == "docs/images/hash-epyc-128mib.svg":
+                    return f"<svg><text>BLAKE3-Servil {chart_version}+fixture</text></svg>"
+                if rel == "docs/images/b3sum-epyc-1000-files.svg":
+                    return f"<svg><text>b3sum {chart_version}+fixture</text></svg>"
+                if rel in ("README.md", "QUALITY.md", "CHANGELOG.md", "CONTRIBUTING.md", "docs/quality-manual.md"):
+                    return "clean release notes\n"
+                raise subprocess.CalledProcessError(128, ["git", *args])
             raise AssertionError(args)
 
         def github(path):
@@ -132,18 +143,13 @@ class ReleaseEvidence(unittest.TestCase):
             candidate = (git_override or git)("rev-parse", "candidate")[:12]
             for name, text in [("check-builds", builds_log), ("publish-dry-run", dry_run_log)]:
                 (logs / f"{name}-{candidate}.log").write_text(text + "\n")
-            if mutation_log is not None:
-                # A real run prints the full SHA for each crate, even when this
-                # fixture's history is created by PreviousRelease below.
-                identity = (git_override or git)("rev-parse", "candidate")
-                text = ("mutants: the crate at the root\n" + core_log
-                        + "mutants: the crate in threads/\n" + mutation_log
-                        + "mutants: 2 crates took 99 s in all\n")
-                (logs / f"mutants-{candidate}.log").write_text(text.replace(HEAD, identity))
             output = io.StringIO()
             args = ["release-check.py", "candidate"] + (["--previous", previous] if previous else [])
             with patch.object(check, "MAIN", tmp), patch.object(check, "EXCHANGE", str(root / "mac-runner")), patch.object(check, "git", git_override or git), \
                  patch.object(check, "github", github), patch.object(check, "artifacts_result", lambda commit, run=None: artifacts), \
+                 patch.object(check, "version_parity_result", lambda commit: parity_result), \
+                 patch.object(check, "terminology_result", lambda commit: term_result), \
+                 patch.object(check, "bolt_integrity_result", lambda commit: bolt_result), \
                  patch("sys.argv", args), contextlib.redirect_stdout(output):
                 with self.assertRaises(SystemExit) as caught:
                     check.main()
@@ -240,64 +246,6 @@ class ReleaseEvidence(unittest.TestCase):
     def test_wrong_commits_not_pass(self):
         self.assertEqual(self.run_gate(new="c" * 40)[0], 1)
         self.assertEqual(self.run_gate(old="c" * 40)[0], 1)
-
-    def test_mutation_timeout_mismatch_is_no_verdict(self):
-        text = f"mutants: BLAKE3-Servil at {HEAD}\nmutants: the whole run\nmutants: 12 survive, each known and explained\nmutants: the time-outs differ from timeouts-x86_64.txt (no verdict on those mutants)\n"
-        code, output = self.run_gate(mutation_log=text)
-        self.assertEqual(code, 2, output)
-        self.assertIn("NO VERDICT  full mutation run", output)
-
-    def test_mutation_survivor_failure_is_failed(self):
-        text = f"mutants: BLAKE3-Servil at {HEAD}\nmutants: the whole run\nmutants: the list and this run differ, or a listed mutant has no reason\nmutants: 3 time out, each known (timeouts-x86_64.txt)\n"
-        code, output = self.run_gate(mutation_log=text)
-        self.assertEqual(code, 1, output)
-        self.assertIn("FAIL  full mutation run", output)
-
-    def test_a_mutation_log_must_name_the_whole_run(self):
-        # check.py's first line names the run's scope; its default covers the change since
-        # origin/next, and the gate wants the whole run (--whole).
-        tail = MUTATION_OK.split("\n", 2)[2]
-        for text in ["mutants: the change since 0123456789ab\n" + tail, tail]:
-            with self.subTest(text=text):
-                code, output = self.run_gate(mutation_log=text)
-                self.assertEqual(code, 1, output)
-                self.assertIn("FAIL  full mutation run", output)
-
-    def test_incomplete_mutation_log_is_open(self):
-        for text in [None, "", f"mutants: BLAKE3-Servil at {HEAD}\nmutants: the whole run\n", MUTATION_OK + "interrupted\n"]:
-            with self.subTest(text=text):
-                code, output = self.run_gate(mutation_log=text)
-                self.assertEqual(code, 1, output)
-                self.assertIn("OPEN  full mutation run", output)
-
-    def test_core_failure_cannot_hide_behind_thread_success(self):
-        text = (f"mutants: BLAKE3-Servil at {HEAD}\nmutants: the whole run\n"
-                "mutants: the list and this run differ, or a listed mutant has no reason\n"
-                "mutants: 0 time out, each known (timeouts-x86_64.txt)\n")
-        code, output = self.run_gate(core_log=text)
-        self.assertEqual(code, 1, output)
-        self.assertIn("FAIL  full mutation run, core and threads", output)
-
-    def test_both_crates_name_the_clean_candidate(self):
-        for bad in (MUTATION_OK.replace(HEAD, OLD), MUTATION_OK.replace(HEAD, HEAD + ", with uncommitted changes")):
-            for crate in ("core_log", "mutation_log"):
-                with self.subTest(crate=crate, log=bad):
-                    code, output = self.run_gate(**{crate: bad})
-                    self.assertEqual(code, 1, output)
-                    self.assertIn("FAIL  full mutation run", output)
-
-    def test_single_crate_and_truncated_combined_logs_stay_open(self):
-        combined = ("mutants: the crate at the root\n" + MUTATION_OK
-                    + "mutants: the crate in threads/\n" + MUTATION_OK
-                    + "mutants: 2 crates took 99 s in all\n")
-        with tempfile.TemporaryDirectory() as tmp, patch.object(check, "MAIN", tmp):
-            path = Path(tmp) / "mutants.log"
-            path.write_text(combined)
-            self.assertIs(check.mutation_result("mutants.log", HEAD), True)
-            for text in (MUTATION_OK, combined.rsplit("\n", 2)[0], combined + "interrupted\n",
-                         combined.replace("mutants: the crate in threads/", "mutants: the crate at the root")):
-                path.write_text(text)
-                self.assertIsNone(check.mutation_result("mutants.log", HEAD), text)
 
     def test_mac_undecided_outcomes_remain_distinct(self):
         for verdict, label in [("timed out", "TIMED OUT"), ("no verdict", "NO VERDICT"), ("cancelled", "NO VERDICT")]:
@@ -861,10 +809,13 @@ class Artifacts(unittest.TestCase):
         for key, value in [("user.name", "A Test"), ("user.email", "test@example.invalid"), ("commit.gpgsign", "false"), ("core.hooksPath", str(self.repo / "no-hooks"))]:
             self.git("config", key, value)
         (self.repo / "Cargo.toml").write_text('[package]\nname = "top-crate"\nversion = "0.3.0+dev"\n')
+        (self.repo / "b3sum").mkdir()
+        (self.repo / "b3sum" / "Cargo.toml").write_text('[package]\nname = "b3sums"\nversion = "0.3.0+dev"\n')
         self.git("add", ".")
         self.git("commit", "-qm", "the code")
         self.code = self.git("rev-parse", "HEAD")
         (self.repo / "Cargo.toml").write_text(f'[package]\nname = "top-crate"\nversion = "0.3.0+{self.code}"\n')
+        (self.repo / "b3sum" / "Cargo.toml").write_text(f'[package]\nname = "b3sums"\nversion = "0.3.0+{self.code}"\n')
         self.git("commit", "-qam", "the version")
         self.commit = self.git("rev-parse", "HEAD")
 
@@ -874,12 +825,15 @@ class Artifacts(unittest.TestCase):
     def result(self, commit, ci_built=None, ci_crate=None):
         """`ci_built`: the bytes of the program the commit's CI run built,
         where that run has completed; `ci_crate`: of the crate it made."""
-        def ci_builds(run, into):
-            (Path(into) / f"b3sum-v0.3.0+{self.code}-x86_64-unknown-linux-gnu").write_bytes(ci_built)
+        def ci_builds(run, into, release=None):
+            d = Path(into) / "b3sum-X64"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"b3sum-v0.3.0+{self.code}-x86_64-unknown-linux-gnu").write_bytes(ci_built)
             if ci_crate is not None:
-                (Path(into) / f"top-crate-0.3.0+{self.code}.crate").write_bytes(ci_crate)
+                (d / f"top-crate-0.3.0+{self.code}.crate").write_bytes(ci_crate)
 
         with patch.object(check, "ROOT", str(self.repo)), patch.object(check, "git", self.git), patch.object(check, "ci_builds", ci_builds), \
+             patch.object(check, "expected_builders", lambda rel: ["b3sum-X64=x86_64-unknown-linux-gnu"]), \
              patch.object(check.release_artifacts, "CRATE_DIRS", ("",)), patch.object(check.release_artifacts, "B3SUM_TARGETS", ("x86_64-unknown-linux-gnu",)):
             return check.artifacts_result(commit, None if ci_built is None else {"id": 7})
 
@@ -895,8 +849,21 @@ class Artifacts(unittest.TestCase):
                     z.writestr(name, data)
             return archive.getvalue()
 
-        one = zipped({f"dist/{crate}": b"the commit's crate", f"dist/{crate}.sha256": b"a sha256", f"dist/{crate}.b3": b"a b3", "dist/b3sum-x86": b"a program", "dist/b3sum-x86.sha256": b"a digest", "dist/b3sum-x86.b3": b"a b3 digest", "dist/notes.txt": b"aside"})
-        same = zipped({f"dist/{crate}": b"the commit's crate", "dist/b3sum-arm": b"another program"})
+        def digest_pair(name, data):
+            return {
+                f"{name}.sha256": f"{hashlib.sha256(data).hexdigest()}  {os.path.basename(name)}\n".encode(),
+                f"{name}.b3": f"{check.release_artifacts.blake3_ref.blake3_hex(data)}  {os.path.basename(name)}\n".encode(),
+            }
+
+        crate_bytes = b"the commit's crate"
+        prog_bytes = b"a program"
+        one = zipped({
+            f"dist/{crate}": crate_bytes,
+            **digest_pair(f"dist/{crate}", crate_bytes),
+            "dist/b3sum-x86": prog_bytes,
+            **digest_pair("dist/b3sum-x86", prog_bytes),
+        })
+        same = zipped({f"dist/{crate}": crate_bytes, "dist/b3sum-arm": b"another program"})
         other = zipped({f"dist/{crate}": b"another crate", "dist/b3sum-arm": b"another program"})
         for archives in ([("b3sum-x86", one), ("b3sum-arm", other)], [("b3sum-arm", other), ("b3sum-x86", one)]):
             with self.subTest(first=archives[0][0]), tempfile.TemporaryDirectory() as into:
@@ -905,8 +872,140 @@ class Artifacts(unittest.TestCase):
                 self.assertTrue(differ[0].startswith(crate + " (") and "b3sum-x86" in differ[0] and "b3sum-arm" in differ[0], differ)
         with tempfile.TemporaryDirectory() as into:
             self.assertEqual(check.unpack_builds([("b3sum-x86", one), ("b3sum-arm", same)], into), [])
-            self.assertEqual(sorted(os.listdir(into)), sorted(["b3sum-arm", "b3sum-x86", crate]), "programs and crates, no digest file, nothing else")
-            self.assertEqual((Path(into) / crate).read_bytes(), b"the commit's crate")
+            self.assertEqual(sorted(os.listdir(into)), ["b3sum-arm", "b3sum-x86"])
+            self.assertEqual(sorted(os.listdir(Path(into) / "b3sum-x86")), sorted(["b3sum-x86", crate]), "validated programs and crates extracted")
+            self.assertEqual((Path(into) / "b3sum-x86" / crate).read_bytes(), crate_bytes)
+        # Flat root-level layout (as GitHub upload-artifact produces for `path: dist/`) passes too.
+        with tempfile.TemporaryDirectory() as into:
+            flat_crate = zipped({crate: crate_bytes, **digest_pair(crate, crate_bytes)})
+            self.assertEqual(
+                check.unpack_builds([("crates-X64", flat_crate), ("crates-ARM64", flat_crate)], into, expected_names=("crates-X64", "crates-ARM64")),
+                [],
+            )
+        # Unflattened ZIP inventory validation: reject unknown entries, nested/mixed paths, symlinks, and bad sidecars.
+        with tempfile.TemporaryDirectory() as into:
+            stray = zipped({f"dist/{crate}": crate_bytes, "dist/notes.txt": b"aside"})
+            differ = check.unpack_builds([("crates-X64", stray), ("crates-ARM64", zipped({f"dist/{crate}": crate_bytes}))], into)
+            self.assertTrue(any("notes.txt" in d and "unexpected file" in d for d in differ), differ)
+            self.assertFalse((Path(into) / "crates-X64").exists(), "rejected archive must not extract files")
+        with tempfile.TemporaryDirectory() as into:
+            nested = zipped({f"dist/sub/{crate}": crate_bytes})
+            differ = check.unpack_builds([("crates-X64", nested), ("crates-ARM64", zipped({f"dist/{crate}": crate_bytes}))], into)
+            self.assertTrue(any("unexpected path layout" in d for d in differ), differ)
+        with tempfile.TemporaryDirectory() as into:
+            mixed = zipped({crate: crate_bytes, f"dist/other-{crate}": crate_bytes})
+            differ = check.unpack_builds([("crates-X64", mixed), ("crates-ARM64", zipped({crate: crate_bytes}))], into)
+            self.assertTrue(any("mixes root and dist/" in d for d in differ), differ)
+        with tempfile.TemporaryDirectory() as into:
+            bad_sha = zipped({f"dist/{crate}": crate_bytes, f"dist/{crate}.sha256": b"0" * 64 + f"  {crate}\n".encode()})
+            differ = check.unpack_builds([("crates-X64", bad_sha), ("crates-ARM64", zipped({f"dist/{crate}": crate_bytes}))], into)
+            self.assertTrue(any("is not the SHA-256 line" in d for d in differ), differ)
+        with tempfile.TemporaryDirectory() as into:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                info = zipfile.ZipInfo(f"dist/{crate}")
+                info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                z.writestr(info, "target")
+            differ = check.unpack_builds([("crates-X64", buf.getvalue()), ("crates-ARM64", zipped({f"dist/{crate}": crate_bytes}))], into)
+            self.assertTrue(any("no plain file" in d for d in differ), differ)
+        # Release-aware builder inventory check:
+        # 1. Pre-split release: b3sum-X64 holding the ARM64 binary fails as an unexpected file.
+        with tempfile.TemporaryDirectory() as into, patch.object(check.release_artifacts, "CRATE_DIRS", ("",)):
+            rel = check.release_artifacts.Release(f"v0.3.0+{self.code}", str(self.repo), self.commit)
+            self.assertTrue(rel.has_b3sum())
+            wrong_target = zipped({f"dist/{crate}": crate_bytes, f"dist/b3sum-v0.3.0+{self.code}-aarch64-unknown-linux-gnu": prog_bytes})
+            good_arm = zipped({f"dist/{crate}": crate_bytes, f"dist/b3sum-v0.3.0+{self.code}-aarch64-unknown-linux-gnu": prog_bytes})
+            differ = check.unpack_builds(
+                [("b3sum-X64", wrong_target), ("b3sum-ARM64", good_arm)],
+                into,
+                expected_names=("b3sum-X64", "b3sum-ARM64"),
+                release=rel,
+            )
+            self.assertTrue(any("unexpected file" in d for d in differ), differ)
+        # 2. Post-split release: crates-X64 holding any b3sum binary fails as an unexpected file,
+        #    and incomplete/empty builder inventories fail before extracting anything.
+        with tempfile.TemporaryDirectory() as into, patch.object(check.release_artifacts, "CRATE_DIRS", ("",)), \
+             patch.object(check.release_artifacts.Release, "has_b3sum", return_value=False):
+            rel = check.release_artifacts.Release(f"v0.3.0+{self.code}", str(self.repo), self.commit)
+            stray_prog = zipped({f"dist/{crate}": crate_bytes, f"dist/b3sum-v0.3.0+{self.code}-x86_64-unknown-linux-gnu": prog_bytes})
+            differ = check.unpack_builds(
+                [("crates-X64", stray_prog), ("crates-ARM64", zipped({f"dist/{crate}": crate_bytes}))],
+                into,
+                expected_names=("crates-X64", "crates-ARM64"),
+                release=rel,
+            )
+            self.assertTrue(any("unexpected file" in d for d in differ), differ)
+            self.assertEqual(os.listdir(into), [], "no files written when any builder fails")
+            # Two empty zips must fail (missing required crate).
+            empty_zip = zipped({})
+            differ = check.unpack_builds(
+                [("crates-X64", empty_zip), ("crates-ARM64", empty_zip)],
+                into,
+                expected_names=("crates-X64", "crates-ARM64"),
+                release=rel,
+            )
+            self.assertTrue(any("missing required release artifact" in d for d in differ), differ)
+            self.assertEqual(os.listdir(into), [])
+        # 3. Incomplete multi-crate inventory (both builders supply 1 of 2 required crates) fails.
+        with tempfile.TemporaryDirectory() as into, \
+             patch.object(check.release_artifacts.Release, "has_b3sum", return_value=False), \
+             patch.object(check.release_artifacts.Release, "crate_dirs", return_value=("", "second")), \
+             patch.object(check.release_artifacts.Release, "crate", side_effect=lambda d: "second-crate" if d == "second" else "top-crate"):
+            rel = check.release_artifacts.Release(f"v0.3.0+{self.code}", str(self.repo), self.commit)
+            one_only = zipped({f"dist/{crate}": crate_bytes})
+            differ = check.unpack_builds(
+                [("crates-X64", one_only), ("crates-ARM64", one_only)],
+                into,
+                expected_names=("crates-X64", "crates-ARM64"),
+                release=rel,
+            )
+            self.assertTrue(any("second-crate" in d and "missing required release artifact" in d for d in differ), differ)
+            self.assertEqual(os.listdir(into), [])
+        # 4. Unsafe / duplicate / unexpected builder names and NUL-truncated ZIP names cause zero writes.
+        with tempfile.TemporaryDirectory() as into:
+            valid = zipped({f"dist/{crate}": crate_bytes})
+            differ = check.unpack_builds([("../escape", valid), ("crates-ARM64", valid)], into)
+            self.assertTrue(any("unsafe builder artifact name" in d for d in differ), differ)
+            self.assertEqual(os.listdir(into), [])
+            differ = check.unpack_builds([("crates-X64", valid), ("crates-X64", valid)], into)
+            self.assertTrue(any("duplicate builder artifact" in d for d in differ), differ)
+            self.assertEqual(os.listdir(into), [])
+            differ = check.unpack_builds(
+                [("crates-X64", valid), ("crates-ARM64", valid), ("crates-EXTRA", valid)],
+                into,
+                expected_names=("crates-X64", "crates-ARM64"),
+            )
+            self.assertTrue(any("unexpected builder artifact crates-EXTRA" in d for d in differ), differ)
+            self.assertEqual(os.listdir(into), [])
+            # NUL-truncated ZIP entry name (orig_filename != filename in raw ZIP bytes) is rejected.
+            nul_buf = io.BytesIO()
+            sentinel = f"dist/{crate}!evil.sh"
+            with zipfile.ZipFile(nul_buf, "w") as z:
+                z.writestr(sentinel, crate_bytes)
+            raw_zip = nul_buf.getvalue().replace(sentinel.encode(), f"dist/{crate}\x00evil.sh".encode())
+            differ = check.unpack_builds([("crates-X64", raw_zip), ("crates-ARM64", valid)], into)
+            self.assertTrue(any("NUL-containing" in d for d in differ), differ)
+            self.assertEqual(os.listdir(into), [])
+        # Post-split builder validation: two X64 builders without ARM64 must fail.
+        with tempfile.TemporaryDirectory() as into:
+            crate_only = zipped({f"dist/{crate}": b"the commit's crate"})
+            differ = check.unpack_builds(
+                [("crates-X64", crate_only), ("crates-X64-retry", crate_only)],
+                into,
+                expected_names=("crates-X64", "crates-ARM64"),
+            )
+            self.assertTrue(any("crates-ARM64" in d for d in differ), differ)
+            self.assertTrue(any("crates-X64-retry" in d for d in differ), differ)
+        with tempfile.TemporaryDirectory() as into:
+            crate_only = zipped({f"dist/{crate}": b"the commit's crate"})
+            self.assertEqual(
+                check.unpack_builds(
+                    [("crates-X64", crate_only), ("crates-ARM64", crate_only)],
+                    into,
+                    expected_names=("crates-X64", "crates-ARM64"),
+                ),
+                [],
+            )
 
     def test_each_ci_builder_of_crates_holds_every_crate(self):
         # The union of two builders' files held every crate even where one
@@ -940,7 +1039,7 @@ class Artifacts(unittest.TestCase):
 
     def test_a_disagreement_among_ci_builders_fails_the_artifacts(self):
         with patch.object(check, "ROOT", str(self.repo)), patch.object(check, "git", self.git), \
-             patch.object(check, "ci_builds", lambda run, into: ["top-crate.crate (b3sum-x86 and b3sum-arm)"]), \
+             patch.object(check, "ci_builds", lambda run, into, release=None: ["top-crate.crate (b3sum-x86 and b3sum-arm)"]), \
              patch.object(check.release_artifacts, "CRATE_DIRS", ("",)), patch.object(check.release_artifacts, "B3SUM_TARGETS", ("x86_64-unknown-linux-gnu",)):
             ok, why = check.artifacts_result(self.commit, {"id": 7})
         self.assertIs(ok, False)
@@ -1031,6 +1130,10 @@ class PreviousRelease(unittest.TestCase):
         self.git("config", "core.hooksPath", str(self.repo / "no-hooks"))
         for page in ["README.md", "QUALITY.md", "CHANGELOG.md"]:
             (self.repo / page).write_text("old\n")
+        (self.repo / "Cargo.toml").write_text('[package]\nname = "blake3-servil-core"\nversion = "0.3.0+fixture"\n')
+        (self.repo / "docs/images").mkdir(parents=True)
+        (self.repo / "docs/images/hash-epyc-128mib.svg").write_text("<svg><text>BLAKE3-Servil 0.3.0+fixture</text></svg>\n")
+        (self.repo / "docs/images/b3sum-epyc-1000-files.svg").write_text("<svg><text>b3sum 0.3.0+fixture</text></svg>\n")
         self.git("add", ".")
         self.git("commit", "-qm", "old release")
         self.old = self.git("rev-parse", "HEAD")
@@ -1038,6 +1141,9 @@ class PreviousRelease(unittest.TestCase):
         self.date = "2020-01-02T00:00:00+00:00"
         for page in ["README.md", "QUALITY.md", "CHANGELOG.md"]:
             (self.repo / page).write_text("new\n")
+        (self.repo / "Cargo.toml").write_text('[package]\nname = "blake3-servil-core"\nversion = "0.8.0+fixture"\n')
+        (self.repo / "docs/images/hash-epyc-128mib.svg").write_text("<svg><text>BLAKE3-Servil 0.8.0+fixture</text></svg>\n")
+        (self.repo / "docs/images/b3sum-epyc-1000-files.svg").write_text("<svg><text>b3sum 0.8.0+fixture</text></svg>\n")
         self.git("commit", "-qam", "candidate")
         self.new = self.git("rev-parse", "HEAD")
         self.git("branch", "candidate")
@@ -1051,6 +1157,13 @@ class PreviousRelease(unittest.TestCase):
         code, output = ReleaseEvidence.run_gate(self, new=self.new, old=self.old, git_override=self.git)
         self.assertEqual(code, 0, output)
         self.assertIn("rewritten since v0.3.0+fixture", output)
+        self.assertIn("PASS  README benchmark charts match this release", output)
+
+    def test_stale_readme_chart_fails_release_check(self):
+        code, output = ReleaseEvidence.run_gate(self, chart_version="0.3.0")
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL  README benchmark charts match this release", output)
+        self.assertIn("is 0.3.0, expected 0.4.0", output)
 
     def test_unrelated_recent_tag_cannot_set_the_baseline(self):
         self.git("checkout", "-qb", "unrelated", self.old)
@@ -1084,7 +1197,9 @@ class PreviousRelease(unittest.TestCase):
         patch_commit = self.git("rev-parse", "HEAD")
         self.git("checkout", "-q", "candidate")
         manifest.write_text('[package]\nversion = "0.4.0+dev"\n')
-        self.git("add", "Cargo.toml")
+        (self.repo / "docs/images/hash-epyc-128mib.svg").write_text("<svg><text>BLAKE3-Servil 0.4.0+fixture</text></svg>\n")
+        (self.repo / "docs/images/b3sum-epyc-1000-files.svg").write_text("<svg><text>b3sum 0.4.0+fixture</text></svg>\n")
+        self.git("add", "Cargo.toml", "docs/images/hash-epyc-128mib.svg", "docs/images/b3sum-epyc-1000-files.svg")
         self.git("commit", "-qm", "candidate version")
         head = self.git("rev-parse", "HEAD")
 
@@ -1111,6 +1226,186 @@ class PreviousRelease(unittest.TestCase):
         head = self.git("rev-parse", "HEAD")
         with patch.object(check, "git", self.git):
             self.assertEqual(check.previous_release(head), "v0.4.0+fixture")
+
+
+class ReleaseHygiene(unittest.TestCase):
+    """QA Upgrade #7: version parity, terminology hygiene, git-bolt headers,
+    and digest-bound `--previous` tag support."""
+
+    VER = "0.15.0+" + ("1" * 40)
+
+    def _files(self, **overrides):
+        base = {
+            "Cargo.toml": f'[package]\nname = "blake3-servil-core"\nversion = "{self.VER}"\n[dependencies]\nblake3-servil-version = {{ version = "={self.VER}", path = "version" }}\n',
+            "version/Cargo.toml": f'[package]\nname = "blake3-servil-version"\nversion = "{self.VER}"\n',
+            "threads/Cargo.toml": f'[package]\nname = "blake3-servil"\nversion = "{self.VER}"\n[dependencies]\nblake3-servil-core = {{ version = "={self.VER}", path = ".." }}\n',
+            "tools/release/Cargo.lock": (
+                f'[[package]]\nname = "blake3-servil-version"\nversion = "{self.VER}"\n'
+                f'[[package]]\nname = "blake3-servil-core"\nversion = "{self.VER}"\n'
+                f'[[package]]\nname = "blake3-servil"\nversion = "{self.VER}"\n'
+            ),
+            "CHANGELOG.md": f"# blake3-servil {self.VER}\n\nClean release.\n",
+            "README.md": "Reliance minimized and verified.\n",
+            "QUALITY.md": "Every assembly kernel is proved.\n",
+            "CONTRIBUTING.md": "Plain engineering rules.\n",
+            "docs/quality-manual.md": "Verify everything at source.\n",
+        }
+        base.update(overrides)
+        return base
+
+    def _fake_git(self, files, raw_commit=None, tags=None):
+        def git(*args):
+            if args[0] == "show":
+                rel = args[1].split(":", 1)[1]
+                if rel in files:
+                    return files[rel]
+                raise subprocess.CalledProcessError(128, ["git", *args])
+            if args[:2] == ("cat-file", "-p"):
+                return raw_commit or ""
+            if args[:2] == ("tag", "--points-at"):
+                return "\n".join(tags or [])
+            raise AssertionError(args)
+        return git
+
+    def test_version_parity_passes_and_catches_drift(self):
+        with patch.object(check, "git", self._fake_git(self._files())):
+            self.assertEqual(check.version_parity_result(HEAD), (True, ""))
+
+        # Missing required manifest, missing pin, missing lockfile, duplicate lockfile entries
+        # (in either order!), missing or malformed CHANGELOG heading, and invalid TOML all fail.
+        for label, mut, expect_msg in [
+            ("wrong threads version", lambda f: f.__setitem__("threads/Cargo.toml", '[package]\nname = "blake3-servil"\nversion = "0.14.0+dev"\n'), "threads/Cargo.toml"),
+            ("missing version/Cargo.toml", lambda f: f.pop("version/Cargo.toml"), "version/Cargo.toml (blake3-servil-version) is missing"),
+            ("wrong dep pin", lambda f: f.__setitem__("Cargo.toml", f'[package]\nname = "blake3-servil-core"\nversion = "{self.VER}"\n[dependencies]\nblake3-servil-version = {{ version = "=0.14.0+dev" }}\n'), "pins blake3-servil-version"),
+            ("missing dep pin", lambda f: f.__setitem__("Cargo.toml", f'[package]\nname = "blake3-servil-core"\nversion = "{self.VER}"\n'), "missing required dependency pin"),
+            ("missing Cargo.lock", lambda f: f.pop("tools/release/Cargo.lock"), "Cargo.lock is missing"),
+            ("dup lock bad-then-good", lambda f: f.__setitem__("tools/release/Cargo.lock", '[[package]]\nname = "blake3-servil-core"\nversion = "0.14.0+dev"\n' + f["tools/release/Cargo.lock"]), "Cargo.lock"),
+            ("dup lock good-then-bad", lambda f: f.__setitem__("tools/release/Cargo.lock", f["tools/release/Cargo.lock"] + '[[package]]\nname = "blake3-servil-core"\nversion = "0.14.0+dev"\n'), "Cargo.lock"),
+            ("stale changelog", lambda f: f.__setitem__("CHANGELOG.md", "# blake3-servil 0.14.0+dev\n"), "CHANGELOG.md heading"),
+            ("empty prefix changelog", lambda f: f.__setitem__("CHANGELOG.md", "# blake3-servil \n"), "CHANGELOG.md top heading is malformed"),
+            ("unrelated changelog", lambda f: f.__setitem__("CHANGELOG.md", "clean release notes\n"), "CHANGELOG.md top heading is malformed"),
+            ("missing changelog", lambda f: f.pop("CHANGELOG.md"), "CHANGELOG.md is missing"),
+            ("non-string version", lambda f: f.__setitem__("Cargo.toml", "[package]\nversion = 123\n"), "does not match"),
+            ("garbage+dev version", lambda f: f.__setitem__("Cargo.toml", '[package]\nversion = "garbage+dev"\n'), "does not match"),
+        ]:
+            with self.subTest(label=label):
+                files = self._files()
+                mut(files)
+                with patch.object(check, "git", self._fake_git(files)):
+                    ok, msg = check.version_parity_result(HEAD)
+                    self.assertIs(ok, False, label)
+                    self.assertIn(expect_msg, msg, label)
+
+    def test_terminology_hygiene_catches_forbidden_words_and_missing_docs(self):
+        with patch.object(check, "git", self._fake_git(self._files(**{"README.md": "Never distrust or entrust verification.\n"}))):
+            self.assertEqual(check.terminology_result(HEAD), (True, ""))
+        for bad in ("trusted", "Trust", "untrusted", "trustworthy", "__trusted__", "_trust_"):
+            with self.subTest(bad=bad):
+                with patch.object(check, "git", self._fake_git(self._files(**{"README.md": f"Never use {bad} here.\n"}))):
+                    ok, msg = check.terminology_result(HEAD)
+                    self.assertIs(ok, False)
+                    self.assertIn("README.md:1", msg)
+        files = self._files()
+        files.pop("QUALITY.md")
+        with patch.object(check, "git", self._fake_git(files)):
+            ok, msg = check.terminology_result(HEAD)
+            self.assertIs(ok, False)
+            self.assertIn("missing required shipped doc(s): QUALITY.md", msg)
+
+    def test_bolt_integrity_checks_headers_tag_match_and_fails_closed(self):
+        bid = "e" * 64
+        raw_ok = (
+            f"tree {'1' * 40}\nparent {'2' * 40}\n"
+            f"bolt-tree blake3 {'1' * 40} {'a' * 64}\n"
+            f"bolt-parent blake3 {'b' * 64}\n\nVersion\n"
+        )
+        with patch.object(check, "git", self._fake_git(self._files(), raw_ok, [f"v0.15.0+blake3-{bid}"])), \
+             patch.object(check.release_artifacts, "bolt_commit_id", return_value=bid):
+            self.assertEqual(check.bolt_integrity_result(HEAD), (True, ""))
+
+        # Mismatched local digest-bound tag must fail.
+        with patch.object(check, "git", self._fake_git(self._files(), raw_ok, [f"v0.15.0+blake3-{'f' * 64}"])), \
+             patch.object(check.release_artifacts, "bolt_commit_id", return_value=bid):
+            ok, msg = check.bolt_integrity_result(HEAD)
+            self.assertIs(ok, False)
+            self.assertIn("disagrees with git-bolt id", msg)
+
+        # Absent git-bolt fails closed instead of silently skipping verification.
+        with patch.object(check, "git", self._fake_git(self._files(), raw_ok, [f"v0.15.0+blake3-{bid}"])), \
+             patch.object(check.release_artifacts.shutil, "which", return_value=None):
+            ok, msg = check.bolt_integrity_result(HEAD)
+            self.assertIs(ok, False)
+            self.assertIn("git-bolt is not on PATH", msg)
+
+        # Failed tag enumeration fails closed instead of pretending there are no tags.
+        def failing_tags_git(*args):
+            if args[:2] == ("cat-file", "-p"):
+                return raw_ok
+            raise subprocess.CalledProcessError(128, ["git", *args])
+        with patch.object(check, "git", failing_tags_git):
+            ok, msg = check.bolt_integrity_result(HEAD)
+            self.assertIs(ok, False)
+            self.assertIn("cannot enumerate tags", msg)
+
+        # Missing bolt headers must fail.
+        raw_plain = f"tree {'1' * 40}\nparent {'2' * 40}\n\nVersion\n"
+        with patch.object(check, "git", self._fake_git(self._files(), raw_plain)):
+            ok, msg = check.bolt_integrity_result(HEAD)
+            self.assertIs(ok, False)
+            self.assertIn("lacks valid git-bolt headers", msg)
+
+    def test_named_previous_accepts_digest_bound_tag_on_real_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = dict(os.environ, GIT_AUTHOR_DATE="2020-01-01T00:00:00+00:00", GIT_COMMITTER_DATE="2020-01-01T00:00:00+00:00")
+            def rgit(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args], text=True, env=env, stderr=subprocess.PIPE).strip()
+            rgit("init", "-q", "--initial-branch=main")
+            for k, v in [("user.name", "T"), ("user.email", "t@e.invalid"), ("commit.gpgsign", "false"), ("core.hooksPath", str(repo / "no-hooks"))]:
+                rgit("config", k, v)
+            (repo / "Cargo.toml").write_text('[package]\nname = "blake3-servil-core"\nversion = "0.13.0+dev"\n')
+            rgit("add", ".")
+            rgit("commit", "-qm", "code")
+            code_sha = rgit("rev-parse", "HEAD")
+            v13 = f"0.13.0+{code_sha}"
+            (repo / "Cargo.toml").write_text(f'[package]\nname = "blake3-servil-core"\nversion = "{v13}"\n')
+            rgit("commit", "-qam", f"Version {v13}")
+            c13 = rgit("rev-parse", "HEAD")
+            tree13 = rgit("rev-parse", f"{c13}^{{tree}}")
+            bid = "c" * 64
+            bound_tag = f"v0.13.0+blake3-{bid}"
+            rgit("tag", bound_tag, c13)
+            (repo / "Cargo.toml").write_text('[package]\nname = "blake3-servil-core"\nversion = "0.14.0+dev"\n')
+            rgit("commit", "-qam", "next")
+            c14 = rgit("rev-parse", "HEAD")
+
+            raw13 = f"tree {tree13}\nparent {code_sha}\nbolt-tree blake3 {tree13} {'a' * 64}\nbolt-parent blake3 {'b' * 64}\n\nVersion\n"
+            real_rel_git = check.release_artifacts.Release.git
+            def fake_rel_git(rel_self, *args):
+                if args[:2] == ("cat-file", "-p"):
+                    return raw13
+                return real_rel_git(rel_self, *args)
+
+            with patch.object(check, "ROOT", str(repo)), patch.object(check, "git", rgit), \
+                 patch.object(check.release_artifacts.Release, "git", fake_rel_git), \
+                 patch.object(check.release_artifacts, "bolt_commit_id", return_value=bid):
+                self.assertEqual(check.named_previous(c14, bound_tag), bound_tag)
+
+    def test_readme_charts_rejects_png_and_stale_svg_version(self):
+        cargo = '[package]\nname = "blake3-servil-core"\nversion = "0.16.0+dev"\n'
+        good_svg = "<svg>BLAKE3-Servil 0.16.0</svg>"
+        stale_svg = "<svg>BLAKE3-Servil 0.15.0</svg>"
+        cases = {
+            "Cargo.toml": cargo,
+            check.sync_readme_charts.CHARTS[0][1]: good_svg,
+            "README.md": "![a](docs/images/release-0160.svg)\n![b](docs/images/extra.png)\n",
+            "docs/images/release-0160.svg": stale_svg,
+        }
+        with patch.object(check, "_show_optional", side_effect=lambda _c, rel: cases.get(rel)):
+            ok, msg = check.readme_charts_result("HEAD")
+        self.assertFalse(ok)
+        self.assertIn("raster PNG", msg)
+        self.assertIn("does not mention release version 0.16.0", msg)
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ fn an_outside_executor_finishes_on_a_one_thread_pool() {
     // A short message, and one of several rooms: the grouped path and the room pieces'.
     for len in [3000, 3 * ROOM_LEN + 111] {
         let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-        let mut pipe = Pipeline::new(Mode::Plain, Limits { messages: 2, rooms: 2 });
+        let mut pipe: Pipeline<_> = Pipeline::new(Mode::Plain, Limits { messages: 2, rooms: 2 });
         let mut run = Box::pin(async {
             let mut m = pipe.message((), None).await;
             for part in data.chunks(ROOM_LEN) {

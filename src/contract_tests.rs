@@ -13,7 +13,7 @@ fn groups_past_the_proofs_stop() {
 }
 
 #[test]
-#[should_panic(expected = "messages of 16, 32 or 48 bytes")]
+#[should_panic(expected = "packed messages are 16, 32, or 64 bytes")]
 fn a_packed_length_outside_the_kernels_stops() {
     let input = [0u8; 24 * 16];
     let mut out = [[0u8; OUT_LEN]; 16];
@@ -21,20 +21,14 @@ fn a_packed_length_outside_the_kernels_stops() {
 }
 
 #[test]
-#[should_panic(expected = "messages of 16, 32 or 48 bytes")]
+#[should_panic(expected = "packed input length must equal")]
 fn a_packed_input_short_of_its_outputs_stops() {
     let input = [0u8; 16 * 15];
     let mut out = [[0u8; OUT_LEN]; 16];
     crate::ffi_packed::hash_packed_groups(&input, 16, IV, 0, &mut out, Platform::detect());
 }
 
-#[test]
-#[should_panic(expected = "out of bounds")]
-fn a_counter_word_past_its_template_stops() {
-    crate::ffi_counter::validate_counter_range(&[0u8; BLOCK_LEN], 16);
-}
-
-#[cfg(blake3_sse41_ffi)]
+#[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::*;
     use crate::{CHUNK_START, IncrementCounter};
@@ -49,7 +43,6 @@ mod x86 {
         unsafe { crate::sse41::hash_many(&inputs, IV, 0, IncrementCounter::Yes, 0, 0, 0, &mut out) };
     }
 
-    #[cfg(blake3_avx2_ffi)]
     #[test]
     #[should_panic(expected = "outside the proofs")]
     fn pair_incrementing_three_inputs_of_three_blocks_stops() {
@@ -61,20 +54,21 @@ mod x86 {
     }
 
     #[test]
-    #[should_panic(expected = "its flags without CHUNK_START")]
+    #[should_panic(expected = "flags without CHUNK_START")]
     fn a_chunk_root_with_chunk_start_stops() {
-        // Sound: the check stops the call before the kernel runs.
-        unsafe { crate::chunk_root::chunk_root(false, &[0u8; BLOCK_LEN], IV, CHUNK_START) };
+        crate::chunk_root::chunk_root(Platform::SSE41, &[0u8; BLOCK_LEN], IV, CHUNK_START);
     }
 
+    /// The release build's check is the kernel call's ("last block length
+    /// <= 64"); a build with debug assertions stops a step earlier, at the
+    /// padding check ("a block zero-padded past its 65 bytes").
     #[test]
-    #[should_panic(expected = "a block or less")]
+    #[should_panic(expected = "block")]
     fn a_block_root_past_its_block_stops() {
-        // Sound: the check stops the call before the kernel runs.
-        unsafe { crate::chunk_root::block_root(Platform::detect(), &[0u8; BLOCK_LEN], BLOCK_LEN + 1, IV, 0) };
+        crate::chunk_root::block_root(Platform::detect(), &[0u8; BLOCK_LEN], 65, IV, 0);
     }
 
-    #[cfg(all(blake3_avx512_ffi, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     #[test]
     #[should_panic(expected = "a block at most")]
     fn an_output_descriptor_past_its_block_stops() {
@@ -91,7 +85,6 @@ mod x86 {
         unsafe { crate::sse41::hash_many(&inputs, IV, 0, IncrementCounter::No, 0, 0, 0, &mut out) };
     }
 
-    #[cfg(blake3_avx2_ffi)]
     #[test]
     #[should_panic(expected = "incrementing counters outside the proofs")]
     fn avx2_incrementing_one_block_past_two_groups_stops() {
@@ -102,7 +95,6 @@ mod x86 {
         unsafe { crate::avx2::hash_many(&inputs, IV, 0, IncrementCounter::Yes, 0, 0, 0, &mut out) };
     }
 
-    #[cfg(blake3_avx512_ffi)]
     #[test]
     #[should_panic(expected = "incrementing counters outside the proofs")]
     fn avx512_incrementing_one_block_past_two_groups_stops() {
@@ -116,8 +108,7 @@ mod x86 {
     #[test]
     #[should_panic(expected = "one chunk or less")]
     fn a_chunk_root_past_its_chunk_stops() {
-        // Sound: the check stops the call before the kernel runs.
-        unsafe { crate::chunk_root::chunk_root(false, &[0u8; crate::CHUNK_LEN + 1], IV, 0) };
+        crate::chunk_root::chunk_root(Platform::SSE41, &[0u8; crate::CHUNK_LEN + 1], IV, 0);
     }
 
     #[test]
@@ -130,7 +121,7 @@ mod x86 {
     }
 }
 
-#[cfg(blake3_neon)]
+#[cfg(target_arch = "aarch64")]
 mod aarch64 {
     use super::*;
 
@@ -204,7 +195,6 @@ mod aarch64 {
         unsafe { crate::neon_hybrid::hash_chunks_with_partial(&[&chunk], &[], IV, 0, 0, 0, 0, &mut out) };
     }
 
-    #[cfg(blake3_sme2)]
     #[test]
     #[should_panic(expected = "sixteen chunks and their values for each counter")]
     fn sme2_chunks_at_short_of_a_group_stop() {
@@ -215,7 +205,6 @@ mod aarch64 {
         unsafe { crate::sme2::hash_groups_at(&chunks, &[0], IV, 0, 0, 0, &mut out) };
     }
 
-    #[cfg(blake3_sme2)]
     #[test]
     #[should_panic(expected = "messages of 2 to 15 chunks")]
     fn sme2_chunked_messages_of_one_chunk_stop() {

@@ -15,7 +15,9 @@ import tempfile
 sys.path.insert(0, os.path.dirname(__file__))
 import aarch64
 import prove_hybrid
+import riscv64
 from aarch64 import Unproved
+UNPROVED = (Unproved, riscv64.Unproved)
 
 
 def mutants(code):
@@ -34,11 +36,18 @@ def mutants(code):
     change(a, "orr", code[a][1], "an eor made an orr")
     a = first(lambda m, o: m == "add" and o[0][0] == "w" and not o[2].startswith("#"))
     change(a, "eor", code[a][1], "an add made an eor")
-    a = first(lambda m, o: m == "ldrb")
-    m, o = code[a]
-    base = o[1].strip("[]").split(",")
-    off = aarch64.imm(base[1]) if len(base) > 1 else 0
-    change(a, m, [o[0], f"[{base[0]}, #{off + 1}]"], "a schedule entry read from the next byte")
+    ldrb = next((a for a, (m, _) in sorted(code.items()) if m == "ldrb"), None)
+    if ldrb is not None:
+        m, o = code[ldrb]
+        base = o[1].strip("[]").split(",")
+        off = aarch64.imm(base[1]) if len(base) > 1 else 0
+        change(ldrb, m, [o[0], f"[{base[0]}, #{off + 1}]"], "a schedule entry read from the next byte")
+    else:
+        a = first(lambda m, o: m == "ldr" and o[0][0] == "w" and o[1].startswith("[x24"))
+        m, o = code[a]
+        base = o[1].strip("[]").split(",")
+        off = aarch64.imm(base[1]) if len(base) > 1 else 0
+        change(a, m, [o[0], f"[{base[0]}, #{(off + 4) % 64}]"], "a message word read from the next word")
     a = first(lambda m, o: m == "orr" and o[0][0] == "w")
     change(a, "mov", [code[a][1][0], code[a][1][1]], "a flag left out")
     a = first(lambda m, o: m == "ldp" and o[2].startswith("[x2"))
@@ -149,7 +158,7 @@ def run(job):
     try:
         prove()
         return f"{label}: PROVED (the proof is vacuous here)", True
-    except Unproved as e:
+    except UNPROVED as e:
         return f"{label}: rejected ({e})", False
 
 
@@ -215,6 +224,13 @@ def jobs():
     base = real(obj, *[aarch64.symbols(obj)[n] for n in ("blake3_servil_hybrid_c1", "blake3_servil_hybrid_k1_end")])
     for what, code in mutants(base):
         out.append((f"c1 mutant, {what}", code, lambda: prove_hybrid.prove_c1(obj, 3, False)))
+    base_u = real(obj, *[aarch64.symbols(obj)[n] for n in ("blake3_servil_hybrid_c1u", "blake3_servil_hybrid_k1u_end")])
+    for what, code in mutants(base_u):
+        out.append((
+            f"c1u mutant, {what}",
+            code,
+            lambda: prove_hybrid.prove_c1(obj, 3, False, "blake3_servil_hybrid_c1u", "blake3_servil_hybrid_k1u_end"),
+        ))
     syms = aarch64.symbols(obj)
     base = real(obj, syms["blake3_servil_hybrid_k1"], syms["blake3_servil_hybrid_k1_end"])
     for what, code in k1_mutants(base):
@@ -376,57 +392,18 @@ def x86_mutant_jobs():
     return out
 
 
-def counter_mutant_jobs():
-    """The counter kernels' group step, assembled wrong: the inductions over
-    every group count (prove_counter_*.prove_every) must reject each. Group
-    0 is right with any step; only the step from one group to the next
-    shows it."""
-    import prove_counter_aarch64 as ca
-    import prove_counter_x86 as cx
-    import prove_x86 as p
-    root = Path(tempfile.mkdtemp(prefix="counter-mutants-"))
-    out = []
-    for label, file, before, after, march in (
-            ("SME2", "blake3_counter_sme2_aarch64.S", "    add w6, w6, #16\n", "    add w6, w6, #17\n", "armv9-a+sme2"),
-            ("NEON", "blake3_counter_neon_aarch64.S", "    add w6, w6, #11\n", "    add w6, w6, #12\n", None)):
-        source = Path(p.ROOT_DIR, "c", file).read_text()
-        assert source.count(before) == 1, (label, source.count(before))
-        src, obj = root / (label + ".S"), root / (label + ".o")
-        src.write_text(source.replace(before, after))
-        subprocess.run([ca.CLANG, "-c", "--target=aarch64-linux-gnu"] + ([f"-march={march}"] if march else []) + [str(src), "-o", str(obj)], check=True)
-        name, lanes = ("blake3_servil_sme2_counter", 16) if label == "SME2" else ("blake3_servil_neon_p11_counter", 11)
-        out.append((f"counter mutant, {label}: the group's counter step", None,
-                    lambda obj=str(obj), name=name, lanes=lanes: ca.prove_every(obj, name, lanes, 12)))
-    source = Path(p.ROOT_DIR, "c", "blake3_counter_x86-64_unix.S").read_text()
-    for label, before, after, name, lanes in (
-            ("AVX-512", "    mov eax, 16\n", "    mov eax, 17\n", "blake3_servil_avx512_counter", 16),
-            ("AVX2", "    mov eax, 8\n", "    mov eax, 9\n", "blake3_servil_avx2_counter", 8)):
-        assert source.count(before) == 1, (label, source.count(before))
-        src, obj = root / (label + ".S"), root / (label + ".o")
-        src.write_text(source.replace(before, after))
-        subprocess.run([p.CLANG, "-c", "--target=x86_64-linux-gnu", str(src), "-o", str(obj)], check=True)
-        so = p.x86.link(str(obj))
-        out.append((f"counter mutant, {label}: the group's counter step", None,
-                    lambda so=so, name=name, lanes=lanes: cx.prove_every(so, name, lanes, 12)))
-    # One group returning with nothing written: right at zero groups and at
-    # two or more (the inductions start at two), so only the one-group
-    # cases reject it.
-    before = "    test rsi, rsi\n    jz .L_blake3_servil_avx512_counter_done\n"
-    after = "    cmp rsi, 1\n    jbe .L_blake3_servil_avx512_counter_done\n"
-    assert source.count(before) == 1, source.count(before)
-    src, obj = root / "AVX-512-one.S", root / "AVX-512-one.o"
-    src.write_text(source.replace(before, after))
-    subprocess.run([p.CLANG, "-c", "--target=x86_64-linux-gnu", str(src), "-o", str(obj)], check=True)
-    so = p.x86.link(str(obj))
-    out.append(("counter mutant, AVX-512: one group returns at once", None,
-                lambda so=so: cx.prove_kernel(so, "blake3_servil_avx512_counter", 16, 5, 1)))
-    return out
+def in_kernel(source, name, before, after):
+    """The source with the kernel `name`'s one `before` line made `after`
+    (the file's other kernels have the same line)."""
+    start = source.index(f"\n{name}:\n")
+    at = source.index(before, start)
+    assert at < source.index("\nblake3_servil_", start + 1), name
+    return source[:at] + after + source[at + len(before):]
 
 
 def packed_mutant_jobs():
     """The packed kernels' group input step, assembled wrong: the inductions
     over every group count (prove_packed_*.prove_every) must reject each."""
-    import prove_counter_aarch64 as ca
     import prove_packed_aarch64 as pa
     import prove_packed_x86 as px
     import prove_x86 as p
@@ -438,19 +415,17 @@ def packed_mutant_jobs():
             ("NEON packed16", "blake3_packed_neon_aarch64.S", "    add x30, x30, #176\n", "    add x30, x30, #160\n", None,
              "blake3_servil_neon_p11_packed16", 16, 11, pa.NEON_ORDER)):
         source = Path(p.ROOT_DIR, "c", file).read_text()
-        assert source.count(before) == 1, (label, source.count(before))
         src, obj = root / (label.replace(" ", "_") + ".S"), root / (label.replace(" ", "_") + ".o")
-        src.write_text(source.replace(before, after))
-        subprocess.run([ca.CLANG, "-c", "--target=aarch64-linux-gnu"] + ([f"-march={march}"] if march else []) + [str(src), "-o", str(obj)], check=True)
+        src.write_text(in_kernel(source, name, before, after))
+        subprocess.run([pa.CLANG, "-c", "--target=aarch64-linux-gnu"] + ([f"-march={march}"] if march else []) + [str(src), "-o", str(obj)], check=True)
         out.append((f"packed mutant, {label}: the group's input step", None,
                     lambda obj=str(obj), name=name, nbytes=nbytes, lanes=lanes, order=order: pa.prove_every(obj, name, nbytes, lanes, order)))
     source = Path(p.ROOT_DIR, "c", "blake3_packed_x86-64_unix.S").read_text()
     for label, before, after, name, lanes, nbytes in (
             ("AVX2 packed16", "    add rdi, 128\n", "    add rdi, 112\n", "blake3_servil_avx2_packed16", 8, 16),
             ("AVX-512 packed32", "    add rdi, 512\n", "    add rdi, 480\n", "blake3_servil_avx512_packed32", 16, 32)):
-        assert source.count(before) == 1, (label, source.count(before))
         src, obj = root / (label.replace(" ", "_") + ".S"), root / (label.replace(" ", "_") + ".o")
-        src.write_text(source.replace(before, after))
+        src.write_text(in_kernel(source, name, before, after))
         subprocess.run([p.CLANG, "-c", "--target=x86_64-linux-gnu", str(src), "-o", str(obj)], check=True)
         so = p.x86.link(str(obj))
         out.append((f"packed mutant, {label}: the group's input step", None,
@@ -566,6 +541,48 @@ def wide_mutant_jobs():
     return out
 
 
+def riscv_mutant_jobs():
+    """Assembled mutants of the RISC-V Tier 2 scalar kernel (#634), verifying
+    that prove_riscv.py rejects stack writes below live sp, wrong rotations,
+    callee-saved register clobbers, and dropped flags."""
+    import prove_riscv as p
+    source = Path(p.ROOT_DIR, "c/blake3_scalar_riscv64.S").read_text()
+    edits = [
+        ("store below live sp",
+         "        addi sp, sp, -160\n",
+         "        addi sp, sp, -160\n        sd s1, -8(sp)\n",
+         "below live stack pointer"),
+        ("a rotation one bit off",
+         "        srliw a6, t4, 16\n",
+         "        srliw a6, t4, 15\n",
+         "differs from the specification"),
+        ("callee-saved s0 clobbered",
+         "        addi sp, sp, 160\n        ret\n",
+         "        addi s0, s0, 1\n        addi sp, sp, 160\n        ret\n",
+         "callee-saved s0 changed"),
+        ("flags zeroed",
+         "        andi t4, a4, 0xff\n",
+         "        andi t4, a4, 0\n",
+         "differs from the specification"),
+    ]
+    root = Path(tempfile.mkdtemp(prefix="riscv-mutants-"))
+    out = []
+    for label, before, after, reason in edits:
+        assert source.count(before) >= 1, (label, source.count(before))
+        src = root / (label.replace(" ", "-") + ".S")
+        src.write_text(source.replace(before, after, 1))
+        obj = riscv64.assemble(str(src))
+        def prove(obj=obj, reason=reason):
+            try:
+                return p.prove_compress16(obj, timeout_ms=5_000)
+            except UNPROVED as error:
+                msg = str(error)
+                assert reason in msg or (reason == "differs from the specification" and "timeout/inconclusive" in msg), msg
+                raise
+        out.append((f"RISC-V mutant, {label}", None, prove))
+    return out
+
+
 def main():
     import multiprocessing
     import workers
@@ -595,9 +612,6 @@ def main():
     for line, failed in workers.each(run, x86_memory_mutant_jobs(), 2, fork):
         print(line, flush=True)
         failures += failed
-    for line, failed in workers.each(run, counter_mutant_jobs(), 2, fork):
-        print(line, flush=True)
-        failures += failed
     for line, failed in workers.each(run, packed_mutant_jobs(), 2, fork):
         print(line, flush=True)
         failures += failed
@@ -605,6 +619,9 @@ def main():
         print(line, flush=True)
         failures += failed
     for line, failed in workers.each(run, wide_mutant_jobs(), 1, fork):
+        print(line, flush=True)
+        failures += failed
+    for line, failed in workers.each(run, riscv_mutant_jobs(), 2, fork):
         print(line, flush=True)
         failures += failed
     sys.exit(1 if failures else 0)

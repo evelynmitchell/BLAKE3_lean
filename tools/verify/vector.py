@@ -171,20 +171,6 @@ def step(m, pc, mnem, ops):
             raise Unproved("a pointer moved into a vector")
         put(m, ops[0], [Extract(31, 0, x), Extract(63, 32, x), BitVecVal(0, 32), BitVecVal(0, 32)])
         return True
-    ins = re.fullmatch(r"v(\d+)\.([sd])\[(\d+)\]", ops[0]) if mnem in ("mov", "ins") and ops else None
-    if ins and len(ops) == 2 and ops[1][0] in "wx":
-        # A general register into one element; the others kept.
-        r, size, i = int(ins.group(1)), ins.group(2), int(ins.group(3))
-        x = m.reg(ops[1])
-        if isinstance(x, aarch64.Ptr):
-            raise Unproved("a pointer moved into a vector")
-        ls = list(m.v[r])
-        if size == "s":
-            ls[i] = x
-        else:
-            ls[2 * i], ls[2 * i + 1] = Extract(31, 0, x), Extract(63, 32, x)
-        m.v[r] = ls
-        return True
     if mnem == "fmov" and re.fullmatch(r"s\d+", ops[0]) and ops[1][0] == "w":
         x = m.reg(ops[1])
         if isinstance(x, aarch64.Ptr):
@@ -192,10 +178,15 @@ def step(m, pc, mnem, ops):
         put(m, ops[0], [x, BitVecVal(0, 32), BitVecVal(0, 32), BitVecVal(0, 32)])
         return True
     if mnem == "fmov" and ops[0][0] == "w" and re.fullmatch(r"s\d+", ops[1]):
-        m.set(ops[0], m.v[int(ops[1][1:])][0])
+        x = m.v[int(ops[1][1:])][0]
+        if isinstance(x, PtrLane):
+            raise Unproved("a pointer moved from a vector")
+        m.set(ops[0], x)
         return True
     if mnem == "fmov" and ops[0][0] == "x" and re.fullmatch(r"d\d+", ops[1]):
         v = m.v[int(ops[1][1:])]
+        if isinstance(v[0], PtrLane) or isinstance(v[1], PtrLane):
+            raise Unproved("a pointer moved from a vector")
         m.set(ops[0], Concat(v[1], v[0]))
         return True
     if mnem == "shrn" and da == "2s" and arrangement(ops[1])[1] == "2d":
@@ -265,9 +256,14 @@ def step(m, pc, mnem, ops):
         return True
     if mnem == "dup" and da == "4s":
         src = ops[1]
-        e = re.match(r"v(\d+)\.s\[(\d)\]$", src)
+        e = re.fullmatch(r"v(\d+)\.s\[(\d+)\]", src)
         if e:
-            x = m.v[int(e.group(1))][int(e.group(2))]
+            idx = int(e.group(2))
+            if idx >= 4:
+                raise Unproved(f"out-of-range element index: {src}")
+            x = m.v[int(e.group(1))][idx]
+            if isinstance(x, PtrLane):
+                raise Unproved("a pointer duplicated into a vector")
         else:
             x = m.reg(src)
             if isinstance(x, aarch64.Ptr):
@@ -330,17 +326,30 @@ def step(m, pc, mnem, ops):
         lo, hi = Extract(31, 0, x), Extract(63, 32, x)
         put(m, ops[0], [lo, hi, lo, hi])
         return True
-    if mnem in ("mov", "ins", "umov") and len(ops) == 2 and re.search(r"\.[sd]\[\d+\]$", ops[0] + " " + ops[1]):
-        # Element moves: v.s[i] or v.d[i] (two lanes) to or from a vector
-        # element or a w or x register; the destination's other elements kept.
+    if mnem in ("mov", "ins", "umov") and len(ops) == 2 and any(re.fullmatch(r"v\d+\.[sd]\[\d+\]", op) for op in ops):
+        # Element moves: v.s[i] (i in 0..3) or v.d[i] (i in 0..1, two lanes) to
+        # or from a vector element or a w/x register; the destination's other
+        # low 128-bit elements are kept and upper SVE/SME Z lanes are zeroed.
         def elem(op):
             e = re.fullmatch(r"v(\d+)\.([sd])\[(\d+)\]", op)
-            return (int(e.group(1)), e.group(2), int(e.group(3))) if e else None
+            if not e:
+                return None
+            r, size, i = int(e.group(1)), e.group(2), int(e.group(3))
+            limit = 4 if size == "s" else 2
+            if i >= limit:
+                raise Unproved(f"out-of-range element index: {op}")
+            return (r, size, i)
         dst, src = elem(ops[0]), elem(ops[1])
+        if mnem == "umov" and (dst is not None or src is None):
+            raise Unproved(f"umov requires scalar destination and element source: {', '.join(ops)}")
         if src:
             r, size, i = src
             value = m.v[r][i:i + 1] if size == "s" else m.v[r][2 * i:2 * i + 2]
+            if any(isinstance(v, PtrLane) for v in value):
+                raise Unproved("a pointer moved from a vector")
         else:
+            if ops[1][0] not in "wx":
+                raise Unproved(f"unsupported element source: {', '.join(ops)}")
             x = m.reg(ops[1])
             if isinstance(x, aarch64.Ptr):
                 raise Unproved("a pointer moved into a vector")
@@ -349,12 +358,12 @@ def step(m, pc, mnem, ops):
             r, size, i = dst
             if len(value) != (1 if size == "s" else 2):
                 raise Unproved(f"element sizes differ: {', '.join(ops)}")
-            ls = list(m.v[r])
+            ls = list(m.v[r][:4])
             at = i if size == "s" else 2 * i
             ls[at:at + len(value)] = value
-            m.v[r] = ls
+            put(m, f"v{r}", ls)
         else:
-            if (ops[0][0] == "w") != (len(value) == 1):
+            if ops[0][0] not in "wx" or (ops[0][0] == "w") != (len(value) == 1):
                 raise Unproved(f"element sizes differ: {', '.join(ops)}")
             m.set(ops[0], value[0] if len(value) == 1 else Concat(value[1], value[0]))
         return True

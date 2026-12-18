@@ -7,7 +7,7 @@
 #[path = "../../tools/require_nextest.rs"]
 mod require_nextest;
 
-use blake3_servil::throughput::{Batch, Event, Limits, Pipeline, ROOM_LEN, block_on};
+use blake3_servil::throughput::{Event, Limits, OwnedBatch, Pipeline, ROOM_LEN, block_on};
 use blake3_servil::{Mode, convenience};
 use core::future::Future;
 use core::num::NonZeroUsize;
@@ -47,7 +47,7 @@ fn across_rooms_owned_and_lent(cases: &[(usize, [[u8; 32]; 3])]) {
     let data = pattern(max_len);
 
     for (mode_idx, mode) in [Mode::Plain, Mode::Keyed(KEY), Mode::DeriveKey(CONTEXT)].into_iter().enumerate() {
-        let mut pipe = Pipeline::<usize, Vec<u8>>::with_owners(mode, Limits { messages: 8, rooms: 4 });
+        let mut pipe = Pipeline::<usize, Vec<u8>>::new(mode, Limits { messages: 8, rooms: 4 });
         let mut verified = 0usize;
         for (idx, &(len, _)) in cases.iter().enumerate() {
             while let Some(Event::Hashed { tag, hash, .. }) = pipe.next_event() {
@@ -113,7 +113,7 @@ fn pipelines_on_several_threads_keep_their_own_order() {
         .map(|tid| {
             let data = Arc::clone(&data);
             std::thread::spawn(move || {
-                let mut pipe = Pipeline::new(Mode::Plain, Limits { messages: 16, rooms: 4 });
+                let mut pipe: Pipeline<_> = Pipeline::new(Mode::Plain, Limits { messages: 16, rooms: 4 });
                 let lens: Vec<usize> = (0..80).map(|i| (i * 997 + tid * 131) % data.len()).collect();
                 let mut got = Vec::with_capacity(lens.len());
                 block_on(async {
@@ -251,10 +251,10 @@ fn external_async_waiter_wakes_a_parked_worker_for_a_lone_task() {
     }
     let data = vec![7u8; 3000];
     let want = convenience::hash(&data);
-    let mut pipe = Pipeline::new(Mode::Plain, Limits { messages: 2, rooms: 2 });
+    let mut pipe: Pipeline<_> = Pipeline::new(Mode::Plain, Limits { messages: 2, rooms: 2 });
 
     for _ in 0..20 {
-        while !blake3_servil::__all_workers_parked() {
+        while !blake3_servil::__private::all_workers_parked() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         drive_external(async {
@@ -278,10 +278,10 @@ fn block_on_finishes_lone_tasks_and_large_batches_after_pauses() {
     blake3_servil::initialize_multithreaded(Some(NonZeroUsize::new(4).unwrap()));
     let data = vec![9u8; 3000];
     let want = convenience::hash(&data);
-    let mut pipe = Pipeline::new(Mode::Plain, Limits { messages: 8, rooms: 2 });
+    let mut pipe: Pipeline<_> = Pipeline::new(Mode::Plain, Limits { messages: 8, rooms: 2 });
 
     for _ in 0..20 {
-        while !blake3_servil::__all_workers_parked() {
+        while !blake3_servil::__private::all_workers_parked() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         block_on(async {
@@ -292,7 +292,7 @@ fn block_on_finishes_lone_tasks_and_large_batches_after_pauses() {
             drop(r);
             pipe.end(m);
 
-            let mut batch = Batch::new(64, 2048);
+            let mut batch = OwnedBatch::new(64, 2048);
             batch.set(0, &[0xAB; 64]);
             let digests = vec![[0u8; 32]; 2048].into_boxed_slice();
             let bm = pipe.message(1usize, None).await;
@@ -343,7 +343,7 @@ fn pipeline_completes_every_path_when_pinned_to_one_cpu() {
 
     blake3_servil::initialize_multithreaded(None);
     let data = pattern(3 * ROOM_LEN + 111);
-    let mut pipe = Pipeline::<usize, Vec<u8>>::with_owners(Mode::Plain, Limits { messages: 4, rooms: 2 });
+    let mut pipe = Pipeline::<usize, Vec<u8>>::new(Mode::Plain, Limits { messages: 4, rooms: 2 });
     block_on(async {
         let mut m0 = pipe.message(0, None).await;
         for part in data.chunks(ROOM_LEN) {
@@ -359,7 +359,7 @@ fn pipeline_completes_every_path_when_pinned_to_one_cpu() {
         let m2 = pipe.message(2, None).await;
         let guard = unsafe { pipe.lent(m2, &data[..2 * ROOM_LEN]) };
 
-        let mut batch = Batch::new(64, 128);
+        let mut batch = OwnedBatch::new(64, 128);
         batch.set(3, &[0x42; 64]);
         let digests = vec![[0u8; 32]; 128].into_boxed_slice();
         let m3 = pipe.message(3, None).await;

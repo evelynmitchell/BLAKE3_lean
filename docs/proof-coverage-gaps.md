@@ -16,6 +16,24 @@ every input, every access inside its buffers, no branch or address that
 depends on the data) do not reach it. The gap is in what is proved, and
 in a claim that said otherwise.
 
+## Since the merge with upstream of December 18, 2026
+
+This note describes the tree as it was when stage 6 ran. The merge of
+`servil-software-factory/BLAKE3` at `29d47be6` changed what it covers:
+
+- The counter kernels (`hash_counter_range`, `prove_counter_*.py`) are
+  gone, and gaps 5 and 7's counter proofs with them. Counter-tweak,
+  chain, range and Merkle kernels took their place, with 32-lane packed
+  kernels, RISC-V and Cortex-M kernels, and messages of 16, 32 or 64
+  bytes where the packed kernels took 16, 32 or 48.
+- The plain packed kernels are still proved at every group count: the
+  induction of gap 5 passes on the fourteen that remain (AVX-512 at 16
+  and 32 lanes and SME2 and NEON at 16, 32 and 64 bytes, AVX2 at 16 and
+  32). The kernels added since are proved at 0 to 2 groups.
+- No inventory of the added kernels' contracts against their callers
+  has been made, and they have no clause in `tools/contracts.py`. What
+  this note says is closed is closed for the kernels it names.
+
 ## The gaps
 
 | | Kernel | Proved | Called | Call came in | Proof written |

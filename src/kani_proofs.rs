@@ -1213,223 +1213,9 @@ avx512_harness! {
     }
 }
 
-/// A chunk's state for the stand-in below: its number and its length.
-struct StepChunk {
-    counter: u64,
-    len: usize,
-}
-
-impl crate::hasher::Chunk for StepChunk {
-    fn counter(&self) -> u64 {
-        self.counter
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn update(&mut self, input: &[u8]) {
-        assert!(input.len() <= CHUNK_LEN - self.len, "update: at most the chunk's room");
-        self.len += input.len();
-    }
-
-    fn advance(&mut self, chunks: u64) {
-        assert_eq!(self.len, 0, "advance: an empty chunk");
-        self.counter += chunks;
-    }
-}
-
-/// A stand-in for the kernels below the Hasher's loop (`hasher::fill`,
-/// `feed`, `final_node`, `above`, and the stack's merges): it asserts what
-/// the `Parent`, `Feed` and `Nodes` traits ask of each call, and returns
-/// what they promise, with chaining values Kani chooses. `degree` is the
-/// lanes of the platform's kernels, which `cut` gives as many values as
-/// (fewer for a subtree of fewer chunks), as `tree::wide` does; 0 for
-/// kernels that cut nothing (`HasherHooks::cuts`).
-struct Steps {
-    degree: usize,
-}
-
-/// A whole subtree as the loop hands one to its kernels: a power of two
-/// chunks, starting at a multiple of its own size.
-fn whole_subtree(input: &[u8], counter: u64) {
-    let chunks = input.len() / CHUNK_LEN;
-    assert!(input.len() >= CHUNK_LEN, "a subtree of a chunk or more");
-    assert!(input.len() % CHUNK_LEN == 0 && chunks.is_power_of_two(), "a subtree of a power of two chunks");
-    assert!(counter % chunks as u64 == 0, "a subtree at its own boundary");
-}
-
-impl crate::hasher::Parent for Steps {
-    fn parent(&self, _left: &crate::CVBytes, _right: &crate::CVBytes) -> crate::CVBytes {
-        kani::any()
-    }
-
-    fn parents(&self, children: &[crate::CVBytes], out: &mut [crate::CVBytes]) -> usize {
-        let n = children.len() / 2;
-        assert!(children.len() % 2 == 0, "parents: an even count of children");
-        assert!((2..=2 * crate::platform::MAX_SIMD_DEGREE).contains(&children.len()), "parents: 2 to 2 MAX_SIMD_DEGREE children");
-        assert!(out.len() >= n, "parents: room for each value");
-        for cv in &mut out[..n] {
-            *cv = kani::any();
-        }
-        n
-    }
-}
-
-impl crate::hasher::Feed<StepChunk> for Steps {
-    fn new_chunk(&self, counter: u64) -> StepChunk {
-        StepChunk { counter, len: 0 }
-    }
-
-    fn chunk_cv(&self, chunk: &StepChunk) -> crate::CVBytes {
-        assert_eq!(chunk.len, CHUNK_LEN, "chunk_cv: a full chunk");
-        kani::any()
-    }
-
-    fn whole_chunk_cv(&self, chunk: &[u8], _counter: u64) -> crate::CVBytes {
-        assert_eq!(chunk.len(), CHUNK_LEN, "whole_chunk_cv: a whole chunk");
-        kani::any()
-    }
-
-    fn subtree_cv(&self, input: &[u8], _ahead: usize, counter: u64) -> Option<crate::CVBytes> {
-        whole_subtree(input, counter);
-        None
-    }
-
-    fn children(&self, input: &[u8], _ahead: usize, counter: u64) -> [crate::CVBytes; 2] {
-        whole_subtree(input, counter);
-        assert!(input.len() > CHUNK_LEN, "children: a subtree of more than a chunk");
-        kani::any()
-    }
-
-    fn cuts(&self, len: usize) -> bool {
-        self.degree >= 4 && len >= crate::STAGE_LEN
-    }
-
-    fn cut(&self, input: &[u8], _ahead: usize, counter: u64, out: &mut [crate::CVBytes; crate::hasher::ROW]) -> usize {
-        whole_subtree(input, counter);
-        assert!(self.cuts(input.len()), "cut: only where cuts says");
-        let n = self.degree.min(input.len() / CHUNK_LEN);
-        for cv in &mut out[..n] {
-            *cv = kani::any();
-        }
-        n
-    }
-}
-
-impl crate::hasher::Nodes<StepChunk, ()> for Steps {
-    fn chunk_node(&self, _chunk: &StepChunk) {}
-
-    fn parent_node(&self, _left: &crate::CVBytes, _right: &crate::CVBytes) {}
-
-    fn node_cv(&self, _node: &()) -> crate::CVBytes {
-        kani::any()
-    }
-}
-
-/// The Hasher's core over the stand-in, fed `pieces` in turn as
-/// `HasherCore::update_pooled` feeds each (`hasher::fill`, then
-/// `hasher::feed`), its output taken after each (`final_node`), and, where
-/// the core then sits at a group boundary past chunk zero, a tail of
-/// `tail` bytes hashed apart and folded in as `Hasher::root_output` does
-/// (`hasher::above`).
-fn core_at(degree: usize, pieces: &[usize], tail: usize) {
-    // On the heap, never read (the stand-in reads no input): a static of
-    // this size is written out byte by byte, and the compiler ran out of
-    // memory at 13.6 GB.
-    const LEN: usize = 1 << 24;
-    let layout = std::alloc::Layout::from_size_align(LEN, 1).unwrap();
-    // Sound: a layout of nonzero size; the bytes are never read.
-    let p = unsafe { std::alloc::alloc(layout) };
-    assert!(!p.is_null());
-    // Sound: LEN bytes allocated above, never read, so never uninitialized when read.
-    let input: &[u8] = unsafe { core::slice::from_raw_parts(p, LEN) };
-    let k = Steps { degree };
-    let mut chunk = StepChunk { counter: 0, len: 0 };
-    let mut stack = crate::hasher::CvStack::new();
-    for &len in pieces {
-        let rest = crate::hasher::fill(&k, &mut chunk, &mut stack, 0, &input[LEN - len..]);
-        crate::hasher::feed(&k, &mut chunk, &mut stack, 0, rest);
-        crate::hasher::final_node(&k, &chunk, &stack);
-    }
-    let counter = chunk.counter;
-    if tail > 0 && chunk.len == 0 && counter > 0 && counter % (crate::STAGE_LEN / CHUNK_LEN) as u64 == 0 {
-        let mut tail_chunk = StepChunk { counter, len: 0 };
-        let mut tail_stack = crate::hasher::CvStack::new();
-        crate::hasher::feed(&k, &mut tail_chunk, &mut tail_stack, counter, &input[LEN - tail..]);
-        crate::hasher::final_node(&k, &tail_chunk, &tail_stack);
-        crate::hasher::above(&k, &stack, crate::hasher::ones(counter), ());
-    }
-}
-
 const G: usize = crate::STAGE_LEN;
 
-/// The sequences a Hasher's core can be fed, by what each exercises, and
-/// the tail after them (0: none): pieces inside a chunk and across one;
-/// whole chunks; groups, which after the first subtree become rows, and
-/// rows merged; one piece of ragged length; groups of mixed sizes; and
-/// halving sizes behind a large first subtree, so every slot holds a row
-/// and rows collide (`narrow`).
-const SEQUENCES: [(&[usize], usize); 6] = [
-    (&[0, 1, CHUNK_LEN - 1, 1, 1, CHUNK_LEN + 5], 0),
-    (&[CHUNK_LEN, CHUNK_LEN, CHUNK_LEN + 1, 3 * CHUNK_LEN], 0),
-    (&[G, G, G, G, G], G - 1),
-    (&[3 * G + 5], 0),
-    (&[2 * G, G, G, 2 * G, 4 * G], 1),
-    (&[512 * G, 256 * G, 128 * G, 64 * G, 32 * G, 16 * G, 8 * G, 4 * G, 2 * G, G], G),
-];
-
-/// One harness a sequence and degree: several sequences in one harness
-/// grow superlinearly, as the tree's calls did. Halving runs at every
-/// degree but 32: there it verifies alone in 30 minutes with CBMC at
-/// 13 GB (December 2), too much beside another harness on a 15 GB
-/// machine, and the rows' collisions it reaches are the same code at
-/// every width.
-macro_rules! core_harnesses {
-    ($($name:ident: $degree:expr, $sequence:expr;)*) => {
-        $(#[kani::proof]
-        #[kani::unwind(66)]
-        fn $name() {
-            let (pieces, tail) = SEQUENCES[$sequence];
-            core_at($degree, pieces, tail);
-            reached();
-        })*
-    };
-}
-
-core_harnesses! {
-    hasher_core_0_pieces: 0, 0;
-    hasher_core_0_chunks: 0, 1;
-    hasher_core_0_groups: 0, 2;
-    hasher_core_0_ragged: 0, 3;
-    hasher_core_0_mixed: 0, 4;
-    hasher_core_0_halving: 0, 5;
-    hasher_core_4_pieces: 4, 0;
-    hasher_core_4_chunks: 4, 1;
-    hasher_core_4_groups: 4, 2;
-    hasher_core_4_ragged: 4, 3;
-    hasher_core_4_mixed: 4, 4;
-    hasher_core_4_halving: 4, 5;
-    hasher_core_8_pieces: 8, 0;
-    hasher_core_8_chunks: 8, 1;
-    hasher_core_8_groups: 8, 2;
-    hasher_core_8_ragged: 8, 3;
-    hasher_core_8_mixed: 8, 4;
-    hasher_core_8_halving: 8, 5;
-    hasher_core_16_pieces: 16, 0;
-    hasher_core_16_chunks: 16, 1;
-    hasher_core_16_groups: 16, 2;
-    hasher_core_16_ragged: 16, 3;
-    hasher_core_16_mixed: 16, 4;
-    hasher_core_16_halving: 16, 5;
-    hasher_core_32_pieces: 32, 0;
-    hasher_core_32_chunks: 32, 1;
-    hasher_core_32_groups: 32, 2;
-    hasher_core_32_ragged: 32, 3;
-    hasher_core_32_mixed: 32, 4;
-}
-
-/// A chunk's state (`ChunkState::absorb`, the Hasher's chunk step) on
+/// A chunk's state (`ChunkState::update`, the Hasher's chunk step) on
 /// `platform`, fed two pieces of any lengths that fit a chunk, then its
 /// output as a chaining value and as the root: every compression stays in
 /// contract, and nothing overflows its count. Two pieces are every call:
@@ -1442,7 +1228,7 @@ fn absorb_on(platform: Platform) {
     for _ in 0..2 {
         let len: usize = kani::any();
         kani::assume(len <= CHUNK_LEN - state.count());
-        state.absorb(&INPUT[CHUNK_LEN - len..]);
+        state.update(&INPUT[CHUNK_LEN - len..]);
     }
     let output = state.output();
     let _ = output.chaining_value();
@@ -1469,24 +1255,24 @@ x86_harness! {
 
 /// The bound the extended-output harnesses assume, shown: an
 /// `OutputReader` at any position (`set_position`, as a seek leaves it)
-/// reads `len` bytes through `Read::read`, which reads up to the output's
-/// end and through `fill` reaches `xof_many` and `compress_xof`. Every call
+/// reads `len` bytes that the output still has through `fill` (which stops,
+/// in every build, a read past the output's end), reaching `xof_many` and
+/// `compress_xof`. Every call
 /// keeps the counter at most `u64::MAX / 64` with its blocks after it, as
 /// `extended` assumes, and the counter never overflows. A root node from
 /// chunk zero, as every root is, with any flags (the kernels take any).
 fn reader_at(platform: Platform, cpu: Option<u8>, len: usize) {
     let mut reader = any_reader(platform, cpu, 0);
     reader.set_position(kani::any());
-    let n = std::io::Read::read(&mut reader, &mut buf()[READ_MAX - len..]).unwrap();
-    assert!(n <= len, "read reads at most what it is asked");
+    kani::assume(len as u64 <= reader.remaining());
+    reader.fill(&mut buf()[READ_MAX - len..]);
 }
 
-/// AVX-512's `xof_many` loops by its count, so a length `read` cuts at
-/// the output's end, from a position left open, unwinds to the bound: CBMC
-/// ran out of memory at every length. That cut is `read`'s own code, shown
-/// on SSE4.1 and AVX2 above; here `fill`, which `read` calls, reads `len`
-/// bytes from any block counter that leaves room for them, `offset` bytes
-/// into its block. The two are set apart, as `set_position` leaves them:
+/// AVX-512's `xof_many` loops by its count, so a length bounded by what
+/// the output has left, from a position left open, unwinds to the bound:
+/// CBMC ran out of memory at every length. Here `fill` reads `len` bytes
+/// from any block counter that leaves room for them, `offset` bytes into
+/// its block. The two are set apart, as `set_position` leaves them:
 /// through it, the offset (an open position modulo 64) stayed open to
 /// CBMC, and so did `xof_many`'s count.
 fn fill_at(cpu: Option<u8>, offset: u8, len: usize) {
@@ -1532,7 +1318,7 @@ macro_rules! avx512_reader_harnesses {
 }
 
 // A byte, a block, and a block and the most past it, each from any
-// position: the output's end included, where `read` cuts the length.
+// position that leaves the output that many bytes.
 reader_harnesses! {
     sse41_reader_1: Platform::SSE41, 1;
     sse41_reader_64: Platform::SSE41, 64;
@@ -1567,7 +1353,7 @@ avx512_reader_harnesses! {
 fn domain_flags() {
     on_cpu(Platform::SSE41, None);
     let key: [u8; 32] = kani::any();
-    let context_key: crate::ContextKey = kani::any();
+    let context_key = crate::ContextKey(kani::any());
     for mode in [crate::Mode::Plain, crate::Mode::Keyed(&key), crate::Mode::DeriveKeyWith(&context_key)] {
         let flags = crate::Domain::from_mode(mode).flags();
         assert!([0, crate::KEYED_HASH, crate::DERIVE_KEY_MATERIAL].contains(&flags), "a Hasher's flags are a mode's");

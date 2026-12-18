@@ -1,10 +1,9 @@
 //! The calls the other vector tests leave out, against both vector files
 //! (official BLAKE3's and the Lean definition's, `vectors::FILES`): the
-//! throughput calls on one thread and on many (`hash`, `hash_each`,
+//! throughput calls on one thread and on many (`hash_blocks`, `hash_each`,
 //! `hash_many`, `update_each`), and a `Hasher` fed through
 //! `update_multithreaded`, its extended output read whole. The `Hasher`'s
-//! own calls are `test_vectors/`'s, the C API's `capi/tests/vectors.rs`,
-//! and the `Pipeline`'s `pipeline_pool.rs`.
+//! own calls are `test_vectors/`'s, and the `Pipeline`'s `pipeline_pool.rs`.
 //!
 //! Every message is a prefix of one buffer: byte i of every vector file's
 //! input is i % 251, whatever the input's length.
@@ -65,7 +64,7 @@ fn hash_and_hash_each_on_one_thread_and_many() {
             for case in &cases {
                 let (input, len) = message(&blocks, case.len);
                 let what = format!("{file}, mode {m}, {len} bytes");
-                assert_eq!(*throughput::hash(mode, input, len).as_bytes(), digest(case, m), "throughput::hash, {what}");
+                assert_eq!(*throughput::hash_blocks(mode, input, len).as_bytes(), digest(case, m), "throughput::hash_blocks, {what}");
                 assert_eq!(*throughput::hash_multithreaded(mode, input, len).as_bytes(), digest(case, m), "hash_multithreaded, {what}");
             }
             // Every case in one call: messages of every length side by side.
@@ -88,10 +87,8 @@ fn batches_on_one_thread_and_many() {
         let blocks = painted(&cases);
         for case in &cases {
             // Three copies of the message: lanes side by side.
-            let mut batch = Batch::new(case.len, 3);
-            for i in 0..3 {
-                batch.set(i, &Block::bytes(&blocks)[..case.len]);
-            }
+            let mut slots = vec![Block::ZERO; 3 * case.len.div_ceil(BLOCK_LEN).max(1)];
+            let batch = Batch::from_blocks_with(&mut slots, case.len, |_, message| message.copy_from_slice(&Block::bytes(&blocks)[..case.len]));
             for (m, mode) in modes.into_iter().enumerate() {
                 let (mut one, mut many) = ([[0u8; OUT_LEN]; 3], [[0u8; OUT_LEN]; 3]);
                 throughput::hash_many(mode, &batch, &mut one);

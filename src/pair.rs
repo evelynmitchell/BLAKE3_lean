@@ -10,10 +10,7 @@
 //! falls from 25 blocks to 18 (llvm-mca: a paired block costs 0.92-1.09
 //! times a single one on Skylake to Zen 4). SSE4.1 hashes two inputs one
 //! after the other, and the NEON and SME2 platforms have their own kernels
-//! for a partial chunk (q1), so [`takes`] admits AVX2 and AVX-512 alone.
-
-// Without the AVX2 and AVX-512 assembly, takes() is false and the rest unused.
-#![cfg_attr(not(any(blake3_avx2_ffi, blake3_avx512_ffi)), allow(unused_variables, dead_code, unreachable_code))]
+//! for a partial chunk (`k2` + `c1` / `q2..q9`), so [`takes`] admits AVX2 and AVX-512 alone.
 
 use crate::platform::{Platform, words_from_le_bytes_32};
 use crate::{BLOCK_LEN, CHUNK_END, CHUNK_LEN, CHUNK_START, CVWords, OUT_LEN};
@@ -26,17 +23,13 @@ pub(crate) fn takes(platform: Platform, len: usize) -> bool {
     takes_platform(platform) && (CHUNK_LEN + BLOCK_LEN + 1..2 * CHUNK_LEN).contains(&len)
 }
 
-/// Whether [`hash_many_blocks`] runs on `platform`: AVX2 or AVX-512, whose
-/// assembly is in this build.
+/// Whether the paired-chunk optimization (`parent` and wide `hash_many`
+/// prefix batching) runs on `platform`: AVX2 or AVX-512, whose assembly is in
+/// this build. (`hash_many_blocks` itself also dispatches `Platform::SSE41`
+/// assembly directly on x86-64.)
 #[inline]
 pub(crate) fn takes_platform(platform: Platform) -> bool {
-    match platform {
-        #[cfg(blake3_avx2_ffi)]
-        Platform::AVX2 => true,
-        #[cfg(blake3_avx512_ffi)]
-        Platform::AVX512 => true,
-        _ => false,
-    }
+    matches!(platform, Platform::AVX2 | Platform::AVX512)
 }
 
 /// The chaining values of `input`'s two chunks, at `chunk_counter` and the
@@ -46,30 +39,36 @@ pub(crate) fn parent(input: &[u8], key: &CVWords, chunk_counter: u64, flags: u8,
     let (whole, partial) = input.split_at(CHUNK_LEN);
     let paired = partial.len().div_ceil(BLOCK_LEN) - 1;
     let mut out = [0u8; BLOCK_LEN];
-    // Sound: each pointer reaches `blocks` whole blocks (the whole chunk's
-    // 16; the partial chunk's `paired`, all but its last), `out` has room
-    // for the values, and `takes` admitted only a platform the CPU has.
+    // The first `paired` blocks of both chunks, side by side.
+    let mut halfway = [0u8; 2 * OUT_LEN];
+    // Sound: each pointer reaches `paired` whole blocks, `halfway` holds 2 CVs, and `takes` verified AVX2/AVX-512.
     unsafe {
-        // The first `paired` blocks of both chunks, side by side.
-        let mut halfway = [0u8; 2 * OUT_LEN];
         hash_many_blocks(platform, &[whole.as_ptr(), partial.as_ptr()], paired, key, chunk_counter, true, flags, CHUNK_START, 0, &mut halfway);
-        // The whole chunk's other blocks, from its chaining value so far.
-        let cv = words_from_le_bytes_32(halfway[..OUT_LEN].try_into().unwrap());
-        let rest = whole[paired * BLOCK_LEN..].as_ptr();
-        hash_many_blocks(platform, &[rest], CHUNK_LEN / BLOCK_LEN - paired, &cv, chunk_counter, false, flags, 0, CHUNK_END, &mut out[..OUT_LEN]);
-        // The partial chunk's last block, zero-padded.
-        let mut cv = words_from_le_bytes_32(halfway[OUT_LEN..].try_into().unwrap());
-        let last = &partial[paired * BLOCK_LEN..];
-        let mut block = [0u8; BLOCK_LEN];
-        block[..last.len()].copy_from_slice(last);
-        platform.compress_in_place(&mut cv, &block, last.len().to_le_bytes()[0], chunk_counter + 1, flags | CHUNK_END);
-        out[OUT_LEN..].copy_from_slice(&crate::hasher::le_bytes(&cv));
     }
+    // The whole chunk's other blocks, from its chaining value so far.
+    let cv = words_from_le_bytes_32(halfway[..OUT_LEN].try_into().unwrap());
+    let rest = whole[paired * BLOCK_LEN..].as_ptr();
+    // Sound: `rest` reaches `16 - paired` whole blocks inside `whole`, `out[..OUT_LEN]` holds 1 CV, and `takes` verified AVX2/AVX-512.
+    unsafe {
+        hash_many_blocks(platform, &[rest], CHUNK_LEN / BLOCK_LEN - paired, &cv, chunk_counter, false, flags, 0, CHUNK_END, &mut out[..OUT_LEN]);
+    }
+    // The partial chunk's last block, zero-padded with 16-byte stores to avoid
+    // store-to-load forwarding stalls on x86-64 (as in `chunk_root::pad_block`).
+    let mut cv = words_from_le_bytes_32(halfway[OUT_LEN..].try_into().unwrap());
+    let last = &partial[paired * BLOCK_LEN..];
+    #[repr(align(64))]
+    struct Padded([core::mem::MaybeUninit<u8>; BLOCK_LEN]);
+    let mut padded = Padded([core::mem::MaybeUninit::uninit(); BLOCK_LEN]);
+    crate::chunk_root::pad_block(&mut padded.0, last);
+    // Sound: `pad_block` initialized all 64 bytes of `padded.0`.
+    let block: &[u8; BLOCK_LEN] = unsafe { &*(padded.0.as_ptr().cast::<[u8; BLOCK_LEN]>()) };
+    platform.compress_in_place(&mut cv, block, u8::try_from(last.len()).expect("last block <= 64"), chunk_counter + 1, flags | CHUNK_END);
+    out[OUT_LEN..].copy_from_slice(&crate::hasher::le_bytes(&cv));
     out
 }
 
-/// The platform's assembly `hash_many`, with the block count at run time
-/// (AVX2 and AVX-512; elsewhere each input in turn).
+/// The platform's x86-64 assembly `hash_many` (AVX-512, AVX2, and SSE4.1) with
+/// the block count at run time.
 ///
 /// # Safety
 ///
@@ -97,7 +96,6 @@ pub(crate) unsafe fn hash_many_blocks(
     assert!(inputs.len() <= out.len() / OUT_LEN && (1..=CHUNK_LEN / BLOCK_LEN).contains(&blocks));
     // Incrementing counters only where the assembly is proved for them (#45).
     let width = match platform {
-        #[cfg(blake3_avx512_ffi)]
         Platform::AVX512 => 16,
         _ => 8,
     };
@@ -106,42 +104,25 @@ pub(crate) unsafe fn hash_many_blocks(
         "incrementing counters at {blocks} blocks and {} inputs: outside the proofs",
         inputs.len()
     );
-    #[cfg(all(test, feature = "std"))]
+    #[cfg(test)]
     let _ = BLOCKS_CALLS.try_with(|c| c.borrow_mut().push((blocks, inputs.len())));
-    #[cfg(all(test, feature = "std"))]
-    crate::record_hash_many_call(blocks, inputs.len());
-    if !takes_platform(platform) {
-        // Elsewhere one input after another on the platform's compression
-        // (for the tests of hash_many's batches on every platform).
-        for (i, &p) in inputs.iter().enumerate() {
-            let mut cv = *key;
-            for b in 0..blocks {
-                // Sound: `p` reaches `blocks` blocks.
-                let block: &[u8; BLOCK_LEN] = unsafe { &*(p.add(b * BLOCK_LEN) as *const [u8; BLOCK_LEN]) };
-                let f = flags | if b == 0 { flags_start } else { 0 } | if b + 1 == blocks { flags_end } else { 0 };
-                platform.compress_in_place(&mut cv, block, u8::try_from(BLOCK_LEN).unwrap(), counter + if increment { i as u64 } else { 0 }, f);
-            }
-            out[i * OUT_LEN..][..OUT_LEN].copy_from_slice(&crate::hasher::le_bytes(&cv));
-        }
-        return;
-    }
-    let (n, input, key, out) = (inputs.len(), inputs.as_ptr(), key.as_ptr(), out.as_mut_ptr());
-    match platform {
-        #[cfg(blake3_avx2_ffi)]
-        // Sound: `Platform::AVX2` proves AVX2 support; `inputs` holds valid `blocks`-block pointers and `out` was asserted to hold `n * OUT_LEN` bytes.
-        Platform::AVX2 => unsafe {
-            crate::avx2::ffi::blake3_servil_hash_many_avx2(input, n, blocks, key, counter, increment, flags, flags_start, flags_end, out)
-        },
-        #[cfg(blake3_avx512_ffi)]
-        // Sound: `Platform::AVX512` proves AVX-512F+VL support; `inputs` holds valid `blocks`-block pointers and `out` was asserted to hold `n * OUT_LEN` bytes.
-        Platform::AVX512 => unsafe {
-            crate::avx512::ffi::blake3_servil_hash_many_avx512(input, n, blocks, key, counter, increment, flags, flags_start, flags_end, out)
-        },
-        _ => unreachable!("takes_platform admitted AVX2 or AVX-512"),
-    }
+    let (n, input, key_ptr, out_ptr) = (inputs.len(), inputs.as_ptr(), key.as_ptr(), out.as_mut_ptr());
+    type HashManyFn = unsafe extern "sysv64" fn(*const *const u8, usize, usize, *const u32, u64, bool, u8, u8, u8, *mut u8);
+    // Select the assembly entry point once so the test kernel-identity
+    // record and the actual FFI call cannot diverge (#570).
+    let entry: HashManyFn = match platform {
+        Platform::AVX512 => crate::avx512::ffi::blake3_servil_hash_many_avx512,
+        Platform::AVX2 => crate::avx2::ffi::blake3_servil_hash_many_avx2,
+        Platform::SSE41 => crate::sse41::ffi::blake3_servil_hash_many_sse41,
+    };
+    #[cfg(test)]
+    crate::record_hash_many_call(blocks, n);
+    crate::ran_kernel_width(entry as *const (), n);
+    // Sound: `platform` proves ISA support for `entry`; `inputs` holds valid `blocks`-block pointers and `out` was asserted to hold `n * OUT_LEN` bytes.
+    unsafe { entry(input, n, blocks, key_ptr, counter, increment, flags, flags_start, flags_end, out_ptr) }
 }
 
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 std::thread_local! {
     /// `(blocks, inputs.len())` calls to `hash_many_blocks` on this thread, for dispatch tests.
     pub(crate) static BLOCKS_CALLS: core::cell::RefCell<std::vec::Vec<(usize, usize)>> = const { core::cell::RefCell::new(std::vec::Vec::new()) };

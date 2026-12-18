@@ -12,7 +12,7 @@ fn splitting_work_across_threads_preserves_each_message() {
         for count in (0..=40).chain([127, 128, 129]) {
             let lens = [0, 1, 64, 1024, 1025, 16383, 16384, 16385];
             for len in lens {
-                let mut batch = Batch::new(len, count);
+                let mut batch = OwnedBatch::new(len, count);
                 let mut expected = Vec::new();
                 for i in 0..count {
                     let m = batch.message_mut(i);
@@ -44,7 +44,7 @@ fn splitting_work_across_threads_preserves_each_message() {
             }
         }
         for len in [SPLIT / 2 - 64, SPLIT / 2, SPLIT / 2 + 1, SPLIT - 1, SPLIT, SPLIT + 1, 2 * SPLIT + 1] {
-            let mut batch = Batch::new(len, 2);
+            let mut batch = OwnedBatch::new(len, 2);
             let mut expect = [[0; 32]; 2];
             for (i, e) in expect.iter_mut().enumerate() {
                 let m = batch.message_mut(i);

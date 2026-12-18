@@ -4,9 +4,11 @@ Cargo resolves four tiny path packages and writes their real lockfile. The
 fixtures have no registry dependencies and never compile code.
 """
 from pathlib import Path
+import hashlib
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -16,8 +18,6 @@ MANIFESTS = {
     "version/Cargo.toml": ("blake3-servil-version", ""),
     "Cargo.toml": ("blake3-servil-core", 'blake3-servil-version = { version = "=0.8.0+dev", path = "version" }'),
     "threads/Cargo.toml": ("blake3-servil", 'blake3-servil-core = { version = "=0.8.0+dev", path = ".." }'),
-    "b3sum/Cargo.toml": ("b3sums", 'blake3 = { version = "=0.8.0+dev", path = "../threads", package = "blake3-servil" }'),
-    "capi/Cargo.toml": ("blake3-servil-c", 'blake3-servil = { path = "..", package = "blake3-servil-core" }'),
 }
 
 
@@ -41,36 +41,92 @@ class Versions(unittest.TestCase):
         shutil.copyfile(SCRIPT.with_name("release_artifacts.py"), self.root / "tools/release_artifacts.py")
         shutil.copyfile(SCRIPT.with_name("blake3_ref.py"), self.root / "tools/blake3_ref.py")
         (self.root / "CHANGELOG.md").write_text("# blake3-servil 0.8.0+" + "a" * 40 + ", against official BLAKE3\n")
-        (self.root / "capi/b3.h").write_text(f'#define B3_VERSION "{DEV}"\n')
-        self.run_command("cargo", "generate-lockfile", "--offline", "--manifest-path", "b3sum/Cargo.toml")
         (self.root / "tools/release").mkdir()
         (self.root / "tools/release/Cargo.lock").write_text(
-            (self.root / "b3sum/Cargo.lock").read_text()
-            + f'\n[[package]]\nname = "blake3-servil-c"\nversion = "{DEV}"\ndependencies = [\n "blake3-servil-core",\n]\n'
+            f'version = 4\n'
+            f'\n[[package]]\nname = "blake3-servil-version"\nversion = "{DEV}"\n'
+            f'\n[[package]]\nname = "blake3-servil-core"\nversion = "{DEV}"\ndependencies = [\n "blake3-servil-version",\n]\n'
+            f'\n[[package]]\nname = "blake3-servil"\nversion = "{DEV}"\ndependencies = [\n "blake3-servil-core",\n]\n'
         )
+        support = tempfile.TemporaryDirectory(dir="/dev/shm" if Path("/dev/shm").is_dir() else None)
+        self.addCleanup(support.cleanup)
+        support_dir = Path(support.name)
+        # Install a self-contained deterministic git-bolt stub + post-commit
+        # hook outside self.root so fixture repos stay clean while exercising
+        # the real digest-bound +blake3-<64-hex> default path even on CI
+        # runners without git-bolt preinstalled.
+        self.bolt_bin = support_dir / "bin"
+        self.bolt_bin.mkdir()
+        self.stub_bolt = self.bolt_bin / "git-bolt"
+        self.stub_bolt.write_text(
+            f"#!{sys.executable}\n"
+            "import hashlib, subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "cmd, rev = args[0], args[1]\n"
+            'sha = subprocess.check_output(["git", "rev-parse", "--verify", rev + "^{commit}"], text=True).strip()\n'
+            'raw = subprocess.check_output(["git", "cat-file", "-p", sha], text=True)\n'
+            'if "bolt-tree blake3 " not in raw.split("\\n\\n", 1)[0]:\n'
+            '    sys.stderr.write("error: unstamped commit\\n")\n'
+            "    sys.exit(1)\n"
+            'bid = hashlib.sha256(("bolt:" + sha).encode()).hexdigest()\n'
+            'if cmd == "id": print(bid); sys.exit(0)\n'
+            'if cmd in ("check", "verify"): print("OK", rev, bid); sys.exit(0)\n'
+            "sys.exit(2)\n"
+        )
+        self.stub_bolt.chmod(0o755)
+        hooks = support_dir / "hooks"
+        hooks.mkdir()
+        post_commit = hooks / "post-commit"
+        post_commit.write_text(
+            f"#!{sys.executable}\n"
+            "import hashlib, subprocess\n"
+            'sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()\n'
+            'raw = subprocess.check_output(["git", "cat-file", "-p", sha], text=True)\n'
+            'hdr, body = raw.split("\\n\\n", 1)\n'
+            'if "bolt-tree blake3 " in hdr: raise SystemExit(0)\n'
+            "lines = hdr.splitlines()\n"
+            'tree = next(l.split()[1] for l in lines if l.startswith("tree "))\n'
+            'parents = [l.split()[1] for l in lines if l.startswith("parent ")]\n'
+            'tb3 = hashlib.sha256(("tree:" + tree).encode()).hexdigest()\n'
+            'extra = [f"bolt-tree blake3 {tree} {tb3}"] + [f"bolt-parent blake3 " + hashlib.sha256(("p:" + p).encode()).hexdigest() for p in parents]\n'
+            'new_raw = "\\n".join(lines + extra) + "\\n\\n" + body\n'
+            'new_sha = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"], input=new_raw, text=True, check=True, capture_output=True).stdout.strip()\n'
+            'ref = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], text=True, capture_output=True).stdout.strip() or "HEAD"\n'
+            'subprocess.run(["git", "update-ref", ref, new_sha, sha], check=True)\n'
+        )
+        post_commit.chmod(0o755)
         self.git("init", "-q")
         self.git("config", "user.name", "Version test")
         self.git("config", "user.email", "version-test@example.invalid")
-        self.git("config", "core.hooksPath", str(self.root / "no-hooks"))
+        self.git("config", "core.hooksPath", str(hooks))
         self.git("config", "commit.gpgsign", "false")
         # A clone's remote can hold a credential: nothing the stamp prints may show it.
         self.git("remote", "add", "origin", "https://someone:a-secret-token@example.invalid/a-clone")
         self.git("add", ".")
         self.git("commit", "-qm", "fixture")
 
+    def _base_env(self, path=None, include_bolt=True):
+        env = dict(os.environ, CARGO_NET_OFFLINE="true", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        parts = []
+        if path:
+            parts.append(str(path))
+        if include_bolt:
+            parts.append(str(self.bolt_bin))
+        if parts:
+            env["PATH"] = os.pathsep.join(parts + [env["PATH"]])
+        return env
+
     def run_command(self, *args):
         return subprocess.run(args, cwd=self.root, text=True, capture_output=True, check=True,
-                              env=dict(os.environ, CARGO_NET_OFFLINE="true")).stdout.strip()
+                              env=self._base_env()).stdout.strip()
 
     def git(self, *args):
         return self.run_command("git", *args)
 
-    def stamp(self, arg, succeeds=True, path=None):
+    def stamp(self, *args, succeeds=True, path=None, include_bolt=True):
         """Run the tool; `path`: a folder searched for programs before the others."""
-        env = dict(os.environ, CARGO_NET_OFFLINE="true")
-        if path:
-            env["PATH"] = f"{path}{os.pathsep}{env['PATH']}"
-        result = subprocess.run(["python3", "tools/gen-ver.py", arg], cwd=self.root,
+        env = self._base_env(path=path, include_bolt=include_bolt)
+        result = subprocess.run(["python3", "tools/gen-ver.py", *args], cwd=self.root,
                                 text=True, capture_output=True, env=env)
         self.assertEqual(result.returncode == 0, succeeds, result.stdout + result.stderr)
         return result.stdout + result.stderr
@@ -81,16 +137,19 @@ class Versions(unittest.TestCase):
         full = "99.1.2+" + parent
         output = self.stamp("99.1.2")
         version_commit = self.git("rev-parse", "HEAD")
+        expected_bid = hashlib.sha256(("bolt:" + version_commit).encode()).hexdigest()
+        expected_tag = f"v99.1.2+blake3-{expected_bid}"
         self.assertEqual(self.git("rev-parse", "HEAD^"), parent)
-        self.assertEqual(self.git("rev-parse", "v" + full), version_commit)
+        self.assertEqual(self.git("rev-parse", expected_tag + "^{commit}"), version_commit)
+        self.assertEqual(self.git("cat-file", "-t", "refs/tags/" + expected_tag), "tag")
+        self.assertIn(expected_tag, output)
         self.assertIn(f'blake3-servil-core = {{ git = "https://example.invalid/repo", rev = "{version_commit}", version = "={full}" }}', output)
         self.assertIn(f'blake3-servil = {{ git = "https://example.invalid/repo", rev = "{version_commit}", version = "={full}" }}', output)
         self.assertNotIn("a-secret-token", output)
         self.assertNotIn("a-clone", output)
         for path in MANIFESTS:
             self.assertIn(f'version = "{full}"', (self.root / path).read_text())
-        self.assertEqual((self.root / "b3sum/Cargo.lock").read_text().count(f'version = "{full}"'), 4)
-        self.assertEqual((self.root / "tools/release/Cargo.lock").read_text().count(f'version = "{full}"'), 5)
+        self.assertEqual((self.root / "tools/release/Cargo.lock").read_text().count(f'version = "{full}"'), 3)
         notes = (self.root / "CHANGELOG.md").read_text()
         self.assertTrue(notes.startswith(f"# blake3-servil {full},"))
         self.assertEqual(self.git("status", "--porcelain"), "")
@@ -119,8 +178,15 @@ class Versions(unittest.TestCase):
                 self.git("commit", "-qam", "the notes' title", "--allow-empty")
                 code = self.git("rev-parse", "HEAD")
                 number = "99.1." + str(len(title))
-                self.stamp(number)
-                release = release_artifacts.Release(f"v{number}+{code}", repo=str(self.root))
+                out = self.stamp(number)
+                tag = out.splitlines()[0].strip()
+                self.assertRegex(tag, rf"^v{number}\+blake3-[0-9a-f]{{64}}$")
+                orig_path = os.environ["PATH"]
+                os.environ["PATH"] = f"{self.bolt_bin}{os.pathsep}{orig_path}"
+                try:
+                    release = release_artifacts.Release(tag, repo=str(self.root))
+                finally:
+                    os.environ["PATH"] = orig_path
                 self.assertEqual(release.stamp_problems(code), [])
                 self.stamp("--dev")
 
@@ -197,42 +263,6 @@ class Versions(unittest.TestCase):
     def files(self):
         return {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file() and ".git" not in p.parts and "__pycache__" not in p.parts}
 
-    def test_a_stamp_the_release_check_would_refuse_is_undone(self):
-        # Cargo writes b3sum's lock anew and drops a comment in it: a line
-        # removed, which the release check allows no version commit. The
-        # check before the stamp passes; the stamp made its commit and its
-        # tag, and the release check then refused them.
-        lock = self.root / "b3sum/Cargo.lock"
-        lock.write_text(lock.read_text() + "# a note someone left\n")
-        self.git("commit", "-qam", "a comment in b3sum's lock")
-        self.stamp("--check")
-        head, before = self.git("rev-parse", "HEAD"), self.files()
-        said = self.stamp("0.9.0", succeeds=False)
-        self.assertIn("the stamp is undone", said)
-        self.assertIn("b3sum/Cargo.lock has lines added or removed", said)
-        self.assertEqual(self.git("rev-parse", "HEAD"), head)
-        self.assertEqual(self.git("tag", "-l"), "")
-        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=no"), "")
-        self.assertEqual(self.files(), before)
-
-    def test_a_stamp_that_stops_after_writing_puts_the_files_back(self):
-        # Cargo's update of b3sum's lock comes after the manifests are
-        # written, and can fail (no network, a registry that is away): the
-        # tree was left stamped in part, with no commit.
-        with tempfile.TemporaryDirectory() as bin:
-            cargo = Path(bin) / "cargo"
-            cargo.write_text("#!/bin/sh\necho 'cargo: it does not work today' >&2\nexit 101\n")
-            cargo.chmod(0o755)
-            for arg in ("0.9.0", "--dev"):
-                with self.subTest(arg=arg):
-                    if arg == "--dev":
-                        self.stamp("0.9.0")
-                    head, before = self.git("rev-parse", "HEAD"), self.files()
-                    self.stamp(arg, succeeds=False, path=bin)
-                    self.assertEqual(self.files(), before)
-                    self.assertEqual(self.git("rev-parse", "HEAD"), head)
-                    self.assertEqual(self.git("status", "--porcelain", "--untracked-files=no"), "")
-
     def stand_in(self, bin, program, script):
         """A program of that name in `bin` (a folder to search first):
         `script` is its shell, in which $real is the program it stands for."""
@@ -242,32 +272,21 @@ class Versions(unittest.TestCase):
 
     def test_a_stamp_that_stops_touches_nothing_but_its_own_files(self):
         # Someone saves a file of theirs while the stamp runs, and the
-        # stamp then stops. It put the whole tree back as Git had it, and
-        # undid a refused stamp with a hard reset: their work was gone.
+        # stamp then stops. It must put only its own stamped files back,
+        # leaving their work intact.
         theirs = self.root / "threads/src/lib.rs"
-        saves = "echo '// their work' >> ../threads/src/lib.rs"
-        lock = self.root / "b3sum/Cargo.lock"
-        lock.write_text(lock.read_text() + "# a note someone left\n")
-        self.git("commit", "-qam", "a comment in b3sum's lock")
-        cases = {
-            # Cargo fails after the manifests are written.
-            "cargo fails": ("cargo", f"{saves}\nexit 101", "", "cargo"),
-            # Cargo drops the lock's comment: the release check refuses the commit.
-            "the release check refuses": ("cargo", f'{saves}\nexec $real "$@"', "the stamp is undone", "b3sum/Cargo.lock has lines added or removed"),
-        }
-        for case, (program, script, *said) in cases.items():
-            with self.subTest(case=case), tempfile.TemporaryDirectory() as bin:
-                self.stand_in(bin, program, script)
-                head, before = self.git("rev-parse", "HEAD"), self.files()
-                out = self.stamp("0.9.0", succeeds=False, path=bin)
-                for words in said:
-                    self.assertIn(words, out)
-                self.assertEqual(self.git("rev-parse", "HEAD"), head)
-                self.assertEqual(self.git("tag", "-l"), "")
-                self.assertEqual(theirs.read_text(), "// their work\n", "their work is as they saved it")
-                self.assertEqual(self.git("status", "--porcelain", "--untracked-files=no"), "M threads/src/lib.rs")
-                theirs.write_text("")
-                self.assertEqual(self.files(), before)
+        saves = "echo '// their work' >> threads/src/lib.rs"
+        with tempfile.TemporaryDirectory() as bin:
+            self.stand_in(bin, "git", f'[ "$1" = commit ] && {{ {saves}; echo "git: no commit today" >&2; exit 1; }}\nexec $real "$@"')
+            head, before = self.git("rev-parse", "HEAD"), self.files()
+            out = self.stamp("0.9.0", succeeds=False, path=bin)
+            self.assertIn("no commit today", out)
+            self.assertEqual(self.git("rev-parse", "HEAD"), head)
+            self.assertEqual(self.git("tag", "-l"), "")
+            self.assertEqual(theirs.read_text(), "// their work\n", "their work is as they saved it")
+            self.assertEqual(self.git("status", "--porcelain", "--untracked-files=no"), "M threads/src/lib.rs")
+            theirs.write_text("")
+            self.assertEqual(self.files(), before)
 
     def test_a_stamp_whose_commit_or_tag_git_refuses_is_undone(self):
         # The commit can be refused (no identity, a lock on the index) and
@@ -302,15 +321,14 @@ class Versions(unittest.TestCase):
             self.assertEqual(self.git("status", "--porcelain", "--untracked-files=no"), "")
 
     def test_a_stamp_writes_nothing_where_a_line_to_replace_is_missing(self):
-        # The header's line is not as the stamp expects (carriage returns):
-        # both --check and a stamp refuse it consistently (#465), and nothing
-        # is written.
-        (self.root / "capi/b3.h").write_bytes(b'#define B3_VERSION "' + DEV.encode() + b'"\r\n')
-        self.git("commit", "-qam", "a header with carriage returns")
+        # A manifest's line is not as the stamp expects (carriage returns):
+        # a stamp refuses it without writing anything.
+        raw = (self.root / "threads/Cargo.toml").read_bytes().replace(b"\n", b"\r\n")
+        (self.root / "threads/Cargo.toml").write_bytes(raw)
+        self.git("commit", "-qam", "a manifest with carriage returns")
         before = self.files()
-        self.assertIn("capi/b3.h: B3_VERSION must be", self.stamp("--check", succeeds=False))
         said = self.stamp("0.9.0", succeeds=False)
-        self.assertIn("capi/b3.h: no line matches", said)
+        self.assertIn("threads/Cargo.toml: no line matches", said)
         self.assertIn("nothing is written", said)
         self.assertEqual(self.files(), before)
         self.assertEqual(self.git("tag", "-l"), "")
@@ -332,7 +350,7 @@ class Versions(unittest.TestCase):
         # checkout in put_back to fail too; byte-snapshot fallback still
         # restores every stamped file on disk (#465).
         with tempfile.TemporaryDirectory() as bin:
-            self.stand_in(bin, "cargo", f': > "{lock}"\nexec $real "$@"')
+            self.stand_in(bin, "git", f'[ "$1" = commit ] && : > "{lock}"\nexec $real "$@"')
             try:
                 self.stamp("0.9.0", succeeds=False, path=bin)
             finally:
@@ -387,8 +405,8 @@ class Versions(unittest.TestCase):
 
     def test_check_rejects_each_stale_copy(self):
         cases = [(path, f'version = "{DEV}"') for path in MANIFESTS if path != "Cargo.toml"]
-        cases += [(path, f'version = "={DEV}"') for path in ("Cargo.toml", "threads/Cargo.toml", "b3sum/Cargo.toml")]
-        cases += [("capi/b3.h", DEV), ("b3sum/Cargo.lock", DEV), ("tools/release/Cargo.lock", DEV)]
+        cases += [(path, f'version = "={DEV}"') for path in ("Cargo.toml", "threads/Cargo.toml")]
+        cases += [("tools/release/Cargo.lock", DEV)]
         for path, old in cases:
             with self.subTest(path=path, old=old):
                 file = self.root / path
@@ -396,23 +414,6 @@ class Versions(unittest.TestCase):
                 file.write_text(original.replace(old, old.replace(DEV, "0.7.0+dev"), 1))
                 self.assertIn(path, self.stamp("--check", succeeds=False))
                 file.write_text(original)
-        self.stamp("--check")
-
-    def test_check_holds_the_release_lock_to_b3sums(self):
-        # The crates ship the release lock's dependencies, and b3sum is
-        # tested with its own lock's: a package of b3sum's lock is in the
-        # release lock, the same version and the same archive.
-        b3sum, release = self.root / "b3sum/Cargo.lock", self.root / "tools/release/Cargo.lock"
-        package = '\n[[package]]\nname = "dependency"\nversion = "{}"\nsource = "registry+https://example.invalid"\nchecksum = "{}"\n'
-        ours, theirs = b3sum.read_text(), release.read_text()
-        b3sum.write_text(ours + package.format("1.2.3", "aa"))
-        self.assertIn("b3sum/Cargo.lock has dependency 1.2.3, and the release lock has none", self.stamp("--check", succeeds=False))
-        release.write_text(theirs + package.format("1.2.4", "aa"))
-        self.assertIn("the release lock has ['1.2.4']", self.stamp("--check", succeeds=False))
-        release.write_text(theirs + package.format("1.2.3", "bb"))
-        self.stamp("--check", succeeds=False)
-        # The same, beside a package of the libraries' tests alone.
-        release.write_text(theirs + package.format("1.2.3", "aa") + package.format("9.9.9", "cc").replace("dependency", "for-tests"))
         self.stamp("--check")
 
     def test_dirty_tree_is_unchanged(self):
@@ -428,9 +429,14 @@ class Versions(unittest.TestCase):
         a version typed in another script's passed the argument's check and
         was written into the manifests, for Cargo to refuse."""
         head = self.git("rev-parse", "HEAD")
-        for version in ("\u0669\u0669.\u0661.\u0662", "99.1", "99.1.2.3", "v99.1.2", "99.1.x", ""):
+        for version in ("\u0669\u0669.\u0661.\u0662", "99.1", "99.1.2.3", "v99.1.2", "99.1.x", "", "01.2.3", "1.02.3"):
             self.assertIn("usage: python3 tools/gen-ver.py", self.stamp(version, succeeds=False), version)
             self.assertEqual((self.git("rev-parse", "HEAD"), self.git("status", "--porcelain")), (head, ""), version)
+        # Numeric components past u64::MAX must be rejected before any write.
+        overflow = f"1.0.{1 << 64}"
+        self.assertIn("u64", self.stamp(overflow, succeeds=False))
+        self.assertEqual((self.git("rev-parse", "HEAD"), self.git("status", "--porcelain")), (head, ""))
+        self.assertEqual(self.git("tag", "-l"), "")
 
     def test_a_manifest_without_its_repository_still_stamps(self):
         manifest = self.root / "Cargo.toml"
@@ -456,11 +462,32 @@ class Versions(unittest.TestCase):
         self.stamp("99.1.2")
 
     def test_version_must_advance(self):
-        self.git("tag", "v99.1.2+" + "a" * 40)
+        self.git("tag", "v99.1.2+blake3-" + "a" * 64)
         before = self.git("rev-parse", "HEAD")
         self.assertIn("not newer", self.stamp("99.1.2", succeeds=False))
         self.assertEqual(self.git("rev-parse", "HEAD"), before)
         self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_missing_or_failing_git_bolt_fails_closed_and_rolls_back(self):
+        head, before = self.git("rev-parse", "HEAD"), self.files()
+        with tempfile.TemporaryDirectory() as bin:
+            bad_bolt = Path(bin) / "git-bolt"
+            bad_bolt.write_text("#!/bin/sh\necho 'git-bolt: check failed' >&2\nexit 1\n")
+            bad_bolt.chmod(0o755)
+            out = self.stamp("99.3.0", succeeds=False, path=bin)
+            self.assertIn("the stamp is undone: no tag is made", out)
+            self.assertIn("git-bolt check failed", out)
+            self.assertEqual(self.git("rev-parse", "HEAD"), head)
+            self.assertEqual(self.git("tag", "-l"), "")
+            self.assertEqual(self.files(), before)
+
+    def test_allow_sha1_tag_explicit_opt_in(self):
+        parent = self.git("rev-parse", "HEAD")
+        out = self.stamp("99.4.0", "--allow-sha1-tag")
+        version_commit = self.git("rev-parse", "HEAD")
+        legacy_tag = f"v99.4.0+{parent}"
+        self.assertEqual(out.splitlines()[0].strip(), legacy_tag)
+        self.assertEqual(self.git("rev-parse", legacy_tag + "^{commit}"), version_commit)
 
 
 if __name__ == "__main__":

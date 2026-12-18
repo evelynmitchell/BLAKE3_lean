@@ -16,10 +16,36 @@ reference manual, and cross-checked on the CPU (cross_check.py).
 
 import re
 import subprocess
+import mem_contract
 import terms
 from z3 import (BitVec, BitVecVal, Concat, Extract, LShR, RotateRight, ZeroExt,
                 SignExt, ULT, simplify, is_bv_value, BoolRef, Not, And, Or, If, UGE, ULE, Solver, unsat,
-                is_true, is_false, Z3_OP_UNINTERPRETED)
+                is_true, is_false, is_app_of, Z3_OP_EXTRACT, Z3_OP_UNINTERPRETED)
+
+
+def _rejoin_bytes(parts):
+    """Collapse little-endian byte Extracts of one BitVec back to the BitVec
+    itself (`Concat(x[8n-1:8n-8], ..., x[7:0]) == x`), and fold all-concrete
+    bytes directly to a BitVecVal. Prevents exponential AST growth when an
+    iterative kernel (e.g. AVX2 varlen chains) spills and reloads counters or
+    multi-step arithmetic through stack slots without calling simplify."""
+    n = len(parts)
+    if n == 1:
+        return parts[0]
+    if all(is_bv_value(p) for p in parts):
+        v = 0
+        for i, p in enumerate(parts):
+            v |= p.as_long() << (8 * i)
+        return BitVecVal(v, 8 * n)
+    p0 = parts[0]
+    if is_app_of(p0, Z3_OP_EXTRACT) and p0.params() == [7, 0]:
+        x = p0.arg(0)
+        if x.size() == 8 * n and all(
+            is_app_of(p, Z3_OP_EXTRACT) and p.arg(0).eq(x) and p.params() == [8 * i + 7, 8 * i]
+            for i, p in enumerate(parts)
+        ):
+            return x
+    return Concat(*reversed(parts))
 
 
 class Unproved(Exception):
@@ -51,6 +77,12 @@ def decide(m, cond):
     (on data)."""
     if isinstance(cond, bool):
         return cond
+    if not lengths_only(m, cond):
+        hook = getattr(m, "decide_hook", None)
+        if hook is not None:
+            ans = hook(m, cond)
+            if ans is not None:
+                return ans
     c = simplify(cond)
     if is_true(c):
         return True
@@ -285,23 +317,17 @@ class Machine:
 
     # Memory.
     def access(self, addr, n, write):
-        if not isinstance(addr, Ptr):
-            raise Unproved(f"access through a non-pointer {addr}")
-        r = self.regions.get(addr.region)
-        if r is None:
-            raise Unproved(f"access to {addr.region}, which is not memory")
-        lo = r.lo if r.name != "stack" else self.x["sp"].offset
-        if isinstance(addr.offset, int) and isinstance(r.size, int):
-            inside = lo <= addr.offset and addr.offset + n <= r.size
-        else:
-            # Offsets and sizes on lengths: in bounds under the run's assumptions.
-            off = as_bv(addr.offset)
-            inside = _in_bounds(self, as_bv(lo), off, n, as_bv(r.size))
-        if not inside:
-            raise Unproved(f"{'write' if write else 'read'} of {n} bytes at {addr} outside [{lo}, {r.size})")
-        if write and not r.writable:
-            raise Unproved(f"write to read-only {r.name}")
-        return r
+        return mem_contract.check_memory_access(
+            self.regions,
+            self.x.get("sp"),
+            addr,
+            n,
+            write,
+            ptr_cls=Ptr,
+            err_cls=Unproved,
+            require_concrete_offset=False,
+            symbolic_in_bounds=lambda lo, off, sz, rsize: _in_bounds(self, as_bv(lo), as_bv(off), sz, as_bv(rsize)),
+        )
 
     def _read_bytes(self, r, addr, n):
         parts = []
@@ -338,7 +364,7 @@ class Machine:
                 return parts[0][0]
         if any(isinstance(p, tuple) for p in parts):
             raise Unproved(f"partial read of a stored pointer at {addr}")
-        return Concat(*reversed(parts)) if n > 1 else parts[0]
+        return _rejoin_bytes(parts)
 
     def load_words(self, addr, words):
         """Load `words` 32-bit lanes from `addr` with one bounds check."""
@@ -346,7 +372,7 @@ class Machine:
         parts = self._read_bytes(r, addr, 4 * words)
         if any(isinstance(p, tuple) for p in parts):
             raise Unproved(f"partial read of a stored pointer at {addr}")
-        return [Concat(parts[4 * i + 3], parts[4 * i + 2], parts[4 * i + 1], parts[4 * i]) for i in range(words)]
+        return [_rejoin_bytes(parts[4 * i : 4 * i + 4]) for i in range(words)]
 
     def load_raw(self, addr):
         """The byte at `addr` as memory holds it: data, or a stored pointer's piece."""
@@ -374,6 +400,8 @@ class Machine:
                     r.offset_terms[k] = t
                 r.bytes[k] = (val, i)
             return
+        is_const = is_bv_value(val)
+        v_int = val.as_long() if is_const else 0
         for i in range(n):
             if base_int:
                 k = addr.offset + i
@@ -381,7 +409,7 @@ class Machine:
             else:
                 k, t = key_and_term((addr + i).offset)
                 r.offset_terms[k] = t
-            r.bytes[k] = Extract(8 * i + 7, 8 * i, val)
+            r.bytes[k] = BitVecVal((v_int >> (8 * i)) & 0xFF, 8) if is_const else Extract(8 * i + 7, 8 * i, val)
 
 
 import platform

@@ -42,7 +42,7 @@ NEXTEST = "cmd:cargo-nextest"
 # the Rust tests read (test_vectors/lean_vectors.json).
 LEAN_VECTORS = ("(cd tools/verify/lean && lake build vectors && .lake/build/bin/vectors ../../../test_vectors/lean_vectors.json)"
                 " && git diff --exit-code test_vectors/lean_vectors.json")
-SHUTTLE = "--test shuttle_finish --test shuttle_park --test shuttle_waker --test shuttle_pipeline --test shuttle_source"
+SHUTTLE = "--test shuttle_finish --test shuttle_park --test shuttle_waker --test shuttle_pipeline --test shuttle_source_ring"
 
 
 def check(name, layer, command, needs=(), cwd=".", tier="quick", minutes=30):
@@ -69,18 +69,14 @@ CHECKS = [
           ["py:z3"]),
     check("unsafe_reasons", "unsafe Rust", "python3 tools/unsafe_reasons.py"),
     check("contracts", "Machine-code proofs (Z3)", "python3 tools/contracts.py"),
-    check("core_tests", "Rust tests", "cargo nextest run --release --lib --tests", [NEXTEST]),
-    check("threads_tests", "Rust tests", "cargo nextest run --release", [NEXTEST], cwd="threads"),
+    check("core_tests", "Rust tests", "cargo nextest run --release -p blake3-servil-core --lib --tests", [NEXTEST]),
+    check("threads_tests", "Rust tests", "cargo nextest run --release -p blake3-servil", [NEXTEST]),
     check("test_vectors", "Rust tests", "cargo nextest run --release --manifest-path test_vectors/Cargo.toml", [NEXTEST]),
-    check("b3sum_tests", "Rust tests", "cargo nextest run --release --manifest-path b3sum/Cargo.toml", [NEXTEST]),
-    check("capi_tests", "Rust tests", "cargo nextest run --release --manifest-path capi/Cargo.toml",
-          [NEXTEST, "cmd:cargo-capi", "cmd:pkg-config"]),
-    check("shuttle", "Thread schedules", f"RUSTFLAGS='--cfg shuttle' cargo test --release {SHUTTLE}", cwd="threads"),
+    check("shuttle", "Thread schedules", f"RUSTFLAGS='--cfg shuttle' cargo test -p blake3-servil --release {SHUTTLE}"),
     check("pipeline_controls", "Thread schedules", "python3 tools/pipeline_model_controls.py", minutes=60),
     check("waker_order", "Thread schedules", "python3 tools/check-waker-order.py", ["target:aarch64-apple-darwin"]),
     check("tla_models", "Thread schedules", "python3 tools/verify/tla/check.py", ["cmd:java", "cmd:cargo"], minutes=30),
     check("herd_models", "Thread schedules", "python3 tools/verify/herd/check.py", ["cmd:git", "cmd:dune", "cmd:menhir"]),
-    check("b3sum_controls", "b3sum I/O", "python3 tools/b3sum_controls.py", [NEXTEST], minutes=60),
     prove("prove_hybrid", "prove_hybrid.py", [ARM_AS]),
     prove("prove_sme2", "prove_sme2.py chunks chunks_at messages parents xof chunks_x2 every chunks_at_every parents_every xof_every "
           "messages_every messages1_every x2_every", [ARM_AS]),
@@ -91,15 +87,13 @@ CHECKS = [
     prove("prove_output_aarch64", "prove_output_aarch64.py", [ARM_AS]),
     prove("prove_packed_x86", "prove_packed_x86.py"),
     prove("prove_packed_aarch64", "prove_packed_aarch64.py", [ARM_AS]),
-    prove("prove_counter_x86", "prove_counter_x86.py"),
-    prove("prove_counter_aarch64", "prove_counter_aarch64.py", [ARM_AS]),
+    prove("prove_riscv", "prove_riscv.py"),
+    prove("prove_thumb", "prove_thumb.py"),
     prove("proof_mutants", "mutants.py", [ARM_AS]),
     check("kani_contracts", "Kernel contracts (Kani)", "python3 tools/verify/kani/check.py", ["cmd:cargo", "cmd:rustup"],
           tier="long", minutes=60),
     prove("cross_check_arm", "cross_check.py", ["arch:aarch64"], minutes=60),
     prove("cross_check_x86", "cross_check_x86.py", ["arch:x86_64"], minutes=60),
-    check("mutants", "Tests of the tests", "python3 tools/mutants/check.py --whole", [NEXTEST, "cmd:cargo-mutants"],
-          tier="long", minutes=240),
 ]
 
 

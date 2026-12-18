@@ -6,7 +6,7 @@
 //! buffers with exact capacity). Note that types with internal block/line
 //! padding (such as `Packed`) still have logical padding before the allocation
 //! end; this test targets exact-sized byte buffers and slice boundaries.
-#![cfg(all(feature = "std", unix))]
+#![cfg(any(unix, target_os = "windows"))]
 
 #[path = "../tools/guard_alloc_common.rs"]
 mod guard_alloc_common;
@@ -39,7 +39,7 @@ fn guard_allocator_places_byte_buffers_flush_against_prot_none_page() {
         let end = (buf.as_ptr() as usize) + buf.capacity();
         assert_eq!(end % ps, 0, "1-byte aligned buffer of len {len} must sit flush against trailing PROT_NONE page");
     }
-    verify_guard_page_faults_on_overread();
+    verify_guard_page_faults_on_overread("guard_allocator_places_byte_buffers_flush_against_prot_none_page");
 }
 
 #[test]
@@ -131,29 +131,56 @@ fn core_operations_never_overread_or_overwrite_under_guard_pages() {
         assert_eq!(d, &official(Mode::Plain, &payloads[i]), "hash_each {i}");
     }
 
-    let mut batch = Batch::new(1024, 33);
-    for i in 0..33 {
-        let mut msg = vec![0u8; 1024];
+    let mut batch_storage = vec![Block::ZERO; 16 * 33];
+    let batch = Batch::from_blocks_with(&mut batch_storage, 1024, |i, msg| {
         for (j, b) in msg.iter_mut().enumerate() {
             *b = low_byte(i * 19 + j);
         }
-        batch.set(i, &msg);
-    }
+    });
     let mut batch_out = vec![[0u8; 32]; batch.len()];
     hash_many(Mode::Plain, &batch, &mut batch_out);
     for i in 0..batch.len() {
         let expected: Vec<u8> = (0..1024).map(|j| low_byte(i * 19 + j)).collect();
         assert_eq!(batch_out[i], official(Mode::Plain, &expected), "batch {i}");
     }
-    let mut packed = Packed::<32>::new(33);
+    let mut packed = vec![[0u8; 32]; 33];
     for i in 0..33 {
         let expected: [u8; 32] = core::array::from_fn(|j| low_byte(i * 19 + j));
         packed[i].copy_from_slice(&expected);
     }
     let mut packed_out = vec![[0u8; 32]; packed.len()];
-    hash_many(Mode::Plain, &packed, &mut packed_out);
+    hash_many(Mode::Plain, packed.as_slice(), &mut packed_out);
     for i in 0..packed.len() {
         let expected: [u8; 32] = core::array::from_fn(|j| low_byte(i * 19 + j));
         assert_eq!(packed_out[i], official(Mode::Plain, &expected), "packed {i}");
+    }
+
+    // 5. Packed64 + counter-tweaked BLINCS-0x63 APIs under exact-sized trailing guard pages.
+    let packed64: Vec<[u8; 64]> = (0..35).map(|i| core::array::from_fn(|j| low_byte(i * 23 + j * 7 + 1))).collect();
+    let mut packed64_out32 = vec![[0u8; 32]; packed64.len()];
+    hash_many(Mode::Plain, packed64.as_slice(), &mut packed64_out32);
+    for (i, msg) in packed64.iter().enumerate() {
+        assert_eq!(packed64_out32[i], official(Mode::Plain, msg), "packed64 full32 {i}");
+    }
+
+    let tree = TreeHasher::new(Mode::Plain);
+    let in16: Vec<[u8; 16]> = (0..35).map(|i| core::array::from_fn(|j| low_byte(i * 11 + j))).collect();
+    let ctrs: Vec<u64> = (0..35).map(|i| 0x0001_0000_FFFF_FFF0u64 + u64::try_from(i).unwrap()).collect();
+    let mut out16 = vec![[0u8; 16]; 35];
+    tree.compress_many_at_trunc16(&in16, &ctrs, &mut out16);
+    for i in 0..35 {
+        assert_eq!(out16[i], tree.compress_at(&in16[i], ctrs[i]).as_bytes()[..16], "tweak16 {i}");
+    }
+    let in32: Vec<[u8; 32]> = (0..35).map(|i| core::array::from_fn(|j| low_byte(i * 17 + j * 3))).collect();
+    tree.compress_many_32_sequential_trunc16(&in32, 0x0001_0000_FFFF_FFF8, &mut out16);
+    for i in 0..35 {
+        assert_eq!(out16[i], tree.compress_at(&in32[i], 0x0001_0000_FFFF_FFF8 + u64::try_from(i).unwrap()).as_bytes()[..16], "seq32 {i}");
+    }
+    tree.compress_chains_16_trunc16(&in16, &ctrs, 3, &mut out16);
+    tree.compress_chains_16_strided_trunc16(&in16, 100, 16, 3, &mut out16);
+    let mut out32 = vec![[0u8; 32]; 35];
+    tree.compress_counter_range(&in16[0], 0x0001_0000_FFFF_FFF8, &mut out32);
+    for i in 0..35 {
+        assert_eq!(out32[i], *tree.compress_at(&in16[0], 0x0001_0000_FFFF_FFF8 + u64::try_from(i).unwrap()).as_bytes(), "range16 {i}");
     }
 }

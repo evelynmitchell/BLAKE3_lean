@@ -7,3 +7,4 @@ publish = false
 
 [dependencies]
 blake3 = { path = "../", package = "blake3-servil-core" }
+

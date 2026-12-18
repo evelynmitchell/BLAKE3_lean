@@ -1,17 +1,23 @@
 #!/bin/sh
-# Usage: sh supercop/make-tarball.sh COMMIT
-# Pins crypto_hash/blake3/rust_servil to this fork's COMMIT, which must be on
-# GitHub (cargo fetches it from there), locks its dependencies, and writes
-# supercop/blake3-servil-<commit>.tar.gz in place of the last tarball.
+# Usage: sh supercop/make-tarball.sh RELEASE_COMMIT
+# Verifies that the assembly kernels under c/ match RELEASE_COMMIT (which must
+# be present locally), removes any prior supercop/blake3-servil-*.tar.gz, and
+# writes the deterministic zero-Rust SUPERCOP tarball
+# supercop/blake3-servil-supercop-<7-hex>.tar.gz via tools/supercop_export.py.
 set -e
-cd "$(dirname "$0")"
-rev=$(git rev-parse "$1")
-d=crypto_hash/blake3/rust_servil
-sed -i "s/rev = \"[0-9a-f]*\"/rev = \"$rev\"/" $d/Cargo.toml
-rm -f $d/Cargo.lock
-(cd $d && CARGO_TARGET_DIR=/tmp/make-tarball cargo generate-lockfile)
-grep -q "rev=$rev" $d/Cargo.lock
-tarball=blake3-servil-$(echo $rev | cut -c1-7).tar.gz
-rm -f blake3-servil-*.tar.gz
-tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='2026-01-01 00:00Z' -czf "$tarball" $d
-echo "$tarball:"; tar -tzf "$tarball"
+rev=${1:?usage: sh supercop/make-tarball.sh RELEASE_COMMIT}
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+full=$(git rev-parse --verify "${rev}^{commit}")
+if ! git diff --quiet "$full" -- c/; then
+  echo "error: c/ differs from $full; export from a checkout whose c/ matches $full" >&2
+  exit 1
+fi
+short=$(printf '%s' "$full" | cut -c1-7)
+tarball="supercop/blake3-servil-supercop-${short}.tar.gz"
+rm -f supercop/blake3-servil-*.tar.gz
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/supercop-export.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+python3 tools/supercop_export.py --out "$tmp/out" --rev "$full" --tarball "$tarball"
+sha256sum "$tarball" 2>/dev/null || shasum -a 256 "$tarball"
+python3 tools/blake3_ref.py "$tarball"

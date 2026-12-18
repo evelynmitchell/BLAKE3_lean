@@ -2,6 +2,7 @@
 """Controls for the contracts and declarations checked against rustdoc."""
 import unittest
 
+import api
 from api import check_traits, check_walk
 
 
@@ -43,6 +44,26 @@ class Contracts(unittest.TestCase):
     def test_an_omission_needs_a_reason(self):
         with self.assertRaisesRegex(ValueError, 'reason'):
             check_walk('walk', self.ops, self.walk.replace(': A live token must be consumed.', ''))
+
+    def test_hidden_impl_not_required_in_trait_contracts(self):
+        doc = {
+            "0": {"id": 0, "name": "Demo", "visibility": "public", "attrs": [],
+                  "docs": "Demo.\n\n# Trait implementations\n\n- `Clone` copies Demo.",
+                  "inner": {"struct": {"generics": {"params": []}, "impls": [1, 2]}}},
+            "1": {"id": 1, "name": None, "visibility": "default", "attrs": [],
+                  "inner": {"impl": {"trait": {"path": "Clone"}, "for": {"resolved_path": {"id": 0}}, "items": [], "generics": {"params": []}}}},
+            "2": {"id": 2, "name": None, "visibility": "default", "attrs": ["#[doc(hidden)]"],
+                  "inner": {"impl": {"trait": {"path": "PreparedSealed"}, "for": {"resolved_path": {"id": 0}}, "items": [], "generics": {"params": []}}}},
+        }
+        old = (getattr(api, "ix", None), getattr(api, "checking", False), list(api.out), set(api.seen), getattr(api, "covered", set()), getattr(api, "operations", set()))
+        try:
+            api.ix, api.checking, api.out, api.seen, api.covered, api.operations = doc, True, [], set(), set(), set()
+            api.show_type(doc["0"], "demo::Demo")
+            rendered = "\n".join(api.out)
+            self.assertIn("Implements: `Clone`.", rendered)
+            self.assertNotIn("PreparedSealed", rendered)
+        finally:
+            api.ix, api.checking, api.out, api.seen, api.covered, api.operations = old
 
 
 if __name__ == '__main__':

@@ -1,3 +1,855 @@
+# blake3-servil 0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822, against blake3-servil 0.19.0
+
+No public API changes from `0.19.0`. Drop-in upgrade for callers of `0.19.0`.
+
+## Added
+
+- **Tier 1 Windows x86-64 support (`x86_64-pc-windows-msvc` and `x86_64-pc-windows-gnu`) and Tier 2 Windows AArch64 support (`aarch64-pc-windows-msvc` and `aarch64-pc-windows-gnu`) (`9d5c6957`, `f8c9b910`, `9b4246b0`, `8ea089e7`):**
+  - Runs the exact same Z3-proved x86-64 SSE4.1/AVX2/AVX-512 and AArch64 NEON assembly kernels through `core::arch::global_asm!` with **zero C compiler** and **zero third-party runtime or build dependencies** (Windows x86-64 kernels cross the Rust-to-assembly boundary via `extern "sysv64"` so inner loops add no XMM register spills).
+  - Emits Microsoft x64 COFF `.pdata`/`.xdata` SEH unwind tables for all 52 stack-adjusting x86-64 assembly frames directly in `build.rs`, verified with `llvm-readobj --unwind` and live Windows `RtlLookupFunctionEntry` / `RtlVirtualUnwind` on Windows 11.
+  - Runs the full trailing guard-page `GlobalAlloc` test suites (`VirtualAlloc` + `PAGE_NOACCESS`), detached-stderr startup fail-stop tests, doctests, and `clippy` natively on Windows 11 (`AMD Ryzen 9 3900X`, 451/451 `cargo-nextest` tests passing) alongside full 96-round `bench-hashes` hardware measurements.
+  - Uses `Sleep(1)` during startup initialization wait on Windows so lower-priority initializers cannot be starved by a higher-priority waiter.
+- **Z3-proved AArch64 unrolled single-block `c1u` kernel (`b0c41a0a`):**
+  - Added a Z3-proved unrolled AArch64 NEON single-block compression kernel (`c1u`) for `TreeHasher` and SUPERCOP export, verified with full AArch64 `long-proofs` (`prove_hybrid` 573/573, `cross_check` 89/89, `mutants` 72/72).
+- **`git-bolt` digest-bound release tags by default (`d6f26d12`):**
+  - `tools/gen-ver.py`, `tools/release_artifacts.py`, and CI create and verify digest-bound `vX.Y.Z+blake3-<64-hex>` tags by default.
+
+## Fixed & Hardened
+
+- **Whole-repository two-family security and correctness audit fixes (`c783b86a`, `#672`):**
+  - **Unix post-`fork()` initialization barrier:** tagged the startup initialization sentinel with the active process ID so a child process forked after a parent finished `initialize()` cannot deadlock or skip self-test state on `fork()`.
+  - **Windows fail-stop watchdog:** added a 1-second `CreateThread` watchdog and architecture fail-stop instruction path so Windows self-test abort paths cannot hang even if exception handlers interfere.
+  - **AArch64 SME2 stack-fallback scratch zeroing:** scrubbed the stack-allocated CV scratch buffer before returning from the SME2 fallback path.
+  - **`update_each` preflight and unwind safety:** validated input shapes before dispatching worker chunks and drained in-flight work cleanly if a caller panics during unwind.
+  - **FFI and counter hygiene:** added explicit `_pad` bytes on `Input` for zero uninitialized padding across FFI boundaries, switched Tier-2 scalar counter increments to explicit `wrapping_add`, and cleared stale wakers in `Pipeline`'s `WaitFut`.
+- **Whole-repository simplicity and consistency pass (`3094a39a`, `#673`):**
+  - Replaced scattered object-format booleans in `build.rs` with an explicit `ObjFmt { MachO, Coff, Elf }` enum plus comment stripping, deduplicated `aarch64_parent_compress`, removed `mem::take` from `OutputReader::fill_one_block`, unified `packed_rem_serial_limit` into a single `match`, and removed redundant `is_batch` plumbing in `Pipeline::finish_multi_slot`.
+- **Merkle byte-stride guard (`a887a615`):**
+  - Guarded an unused byte-stride multiplication when `n < 8` in `compress_merkle_paths_trunc16` and tightened docstrings noted during the `0.19.0` audit.
+
+# blake3-servil 0.19.0+e312713f1377cb7fbcfaa8edfc3a3612133d3bf8, against blake3-servil 0.17.0
+
+If you use `throughput::hash`, change the name to `throughput::hash_blocks`.
+The arguments and result are unchanged. `convenience::hash` and
+`TreeHasher::hash` still take byte slices.
+
+The notes below cover changes since `0.17.0`. The migration guide distinguishes
+changes already present in the `0.18.0` crates from changes in `0.19.0`.
+
+## Added
+
+- **Z3-proved SME2 Merkle-16, SME2 sep-hybrid `h18`/`h19`, and fused Merkle-path Verify walkers (`b7a00d35`, `93c7b764`):**
+  - Added single-path (`compress_merkle_path_trunc16`) and 16-lane multi-path
+    (`compress_merkle_paths_trunc16`) fused Merkle-climb primitives across
+    AVX-512 (zero-spill `zmm16..zmm23` `avx512_tweak_merkle16`, stack frame
+    trimmed from `1,472 B` to `960 B`), AVX2, SSE4.1, AArch64 SME2
+    (`sme2_tweak_merkle16`, single `smstart`/`smstop` across the full climb),
+    AArch64 NEON, and Arm Cortex-M55 Helium MVE.
+  - Added Z3-proved AArch64 SME2 + NEON separate-region hybrid kernels
+    (`h18`/`h19`, `16` SME2 lanes + `2` or `3` NEON scalar/vector lanes with
+    zero cross-region interleaving) for counter-tweak `0`/`16`/`32`/`64`-byte
+    compression (`sme2_packed_tweak64_h19` dispatched at `g19 >= 4`),
+    `tweak_range0`, and `tweak_seq32`, plus 4-lane Cortex-M55 Helium MVE
+    `tweak_range0`.
+  - The packed kernel proofs check 248 x86-64 and 172 AArch64 cases against
+    the BLAKE3 specification, including bounded group and step counts.
+- **Z3-proved 8-lane AVX2 and 4-lane Cortex-M55 Helium MVE `xof_many` kernels (`1e7b5635`, `bb080a9a`):**
+  - Added 8-lane AVX2 and 4-lane Cortex-M55 Helium MVE `OutputReader::fill`
+    kernels for contiguous multi-block XOF output. Filling the next 4 KiB
+    of a continuous output stream was about 3.6× as fast on AMD EPYC 7443
+    as in `0.17.0`. On AMD Ryzen 7 9700X the time was unchanged.
+- **Deterministic zero-Rust SUPERCOP exporter (`70f96906`) and deterministic Step-9 release publisher (`tools/release_publish.py`):**
+  - `tools/supercop_export.py` exports reproducible, zero-Rust SUPERCOP C
+    bundles directly from proved repository assembly.
+  - `tools/release_publish.py` (`17056e66`) automates Step 9 of `CONTRIBUTING.md`
+    (verifying `tools/release-check.py`, `git-bolt` digest-bound tag
+    integrity, staged `.git` + `.cargo_vcs_info.json` inside every `.crate`,
+    `dist/` SHA-256/BLAKE3 inventory, CHANGELOG hygiene, topological 3-crate
+    `cargo publish --locked --no-verify`, immutable GitHub Release publication,
+    and post-publish `--published --rebuilt` byte-for-byte verification).
+  - The staged checkout for `0.18.0` omitted `.cargo_vcs_info.json` from
+    the crates.io archives. The release checks stopped publication of the
+    GitHub Release. The publisher now checks this metadata before upload.
+
+## Removed / Breaking (pre-1.0 API pruning for `0.19.0`)
+
+**From `0.18.0` to `0.19.0`** (`98df33a5`, `b90d602d`):
+
+- Both crates now call the aligned-input function `throughput::hash_blocks`.
+- `Packed<N>` and borrowed `[[u8; N]]` batches support 16, 32 and 64 bytes.
+  For other lengths, including 8, 24, 40 and 48 bytes, use
+  `Batch::from_blocks_with` or the owning `OwnedBatch` in `blake3-servil`.
+- For truncated ordinary hashes or counter ranges, call `hash_many` or
+  `TreeHasher::compress_counter_range` and take the first 16 bytes of each
+  result. Removed `TreeHasher::hash_many_trunc16`, `compress_counter_range_trunc16`,
+  `compress_chains_24_addr8_trunc16` and `find_counter_range_at`.
+- Both crates expose the same `TreeHasher` type. `TreeHasher::root_output`
+  is gone. For extended output, feed the message to a `Hasher` and call
+  `finalize_xof`. Empty messages retain their specialized SIMD kernels.
+- `Hasher::update_with` and `TreeHasher::subtree_halves` are internal.
+  For pooled updates, use `blake3_servil::throughput::update_multithreaded`.
+
+**Also changing from `0.17.0`** (`49e7f5f7`): earlier releases exposed
+`hash_many_trunc16`, `hash_pairs_16_trunc16`, `hash_merkle_path_16`,
+`hash_counter_range`, `hash_counter_range_trunc16`, `find_counter_range`,
+`hash_chains_32_trunc16` and `hash_chains_varlen_32_trunc16` as free functions
+and methods. Those calls and the full-width `TreeHasher::compress_many_at`
+and `compress_many_32_sequential` are gone.
+
+`TreeHasher::compress_merkle_path_trunc16` and `compress_merkle_paths_trunc16`
+walk one or several paths using a 32-byte child pair and a separate counter.
+They are **not drop-in replacements** for `hash_merkle_path_16`, which hashed
+48 bytes per level. To reproduce existing roots, keep the original prefix and
+index encoding, hash each 48-byte message in the original mode, and take the
+first 16 bytes at each level. See the [current API](docs/core-api.md).
+
+## Faster
+
+- **AVX2 9-lane (`p9`) counter-tweak hybrids & Zen 5 scalar `compress_in_place` (`bb080a9a`, `06050b98`, `b7a00d35`):**
+  - Added Z3-proved 9-lane (`8 AVX2 + 1 GPR`) `packed_tweak`, `range0`,
+    `seq32`, and strided `chain16` kernels for non-AVX-512 x86-64 CPUs.
+  - Kept AMD Zen 5 single-block `compress_in_place` (`block_len <= 32`) on
+    register-resident scalar GPR while keeping `block_len > 32` full-block
+    chunk tails on `avx512::compress_in_place` (avoiding `+11.0%` Zen 5
+    `OneMessage` `3839 B` regression while keeping SSE4.1 on Zen 3 and Ice
+    Lake) and trimmed `avx512_tweak_merkle16` register spills completely
+    (`93c7b764`).
+- **Streaming and Pipeline throughput (`618dd498`, `#660` `0d4fb7c4`):**
+  - `Hasher::update_reader` now grows its buffer progressively and uses
+    `length_hint` to choose the initial size. Reading 64 KiB from memory
+    was about 2.3× as fast on AMD Ryzen 7 9700X and 1.9× as fast on AMD
+    EPYC 7443 as in `0.17.0`, with or without a length hint. These tests
+    measure hashing and copying, not disk I/O.
+  - Added software prefetching on AArch64 and a fast path in `Pipeline`
+    for a message that fills one 64 KiB room. Keeping the hint together
+    with the pending message tag (`ce6ef5b3`) avoids extra stack traffic
+    when opening short messages in the EPYC 7443 benchmark build.
+  - Gated AArch64-only `ACTION_SME2` checks in `Pipeline::{push_member, publish_open}`
+    under `#[cfg(target_arch = "aarch64")]` (`#660` `0d4fb7c4`), restoring
+    zero regression on Intel Ice Lake `ContinuousMessages|256 B` against `0.17.0`
+    while keeping AArch64 codegen byte-identical.
+- The x86 packed proof harness now runs independent cases in parallel (`93c7b764`).
+
+## Simplified
+
+- **Core simplicity pass & retirement of pre-0x63 BLINCS APIs (`49e7f5f7`, `c05be17b`):**
+  - Removed retired pre-0x63 BLINCS kernels, generators, and proofs, and
+    unified packed dispatch, `Aligned128`, workspace lints, FFI cohesion, and
+    progressive `update_reader` (net `-4,100+` lines removed).
+- **Leaner CI (`9958e9c5`):**
+  - Dropped the redundant macOS PyPy job and path-scoped heavy ISA emulation
+    jobs to core/assembly/threads/CI changes.
+
+# blake3-servil 0.17.0+968b9db7b7d6c46bd3c50d5bea9b2d32b3f27a33, against blake3-servil 0.16.0
+
+What changed since `0.16.0`, each item with its issue or commit. Every
+figure names its machine.
+
+## Added
+
+- **Z3-proved 64-bit counter-tweak single-block SIMD primitives (`#651` `6483b1c3`):**
+  - Added general-purpose single-block (`<= 64 B`) counter-tweak primitives
+    across AVX-512 (x32/x16), AVX2 (x8), AArch64 pure 16-lane SME2, AArch64
+    NEON (p11/x4), and Arm Cortex-M33/M55 Helium MVE (plus matching
+    `TreeHasher` and `blake3-servil` wrappers and full `docs/core-api.md`
+    signatures):
+    - `compress_many_{0,16,32,64}_at_trunc16` (`packed_tweak{0,16,32,64}`):
+      arbitrary per-lane 64-bit BLAKE3 block counters;
+    - `compress_chains_16_strided_trunc16` (`tweak_chain16_strided`):
+      strided iterated 16-byte hash chains with per-step counter;
+    - `compress_range_{0,16}_at_trunc16` (`tweak_range0`, `tweak_range16`):
+      contiguous counter-range 0 B / 16 B generation;
+    - `compress_many_32_seq_at_trunc16` (`tweak_seq32`): sequential-counter
+      32 B compression for contiguous Merkle folds;
+    - `find_counter_range_at` (`tweak_find32`): SIMD search over contiguous
+      counters matching a predicate mask.
+  - Every generated assembly kernel is proved byte-for-byte against Lean's
+    BLAKE3 spec with Z3 (`394/394` cases: `234/234` x86-64 + `160/160`
+    AArch64), cross-checked against real x86-64 (`384/384` vector forms) and
+    Arm64 (`89/89` vector forms) hardware, and verified across all 26
+    `long-proofs.sh` checks.
+- **RISC-V Tier 2 RVV 1.0 (`Zve32x` + optional `Zvkb`) multi-lane kernels (`#631` `dbf3b54e`, `d966763e`):**
+  - Added `Platform::RiscvZve32x` and `Platform::RiscvZvkb` with Linux
+    runtime detection via raw `SYS_riscv_hwprobe` (plus `AT_HWCAP` fallback
+    for pre-6.4 kernels) and bare-metal `no_std` compile-time detection
+    (zero libc).
+  - Accelerated `hash_many`, `hash_chains_32_trunc16`,
+    `hash_chains_varlen_32_trunc16`, `hash_pairs_16_trunc16`, `Packed<N>`,
+    short `Batch`, and `hash_counter_range_*` with Z3-proved RVV 1.0
+    kernels (`44` proof cases across `VLEN=128/256`, zero unresolved ELF
+    relocations) and QEMU 11.1.2 cross-checks across `VLEN=64/128/256/512/1024`.
+
+## Faster
+
+- **AVX2 9-lane (`8 AVX2 + 1 GPR scalar`) hybrid `chain32` fixed and varlen kernels (`#644` `e4fe597e`):**
+  - Interleaves one Round-0-hoisted GPR scalar lane alongside 8 AVX2 lanes on
+    non-AVX-512 x86-64 CPUs, Z3-proved across all 25 fixed-9 and varlen-9
+    symbolic cases.
+  - Measured native AMD EPYC 7443 (Zen 3) A/B speedups:
+    - Fixed `hash_chains_32_trunc16`: `n=9` `-35.1%`, `n=18` `-29.3%`,
+      `n=36` `-16.7%`, `n=128 (steps=7)` `-2.1%`, `n=128 (steps=15)` `-3.9%`.
+    - Varlen `hash_chains_varlen_32_trunc16`: `n=32` `-1.4%`, `n=64` `-7.2%`,
+      `n=128` `-7.7%`.
+- **In-register zero-word-pruned Intel AVX-512VL and SSE4.1 `merkle_path` climb (`#645` `cce17cfc`):**
+  - Keeps the running 16-byte Merkle node, 4 state rows, and 3 non-zero
+    message vectors in XMM registers across all levels on Intel x86-64
+    (AMD x86-64 remains on scalar).
+  - Measured native Intel Xeon Gold 6330 (Ice Lake, 2.0 GHz, `no_turbo=1`)
+    speedups:
+    - AVX-512VL: `h=12` `-9.9%`, `h=35` `-9.2%`, `h=42` `-9.2%` (`201.4 -> 183.0 cyc/lvl`).
+    - SSE4.1 (non-AVX-512 Intel): `h=12` `-5.0%`, `h=35` `-4.5%`, `h=42` `-4.3%`.
+- **SME2 `chain32_varlen` Round-0 `za0h` hoisting (`#643` `96b995b1`):**
+  - Hoists loop-invariant Round-0 state into `za0h` inside
+    `blake3_servil_sme2_chain32_varlen_trunc16` (saving 20 SME2 vector
+    instructions per step across all 16 lanes; 55 Z3 proof cases).
+
+## Fixed and Changed
+
+- **`ContextKey` marked `#[repr(transparent)]` (`#647` `e6afef8b`):**
+  - Guarantees `ContextKey` has the exact layout and ABI of `[u8; KEY_LEN]`
+    so C-ABI FFI wrappers (such as `blake3-servil-c`) can embed and pass it
+    across `extern "C"` boundaries without `improper_ctypes_definitions`,
+    while keeping safe-Rust construction opaque.
+- **Core simplicity pass (`#354` `81e45df2`):**
+  - Removed vestigial chain/Merkle const generics and dead panic tables
+    (`-81` shipped LOC, `-40 B` Cortex-M stack) with zero public API or
+    algorithmic changes.
+- **SUPERCOP `0.16.0` eBASH submission (`dc8ba55f`, `ed424471`):**
+  - Pinned `supercop/crypto_hash/blake3/rust_servil` to `0.16.0` (`54849b46`)
+    and recorded the eBASH submission hashes and native 5-host cycle counts.
+
+# blake3-servil 0.16.0+5df9c97022e6db0e6704569acae159002db9b052, against blake3-servil 0.15.0
+
+What changed since `0.15.0`, each item with its issue or commit. Every
+figure names its machine.
+
+## Added
+
+- **`Prepared` for `&[[u8; 64]]` and `Packed<64>` (`#635`, `#639`):**
+  - Added `Prepared` implementation for `[[u8; 64]]` slices and `Packed<64>` (matching `16`, `32`, and `48`) so callers can pass 64-byte single-block batches directly to `hash_many`, `hash_many_trunc16`, and `hash_many_multithreaded`.
+- **Zero-`unsafe` Merkle authentication-path climb API (`#627` `b2981f5c`):**
+  - Added portable, `#![no_std]`, zero-`unsafe`, zero-allocation
+    `throughput::hash_merkle_path_16` (plus matching `TreeHasher` and
+    `blake3-servil` wrappers) with `CPUID` leaf-0 `AuthenticAMD` detection
+    selecting the zero-word-pruned scalar path on AMD x86-64 / AArch64 /
+    RISC-V and in-place platform compression on Intel x86-64 and Cortex-M.
+  - Measured 42-level climb speedups vs sequential `TreeHasher::hash`:
+    - AMD Ryzen 7 9700X (Zen 5): `-50.9%`.
+    - AmpereOne VM (AArch64): `-28.5%`.
+    - AMD EPYC 7443 (Zen 3): `-16.0%`.
+    - Intel Xeon Gold 6330 (Ice Lake): `-6.8%`.
+
+## Faster
+
+- **Direct-load 64-byte single-block (`packed64`) SIMD fast path (`#639`):**
+  - Added formally Z3-proved direct-load 64-byte kernels (`avx512_packed64_x32`,
+    `avx512_packed64`, `sme2_packed64`, `neon_p11_packed64`, plus Cortex-M Helium
+    MVE `hash_packed_mve`) writing 16-byte truncated or 32-byte full digests
+    directly with zero pointer table and zero stack expansion.
+  - Routed `hash_many_trunc16` on 64-byte single-block batches through `packed64`
+    on AVX-512, SME2, NEON, and MVE (keeping AVX2/SSE4.1 on `output8`/`sse41`
+    where Zen 3 and Ice Lake small tails are faster), and routed 32-byte
+    `hash_many` 64-byte runs (`>= 16` on AVX-512, `>= 11` on non-Apple NEON)
+    through an out-of-line `hash_run_packed64` helper (preserving `64 B x 3`
+    latency and Apple Silicon `FEAT_SHA3`/`Sme2Turn` `Pipeline` dispatch).
+  - Measured interleaved A/B speedups on 64-byte batches (`trunc16` / `full32`):
+    - AMD Ryzen 7 9700X (Zen 5): `n = 32` `-43.1%` / `-34.6%`, `n = 104` `-24.8%` / `-16.5%`, `n = 1024` `-38.2%` / `-33.4%`, `n = 11528` `-36.1%` / `-26.6%`.
+    - AMD EPYC 9255 (Zen 5): `n = 32` `-44.6%` / `-35.1%`, `n = 104` `-24.1%` / `-14.7%`, `n = 1024` `-38.9%` / `-33.3%`, `n = 11528` `-36.3%` / `-30.4%`.
+    - Intel Xeon Gold 6330 (Ice Lake): `n = 16` `-25.5%` / `0%`, `n = 32` `-17.6%` / `-1.2%`, `n = 104` `-11.1%` / `-2.0%`, `n = 1024` `-10.9%` / `-3.0%`.
+    - AmpereOne VM (AArch64 NEON): `n = 32` `-14.1%` / `-9.6%`, `n = 104` `-15.2%` / `-13.1%`, `n = 1024` `-15.5%` / `-12.9%`, `n = 11528` `-13.6%` / `-13.2%`.
+- **Pure 16-lane SME2 `counter_w4`, NEON varlen fast-init, and Round-0 chain hoisting (`#636` `b7385c70`, `#638` `701cfbe2`):**
+  - Replaced the hybrid `16+2` SME2 `counter_w4` kernel with a pure 16-lane
+    register-resident kernel (`-1,249` net LOC, eliminating Apple M6
+    CPU↔SME2 store-ordering drains and ZA0 spills), added fast-zero `V_CNT`
+    and `max_steps` early-out in NEON varlen chains, and lowered
+    `NEON_PAIRS_PAD_MIN` from `7` to `6`.
+  - Hoisted loop-invariant Round-0 Col 0 / Half-Col 1 in AArch64 NEON `p11`
+    fixed chains (`-1.49%` on AmpereOne), replaced scalar init with NEON 4×4
+    `trn1`/`trn2` transpose for `n >= 11` varlen chains, and hoisted Round-0
+    Col 0 into unused ZMM registers in AVX-512 `x16` fixed (`-1.30%` on Intel
+    Xeon Gold 6330 Ice Lake) and `x32` varlen Phase 2 (`-3.20%` on AMD Ryzen 7
+    9700X Zen 5; `-2.27%` on AMD EPYC 9255 Zen 5).
+- **Branchless child placement in `hash_merkle_path_16` (`#641`):**
+  - Replaced data-dependent `if swap` child placement in both
+    `climb_path_scalar` (packing each 16-byte child into two `u64` halves with
+    4 `core::hint::select_unpredictable` calls, lowering cleanly to 4 `cmovne`
+    on x86-64 and 4 `csel` on AArch64 with zero branches) and
+    `climb_path_inplace` (branchless 32-bit `select_unpredictable` keeping
+    `cur` in `[u32; 4]` with zero 32->64 store-forwarding stall).
+  - Measured interleaved A/B speedups on random-index 35-level / 42-level climbs:
+    - AMD EPYC 9255 (Zen 5): `-9.4%` (`1697 -> 1538 ns`) / `-9.1%` (`2035 -> 1849 ns`).
+    - AMD Ryzen 7 9700X (Zen 5): `-8.8%` (`1334 -> 1216 ns`) / `-8.8%` (`1597 -> 1457 ns`).
+    - AmpereOne VM (AArch64): `-3.9%` (`2564 -> 2465 ns`) / `-3.5%` (`3072 -> 2966 ns`).
+    - Intel Xeon Gold 6330 (Ice Lake): `-1.2%` (`3556 -> 3513 ns`) / `-1.2%` (`4261 -> 4210 ns`).
+- **Bare-metal Arm Cortex-M33/M4 Thumb-2 and Cortex-M55/M85 Helium MVE footprint, batch, and compression overhaul (`#620` `f7dd5ee9`, `#622` `057a0b29`, `#629` `a4ed04b6`):**
+  - Cut Cortex-M `initialize()` peak stack usage by `-87%` (`51.7 KiB -> 6.7 KiB`),
+    shrunk `core::mem::size_of::<Hasher>()` by `-87%` on scalar Cortex-M33
+    (`27 KiB -> 3.5 KiB`) and `-76%` on Cortex-M55 Helium MVE (`27 KiB -> 6.5 KiB`),
+    cut `probe_hasher` stack by `-83%` on M33 (`38.3 -> 6.5 KiB`), and reduced
+    `.text` Flash size by `-21.9%` on Cortex-M33 (`36.3 -> 28.4 KiB`) and
+    `-24.6%` on Cortex-M55 MVE (`74.4 -> 56.1 KiB`).
+  - Added zero-word-pruned 4-lane Armv8.1-M Helium MVE kernels
+    (`compress4_w4/w8/w12_mve` and `chain32_trunc16_mve`) and wired 4-lane MVE
+    dispatch across `hash_many`, `hash_many_trunc16`, `hash_pairs_16_trunc16`,
+    `hash_counter_range`, `hash_counter_range_trunc16`, and fixed/varlen
+    32-byte hash chains (`chain32_trunc16_mve` at `348` insns/step/lane,
+    `1.97x` fewer insns/step than scalar Thumb-2, with zero-allocation
+    64-chain LPT-quad varlen stack waves).
+  - Deferred-rotation barrel-shifter fusion (`-220 ror.w`) and `r12`
+    column/diagonal handoff shrunk `compress16a_thumbv8m` from `1,216` to `874`
+    instructions (`-28.1%`) and added zero-word-pruned scalar Thumb-2 kernels
+    (`compress8_w16a`/`w36a`/`w48a`/`w64a`, `chain32_trunc16` at `684`
+    insns/step) with strict `CCR.UNALIGN_TRP = 1` safety and untouched
+    `CONTROL.FPCA`.
+- **AVX-512 32-lane double-pumped varlen chains and Round-0 hoisting (`#623` `a7caed75`, `#626` `3aaa069a`, `#628` `a19b5523`, `#630` `245d6d2c`):**
+  - Added Z3-proved 32-lane double-pumped AVX-512 variable-length chain kernels
+    with latency-aware dispatch on wide AVX-512 (Zen 5) and Round-0 constant-prefix
+    hoisting in `emit_avx512_x32`:
+    - AMD EPYC 9255 (Zen 5 AVX-512) vs `73f8ce2f`: `chain32_varlen` 180
+      `10,338 -> 7,251 ns` (`-29.9%`); `chain32_fixed` `4608x15` `231.2 -> 228.1 us` (`-1.3%`).
+  - Hoisted loop-invariant Round-0 state across AVX2 fixed chains (`-2.3%` cycles
+    on Zen 3), SME2 `za0h` fixed chains (`-20` SME2 vector instructions/step,
+    zero stack spills), AArch64 NEON 11-lane chains (`-1.1%..-1.5%` on AmpereOne),
+    AVX-512 16/32-lane chains (`-0.8%..-2.3%` on Xeon Gold 6330 Ice Lake;
+    `-0.5%..-0.8%` on Ryzen 7 9700X Zen 5), and 16-byte `hash_counter_range`
+    (`counter_w4` `-6.4%` on AMD EPYC 7443, `-5.6%` on AMD Ryzen 7 9700X,
+    `-0.8%` on Intel Xeon Gold 6330; `pairs16` `-1.0%..-2.3%` on EPYC 7443 /
+    Xeon 6330).
+  - Unified `packed_rem_serial` for AArch64 `rem <= 2` (`-5.3%` on AmpereOne
+    small packed batches) and `NEON_PAIRS_PAD_MIN = 7` (`-6.8%` at `n = 7` on
+    AmpereOne, removing `NEON_PAIRS_OVERLAP_MIN`).
+- **L1I-safe small-batch dispatch and overlapping wide tails (`#621` `f2b14ef7`):**
+  - Kept small cold batches inside L1I on x86-64 (AVX-512/AVX2) and AArch64
+    (NEON/SME2) while covering post-loop remainders with overlapping wide
+    `x32`/`x8`/NEON tails; left `TreeHasher::hash` and `Hasher` untouched.
+
+## Removed (Breaking Pre-1.0 Simplification)
+
+- **Removed unused 20-byte truncated/40-byte XOF APIs and `Packed<56>` (`#607`):**
+  - Removed `Packed<56>`, `Prepared` for `&[[u8; 56]]`, `hash_many_trunc20`,
+    `hash_many_xof40`, `hash_pairs_20_trunc20`, `hash_chains_36_trunc20`, and
+    `hash_chains_varlen_36_trunc20` (and their `TreeHasher` / `blake3-servil`
+    wrappers and generated assembly kernels — deleting ~98,000 lines of
+    generated assembly and 32 redundant kernels). The standard 32-byte BLAKE3
+    and 16-byte truncated/Merkle/chain/counter-range APIs remain in full.
+
+## Simpler, Hardened, and Verified
+
+- **Independent two-family Rule 2 and Simplicity & Consistency audits across every `0.16.0` wave (`73f8ce2f`, `3fb7f938`, `#629`):**
+  - Closed a `CCR.UNALIGN_TRP = 1` unaligned-read hazard in Cortex-M
+    `hash_chain_one` (using byte-only `read_volatile::<u8>` word assembly and
+    saving `128 B` of Cortex-M stack), tightened `aligned_block_words` to return
+    `&[u32; 16]` and `hash_chain_one` to require `NonZeroU32` steps, replaced
+    silent-skip MVE wave checks with fail-closed `expect()` calls, unified
+    Cortex-M kernel dispatch via explicit `const fn` tables, hardened
+    `tools/verify/thumb.py` with planted-fault unit tests in `test_thumb.py`,
+    and extended QEMU Cortex-M33/M55 cross-checks through `steps = 255` with
+    `u32::MAX` counter wraparound.
+  - All 12 Arm Cortex-M Thumb-2/MVE kernels (up from 2 in `0.15.0`) and all
+    x86-64 / AArch64 / RISC-V kernels are machine-checked in Z3 against the
+    BLAKE3 specification and cross-checked against live CPU / QEMU execution.
+- **RISC-V Tier 2 verifier & CI hardening (`#633`, `#634`, `021b6e52`):**
+  - Replaced assembler-dependent `li` pseudo-ops in `tools/gen_riscv_scalar.py`
+    with concrete RV64I `lui` + `addiw` instructions, added `addiw` and live
+    `sp` lower-bound stack checks to `tools/verify/riscv64.py`, added four
+    RISC-V planted-fault mutants and shared 4-ISA memory-contract tests, wired
+    `prove_riscv.py` and `cross_check_riscv.py` into CI on LLVM 18, and closed
+    `tools/causal_check.py` exemptions on verifier/gate code.
+- **API consistency & type-safety cleanup:**
+  - Made `ContextKey` an opaque newtype (`ContextKey([u8; 32])`, secret-safe
+    `Debug`, `as_bytes()`, `Clone`/`Copy`/`Eq`/`PartialEq`; breaking vs the
+    prior `[u8; 32]` alias, which also implemented `Default`/`Ord`/`Hash`/
+    `AsRef<[u8]>`) so `Mode::DeriveKeyWith` refuses raw `[u8; 32]` arrays at
+    compile time.
+  - Unified `Batch` and `Prepared` across `blake3-servil-core` and
+    `blake3-servil`: `blake3_servil::throughput::Batch` is now a direct
+    re-export of `blake3_servil_core::throughput::Batch` (borrowed, zero-alloc),
+    heap-backed owned batches live on `throughput::OwnedBatch` (`Vec<Block>`,
+    `'static`, no `Cow`), `Prepared` is a single `unsafe`-sealed trait shared
+    by both crates, `throughput::{hash_many, hash_many_trunc16}` are
+    re-exported directly from `core`, `Packed<N>` keeps its generic
+    `Prepared` implementation (enforcing `N ∈ {16, 32, 48, 64}` at construction),
+    and the duplicate `Prepared` impls on
+    `Vec<[u8; N]>` / `Box<[[u8; N]]>` were removed (pass `&vec[..]` /
+    `&boxed[..]` to `hash_many*`, or `OwnedBatch` / `Packed<N>` to
+    `Pipeline::new`).
+  - Collapsed `blake3_servil::throughput::TreeHasher` via `Deref<Target =
+    blake3_servil_core::throughput::TreeHasher>` (retaining `new`,
+    `on_this_core`, and `root_output` returning `blake3_servil::OutputReader`),
+    collapsed `Pipeline`'s four constructors (`new`, `with_batches`,
+    `with_owners`, `with_owners_and_batches`) into a single `Pipeline::new`
+    with defaults `B = (), P = OwnedBatch` (callers omitting `owned`/`batch`
+    calls annotate `let mut p: Pipeline<_> = Pipeline::new(..)` or
+    `Pipeline::<Tag>::new(..)`), and consolidated all hidden
+    cross-crate hooks (replacing `thread_support`, `throughput::blocks_per`,
+    `Batch::in_place`, `Part::from_checked_slots`,
+    `TreeHasher::{subtree_cv_under, try_hash_group}`, and root `__*` helpers)
+    into `#[doc(hidden)] pub mod __private`.
+
+# blake3-servil 0.15.0+17c33b53947bc29db51a058ec5f9ff304021626b, against blake3-servil 0.14.0
+
+What changed since `0.14.0`, each item with its issue or commit. Every
+figure names its machine.
+
+## Added
+
+- **Arm Cortex-M Tier 2 support (`#616`, `afb617f3`, `8b7cb714`):**
+  - Added bare-metal `#![no_std]` support for `thumbv8m.main-none-eabi` and
+    `thumbv8m.main-none-eabihf`: a formally proved Thumb-2 scalar compression
+    kernel (`compress16`, 1,216 proved instructions) for Cortex-M33 and up,
+    plus a formally proved 4-lane Helium MVE kernel (`compress4_mve`, 1,589
+    proved instructions) enabled with `-C target-cpu=cortex-m55`, `cortex-m85`,
+    `cortex-m52`, or `+mve` (supporting both hyphenated and underscore rustc
+    codegen spellings; firmware targeting MVE must enable `SCB->CPACR`
+    CP10/CP11 before calling `initialize()`).
+  - Wired Z3 proofs (`tools/verify/prove_thumb.py`), QEMU execution
+    cross-checks (`tools/verify/cross_check_thumb.py`), and Cortex-M33
+    (MPS2-AN505) + Cortex-M55 (MPS3-AN547) `cortex_m_tier2` CI builds with
+    `CCR.UNALIGN_TRP = 1` alignment verification and anchored C-runtime
+    symbol checks.
+- **20-byte (`N = 20`) BLINCS-144 SIMD batch, XOF, Merkle-pair, and chain APIs (`#618` `19e85c27`, `#619` `bc7fa8f8`):**
+  - Added `Packed<56>` support plus `throughput::hash_many_trunc20`,
+    `throughput::hash_xof_40`, `throughput::hash_pairs_20_trunc20`,
+    `throughput::hash_chains_36_trunc20`, and
+    `throughput::hash_chains_varlen_36_trunc20` (and corresponding
+    `TreeHasher` and `blake3-servil` wrappers) across x86-64 AVX-512
+    (`x32`/`x16`), x86-64 AVX2 (`x8`), AArch64 SME2 (`19`/`18`-lane), and
+    AArch64 NEON (`11`-lane), with 214/214 Z3 assembly proofs and 666/666
+    `cross_check_x86.py` forms verified.
+  - End-to-end `signet` BLINCS-144 (`PID = 0x57`, `N = 20`) speedups vs
+    `0.14.0` baseline across seven measured machines
+    (`devonjonte/signet:blincs144-pid57-n20` @ `500b9a669ee9` vs `e2c494f9865b`):
+    - AMD Ryzen 7 9700X (Zen 5 AVX-512): KeyGen `145.10 -> 50.78 ms` (`-65.0%`),
+      Sign 64 B `9.07 -> 2.35 ms` (`-74.1%`), Verify 64 B `40.9 -> 21.7 µs` (`-46.9%`).
+    - AMD EPYC 9255 (Zen 5 AVX-512): KeyGen `181.81 -> 63.23 ms` (`-65.2%`),
+      Sign 64 B `11.31 -> 2.93 ms` (`-74.1%`), Verify 64 B `47.8 -> 27.4 µs` (`-42.7%`).
+    - Intel Xeon Gold 6330 (Ice Lake AVX-512): KeyGen `528.15 -> 220.49 ms` (`-58.3%`),
+      Sign 64 B `27.99 -> 10.14 ms` (`-63.8%`), Verify 64 B `123.2 -> 59.6 µs` (`-51.6%`).
+    - 2x AMD EPYC 7443 (Zen 3 AVX2): KeyGen `378.40 -> 226.26 ms` (`-40.2%`),
+      Sign 64 B `19.06 -> 10.05 ms` (`-47.3%`), Verify 64 B `77.7 -> 48.7 µs` (`-37.3%`).
+    - AmpereOne VM (ARM64 NEON): KeyGen `964.38 -> 606.99 ms` (`-37.1%`),
+      Sign 64 B `47.43 -> 26.08 ms` (`-45.0%`), Verify 64 B `176.5 -> 121.0 µs` (`-31.4%`).
+    - Apple M6 (SME2+NEON): KeyGen `122.62 ms`, Sign 64 B `6.04 ms`,
+      Verify 64 B `40.2 µs`, Sign 16 MiB `12.77 ms`.
+    - Apple M4 (SME+NEON): KeyGen `138.52 ms`, Sign 64 B `6.84 ms`,
+      Verify 64 B `44.8 µs`, Sign 16 MiB `14.97 ms`.
+
+## Simpler, Hardened, and Verified
+
+- **Whole-crate two-family simplicity passes across core and threads (`4da1770e`, `c0904222`):**
+  - Removed 369 net shipped lines and 20 `#[cfg]` conditions across
+    `blake3-servil-core` (`FFI` dispatch, counter tiers, Tier 2 scalar, `ct`,
+    `many`, `build.rs`) and `blake3-servil` (`Pipeline` waits/futures,
+    `Prepared` impls, Linux `lanes` and range helpers) with zero public API
+    changes, zero new dependencies, and zero timing regressions on Apple M6.
+- **Release and verification hardening (`bba03669`, `d0fb806a`, `c00a41a1`, `61b550dd`):**
+  - Hardened `tools/release-check.py`, `tools/release_artifacts.py`, and
+    `.github/workflows/release-artifacts.yml` for digest-bound `git-bolt`
+    release tags (`vX.Y.Z+blake3-<64 hex>`), version parity across all
+    manifests/lockfiles/CHANGELOG, and SHA-256-pinned `git-bolt v1.2.1`
+    verification in CI.
+  - Updated `tools/causal_check.py` so `refactor`/`perf` commits touching only
+    `#[cfg(test)]` helpers do not false-fail red->green causality.
+  - Completed a two-family cumulative-diff `0.14.0 -> 0.15.0` RC audit
+    (`openai/gpt-6.2-astra` + `anthropic/claude-opus-5.5`, plus
+    `anthropic/claude-fable-5.2` on `#619`): `0` cryptographic kernel or ABI
+    bugs found. Closed every verified build, Thumb verifier (upward-SP stack
+    invalidation, `allow_mve=False` scalar proof guard, `.text` relocation
+    rejection, independent `VSLI.32` rotation check), QEMU cache-key, CI
+    symbol-allowlist, and 128/130 chain spillover test finding in `61b550dd`.
+
+---
+
+# blake3-servil 0.14.0+e639307ba389f1531b964764405094269eee6373, against blake3-servil 0.13.0
+
+What changed since `0.13.0`, each item with its issue or commit. Every
+figure names its machine.
+
+## Added
+
+- **Direct 16-byte truncated batch and Merkle-pair SIMD APIs (`#607`, `#614`, `72ddacd8`):**
+  - `throughput::hash_many_trunc16` and `TreeHasher::hash_many_trunc16`
+    (plus `blake3-servil` wrappers): direct-load `Packed<16/32/48>` kernels
+    across x86-64 AVX-512 (32-lane double-pumped and 16-lane), x86-64 AVX2
+    (8-lane), AArch64 SME2 (16-lane), and AArch64 NEON `8+3` (11-lane),
+    writing 16-byte digests directly without caller-side 32-to-16 byte scratch
+    buffers or copies.
+  - `throughput::hash_pairs_16_trunc16` and `TreeHasher::hash_pairs_16_trunc16`:
+    direct-load in-place 16-byte Merkle-tree layer folding hashing
+    `[prefix(12) || le32(start_u.wrapping_add(i)) || left(16) || right(16)]`
+    directly from `&[[u8; 16]]` into `&mut [[u8; 16]]` with zero intermediate
+    packing buffer across AVX-512 `x32`/`x16`, AVX2 `x8`, SME2 `x16` (with
+    fused `XAR` rotations), and NEON `8+3` (`x11` plus `8..=10` tail).
+
+## Faster
+
+- **Double-pumped 32-lane AVX-512 kernels, x86 variable-length hash chains, and 19-lane SME2 fixed chains (`#612`, `8ab5996d`):**
+  - Added 32-lane AVX-512 fixed 32-byte chain, `Packed<16/32/48>`, and
+    counter-range (`w4`/`w9`/`w13`/`w16`) kernels with zero state spills and
+    L1 memory-folded message adds.
+  - Added single-entry AVX-512 (16-lane) and AVX2 (8-lane) variable-length
+    32-byte hash chain kernels with in-assembly counting sort
+    (`order == NULL`, `n <= 128`, `steps[i] <= 64`), external `order != NULL`
+    support, in-place lane refilling, and inline lone-outlier scalar drain.
+  - Upgraded AArch64 SME2 fixed 32-byte chain kernel from 18 (`16+2`) to 19
+    (`16+3`) lanes (`-3.3%` faster on Apple M6, `-5.3%` on Apple M4).
+- **x86-64 small-batch (`N <= 16`) dispatch tuning (`#617`, `0db4d622`):**
+  - Routes `N = 1..=2` packed/pair remainders directly through serial
+    compression (eliminating 1 KiB `Block::ZERO` staging) and `N = 3..=15`
+    remainders through padded or zero-copy overlapping packed/pair SIMD
+    kernels (`AVX-512` `x16` on wide Zen 5; `AVX2` `x8` for `3..=8` and
+    `AVX-512` `x16` for `9..=15` on `!wide` AVX-512; `AVX2` `x8` for `3..=7`
+    on AVX2).
+  - Measured silicon speedups vs `72ddacd8` (`0%` regression at exact
+    multiples of `8`/`16`/`64`):
+    - AMD EPYC 9255 (Zen 5): `Packed<48>` `-10.4%` to `-49.4%` faster;
+      `pairs16` `-14.4%` to `-64.3%` faster.
+    - Intel Xeon Gold 6330 (Ice Lake): `Packed<48>` `-9.7%` to `-31.8%`
+      faster; `pairs16` `-15.6%` to `-58.7%` faster.
+    - AMD EPYC 7443 (Zen 3): `Packed<48>` `-5.3%` to `-29.9%` faster;
+      `pairs16` `-5.2%` to `-39.0%` faster.
+- **SUPERCOP submission updated to `0.13.0` (`#613`, `9f2d6181`):**
+  updated `supercop/crypto_hash/blake3/rust_servil` to `f3c1bd7673fa` and
+  recorded SUPERCOP 20261018 results (selected on both AMD EPYC 9255 and
+  AmpereOne).
+
+## Verification, Hardening, and Interleaved Workloads
+
+- **ISA model cross-checks wired into CI (`#615`, `#617`, `0db4d622`, `b84bc1fb`):**
+  - Added `"pairs"` to `tools/verify/cross_check_x86.py` (`601` vector forms
+    + `162` memory forms × `200` states + `46` alignment controls on EPYC
+    9255 and CI: all agree).
+  - Wired `tools/verify/cross_check_sme.py` (`114` streaming instruction
+    forms × `40` random states, enforcing runtime `rdsvl == 64` bytes and
+    full 5-tuple comparison including scalar `x9`) into CI's QEMU 512-bit
+    SVL SME2 job.
+- **Cumulative `0.13.0 -> 0.14.0` two-family RC audit (`#615`, `0db4d622`, `b84bc1fb`):**
+  - Fresh-context audits across the entire cumulative diff by both
+    `anthropic/claude-fable-5.2` (Passes A, B1a/b/c, B2) and
+    `openai/gpt-6.2-astra` (3 passes across Rust/CI, x86, AArch64): `0`
+    Critical and `0` shipped-runtime High findings.
+  - Closed every verifier and Rust-polish catch in `b84bc1fb`: hardware-exact
+    immediate shift/rotate count masking and zero-shift flag preservation in
+    `tools/verify/x86.py`, two-group aliased in-place (`children == out`) Z3
+    proofs across all 5 `pairs16_trunc16` kernels (`prove_pairs_{x86,aarch64}.py`),
+    external-order `[0, 2, 0]` and `n=130` (`arg_n=129`) varlen proofs
+    (`prove_chain_x86.py`), full interior `cw` coverage for `counter_w*_x32`
+    (`prove_counter_x86.py`), and overflow-safe chunk slicing in
+    `hash_many_trunc16_on`'s non-packed fallback (`src/many.rs`).
+- **Interleaved real-caller workload (`signet` `BLINCS` + mixed-size `TreeHasher::hash` `64 B..1 MiB`, `#615`):**
+  `31/31` `signet` tests pass with zero cross-workload mode-switch stalls
+  across AMD EPYC 9255 (`Sign` `3.350 -> 3.348 ms`, `Verify` `35.33 -> 35.43 µs`),
+  AMD EPYC 7443 (`Sign` `11.855 -> 11.856 ms`, `Verify` `56.61 -> 56.66 µs`),
+  Intel Xeon Gold 6330 (`Sign` `11.569 -> 11.575 ms`, `Verify` `77.87 -> 78.07 µs`),
+  and AmpereOne VM (`Sign` `31.746 -> 31.887 ms`, `Verify` `138.55 -> 139.63 µs`).
+
+---
+
+# blake3-servil 0.13.0, against blake3-servil 0.12.0
+
+What changed since `0.12.0`, each item with its issue or commit. Every
+figure names its machine.
+
+## Breaking changes and migration
+
+- **`blake3-servil-core` is now strictly `#![no_std]` (`#595`, `6c1133eb`):**
+  supports bare-metal `x86_64-unknown-none`, `aarch64-unknown-none`, and
+  `riscv64gc-unknown-none-elf` with zero `std` or `alloc` dependencies.
+  - Owning batch types (`Batch`, `Packed`), `std::io::Write` / `Read`
+    adapters, and `Vec`/`Box` `Prepared` implementations moved to
+    `blake3-servil` (`threads`). Note that while the same operations remain
+    available in `blake3-servil`, their Rust types now live in `blake3-servil`
+    rather than `blake3-servil-core`.
+  - On bare metal (`target_os = "none"`), callers must invoke `initialize()`
+    before enabling preemptive scheduling of other hashing tasks.
+- **C API (`capi/`) split out to `servil-software-factory/blake3-servil-c`** (`6bb5fe96`).
+
+## Added
+
+- **RISC-V Tier 2 (`#598`, `31be663a`, `825a80b2`):**
+  - Scalar RV64I compression kernel (`tools/gen_riscv_scalar.py`),
+    `Platform::RISCV`, QEMU `rv64` + bare-metal `no_std` CI, and machine-checked
+    Z3 formal proof (`tools/verify/prove_riscv.py`, `cross_check_riscv.py`).
+- **AArch64 SME2 + 11-lane NEON 32-byte hash chains (`#607`, `#608`, `#610`):**
+  - Fixed-length (`18-lane` SME2) and variable-length (`18-lane` SME2 +
+    single-entry `11-lane` `8 NEON + 3 scalar` continuous-refill NEON) hash
+    chains with `SME2_VARLEN_MIN_WORK = 960` tuned for interleaved NEON/SME2
+    workloads.
+  - 55/55 AArch64 chain cases + 12/12 x86 chain cases formally proved in Z3
+    (`prove_chain_aarch64.py`, `prove_chain_x86.py`).
+  - End-to-end `BLINCS-BLAKE3-q40-7-7-7-7-14` Verify (1T): Apple M6
+    `49.83 -> 48.15 µs` (`-3.4%` faster vs `0.12.0`); Sign `Bulk63x1`
+    `6.996 -> 6.771 ms` (`-3.2%`); AmpereOne Verify `149.65 -> 145.96 µs`
+    (`-2.5%`).
+
+## Faster
+
+- **AArch64 `k2 + c1` paired prefix (`96e282e8`)**: replaced `q1` with `k2+c1`
+  paired prefix and dropped full-chunk partial zero-fill.
+- **Core hot-path optimizations (`06e3ffc6`, `2d483ec6`)**: inlined
+  `TreeHasher`, `pad_block` in `pair`, `TINY` tree scratch, zero-copy
+  `parent_root`, IV hoist, and single-message `hash_many_on` fast path.
+
+## Hardening & Supply Chain
+
+- **Two-family `0.13.0-rc` delta audit (`openai/gpt-6.2-astra` + `google/gemini-4-carbon`):**
+  - Bare-metal `fail_stop_bytes` traps now loop back to the trap instruction
+    inside the `noreturn` assembly block (`x86_64`, `aarch64`, `riscv64`).
+  - Hosted Unix `ensure_slow` parks contending waiters via `usleep(50)` and
+    SME2 TLS scratch key creation returns `None` immediately on contention
+    (stack fallback), preventing `SCHED_FIFO` priority-inversion deadlocks.
+  - Explicit `#[link(name = "pthread")]` on Linux GNU for pre-2.34 glibc
+    `no_std` executables using SME2 TLS scratch.
+- **Supply-chain trim (`2c4329c7`, `3b456eea`, `e23af9e5`):** `cargo-vet`
+  exemptions cut `16 -> 10`; yanked `pin-project-lite 0.2.18` upgraded to
+  `0.2.19`; self-contained SUPERCOP/eBASH tarball (`326e87a2`).
+
+---
+
+# blake3-servil 0.12.0, against blake3-servil 0.11.0
+
+What changed since `0.11.0`, each item with its issue or commit. Every
+figure names its machine.
+
+## Breaking changes and migration
+
+- **Retired remaining `#[doc(hidden)]` `Platform` and `TreeHasher::*_on`
+  worker bridges** (`#460`, `blake3-servil-core` `thread_support` and
+  `throughput::TreeHasher`): `Platform` is now crate-private
+  (`pub(crate)`); removed `thread_support::{Platform, MAX_SIMD_DEGREE,
+  slot_len}` and `TreeHasher::{hash_on, hash_many_on, subtree_cv_on,
+  subtree_halves_on, last_cv_on}`, replacing `try_hash_group_on` with
+  platform-free `try_hash_group` and `subtree_cv_on` with turn-borrowing
+  `subtree_cv_under(&Sme2Turn, ...)`. `Sme2Turn` now exposes opaque
+  `acquire()` / `is_sme2()` / `simd_degree()` methods (with zero
+  thread-local overhead) so `blake3-servil`'s workers call the same
+  checked public `TreeHasher` methods as external callers.
+
+- **`Hasher` is poisoned fail-stop if `update_with` unwinds** (`#465`,
+  `blake3-servil-core` `convenience::Hasher`): if `Hasher::update_with`
+  unwinds after passing length preflight (for example, a panic in its
+  `halves` callback or rejection of returned chaining value positions),
+  the `Hasher` is poisoned so every subsequent hashing operation (`update`,
+  `update_with`, `update_reader`, `Write::write`, `finalize`,
+  `finalize_xof`, `update_each`, `finalize_each`) panics instead of
+  silently hashing truncated bytes. `finalize_each` now refuses a poisoned
+  `Hasher` rather than resetting it (clones propagate the poisoned state;
+  `clone_from` from a healthy source replaces it).
+
+- **Test-only `Platform::{sse41,avx2,avx512,neon,sme2}` constructors gated under
+  `#[cfg(test)]`** (`blake3-servil-core` internal `platform::Platform`):
+  these test-only per-ISA selectors are no longer exposed in production builds
+  (and `Platform` itself is now `pub(crate)` per `#460` above; external callers
+  use `TreeHasher::new(..)` and `TreeHasher::on_this_core()`).
+
+- **Removed `cargo::metadata=sme2=1` (`DEP_BLAKE3_SERVIL_CORE_SME2`) build-script
+  metadata** (`blake3-servil-core` `build.rs`): `blake3-servil-core` still
+  keeps `links = "blake3_servil_core"` so Cargo rejects duplicate unmangled
+  assembly symbols in one dependency graph, and still compiles SME2 kernels on
+  every supported AArch64 target (Linux and macOS). Downstream build scripts
+  that previously read `DEP_BLAKE3_SERVIL_CORE_SME2` should inspect
+  `CARGO_CFG_TARGET_ARCH == "aarch64"` for compile-time availability (and
+  programs call `initialize()` before hashing and rely on the library's
+  checked dispatchers for Linux per-thread SVL verification).
+
+- **`b3sum` split into its own repository (`servil-software-factory/b3sum`)
+  and `#[doc(hidden)] blake3_servil::__confine_cli_to_one_node` removed**:
+  the `b3sum` CLI (`b3sums` on crates.io) now lives in
+  [`servil-software-factory/b3sum`](https://github.com/servil-software-factory/b3sum)
+  with its full commit history and self-contained Linux NUMA confinement.
+  `blake3-servil` no longer exports the undocumented CLI-only hook
+  `__confine_cli_to_one_node`; worker-pool NUMA binding is unchanged.
+
+- **Require `std`; removed `no_std` mode and the `std` Cargo feature**
+  (`blake3-servil-core` and `blake3-servil`, `0.12.0+dev`): `build.rs`
+  accepts only std-capable 64-bit little-endian x86-64 Linux and AArch64
+  Linux/macOS (on targets without an installed `core`, such as
+  `x86_64-unknown-linux-none`, if Cargo stops early showing only `E0463`,
+  rerun with `--keep-going` to also see the supported-target diagnostic),
+  and `blake3-servil` always linked `std`. Callers
+  upgrading from `0.11.0` should remove `features = ["std"]` /
+  `blake3-servil-core/std` / `blake3-servil/std` from `Cargo.toml`.
+  Disabling default features (`default-features = false`) no longer opts
+  out of `std`; programs that must not link `std` should use official
+  `blake3` with `default-features = false`.
+
+## Faster
+
+- **Minimal "outside-the-box" startup self-test** (`#375`, `blake3-servil-core`
+  `self_test`): unified x86-64 and AArch64 onto one 6-case Ferguson-chained
+  startup table (~5.5 KiB total input, ~6 KiB of case buffers excluding
+  `Hasher` frames, verified inside a 128 KiB thread stack) exercising the
+  scalar ALU, `.rodata` IV, active SIMD vector unit (NEON+SHA-3 / SSE4.1 /
+  AVX2 / AVX-512), SME2 512-bit streaming matrix unit (`rdsvl` 64 bytes / 16
+  `u32` lanes, downgrading publication to verified NEON if SME2 declines), tree
+  folding, batch dispatch + tail, `Keyed`/`DeriveKey` domain flags, `Hasher`
+  XOF seek/fill, and x86-64 `LZCNT`/`BMI1` compiled-feature guard. Removed the
+  44-case AArch64 per-kernel sweep and the 6 redundant per-kernel-family
+  startup passes (`ffi_{avx512_32,output,partial,packed,counter,chain}`), which
+  are already covered by Z3 machine-code proofs and unit tests (`-1,037` net
+  lines, `-14.5 KiB` Rust machine code on x86-64; fresh-process `initialize()`
+  dropped `547.8 → 113.8 µs` [`4.81×` faster, `-79.2%`] on AmpereOne `arm-vm`
+  and `57.4 → 21.8 µs` [`2.63×` faster, `-62.0%`] with guest `.text` pages
+  touched dropping `55 → 18` on AMD Threadripper PRO 7975WX).
+
+- **Apple/AArch64 SME2 full-vector 64-byte output stores across the five SME2
+  kernel files updated in `#590`** (`c/blake3_{packed,output,chain}_sme2_aarch64.S`,
+  `c/blake3_sme2_aarch64.S`, `c/blake3_sme2_hybrid_aarch64.S`):
+  replaced full-group partial-predicate ZA tile stores
+  (`st1w { za1h.s[...] }, p2`) with full-vector 64-byte unmasked `st1w { z.s }, p0`
+  stores (mirrored `za1v` + `ext #32` for 32-byte outputs; 8-`zip` + 4×64 B
+  `st1w p0` for 16-byte chain outputs; `-9` net lines including generators,
+  94/94 full-run Z3 proofs across `prove_sme2` 41 + `prove_packed_aarch64` 18 +
+  `prove_output_aarch64` 23 + `prove_chain_aarch64` 12).
+  Measured natively on Apple M6 (`mac-m6-timing`, job
+  `20261128T093101Z-john-check-issue590-b0acf15`, 64-pair confirmation):
+  - `blake3-servil-st|solo|ContinuousBatches|16`: `-11.7%` (`-10.8%` cycles, `-0.3%` instructions).
+  - `blake3-servil-st|solo|LentBatches|16`: `-11.7%` (`-10.8%` cycles, `-0.3%` instructions).
+  - `blake3-servil-mt|solo|LentBatches|16`: `-10.9%` (`-10.8%` cycles, `-0.4%` instructions).
+
+- **Zero-word-pruned 18-lane SME2/NEON/AVX-512/AVX2 counter-range (`32 B`/`16 B`)
+  and early-exit `find_counter_range` APIs** (`#585`, `blake3-servil-core`
+  `throughput::{hash_counter_range, hash_counter_range_trunc16, find_counter_range}`
+  and `TreeHasher` methods): 28 generator-backed, Z3-proved (`187/187` cases in
+  `prove_counter_{aarch64,x86}.py`) length-specialized kernels — 18-lane
+  (16 SME2 + 2 integer) hybrid `w{4,9,13,16}`, 11-lane NEON 8+3 `w{4,9,16}`,
+  16-lane AVX-512 `w{4,9,13,16}`, and 8-lane AVX2 `w{4,9,16}` — skip additions
+  of zero trailing message words, use full-line 64-byte unmasked `st1w p0`
+  stores on Apple/AArch64 SME2 (8×64 B `za1v` mirror + `ext #32` for 32 B and
+  4×64 B `zip1`/`zip2` for 16 B, eliminating 16 partial-predicate ZA stores),
+  and evaluate `(word0 & mask) == target` with zero output RAM writes and
+  early exit in `find_counter_range`. Measured (`Mode::Keyed`,
+  `n = 4096` steady state):
+  - Apple M6 (`mac-m6-timing`, `20261128T072401Z-john-example-blincs585-v3`,
+    post-250 ms DVFS warmup): 18-lane SME2 `hash_counter_range` =
+    `8.42 / 8.89 / 9.24 / 9.50 ns/hash` (`16 / 36 / 52 / 64 B`, `-20%..-26.5%`
+    over partial-ZA stores, `-13.6%..-20.4%` faster than NEON `10.58..10.99 ns`);
+    `hash_counter_range_trunc16` = `8.39 / 8.86 / 9.20 / 9.46 ns/hash`
+    (`119M/s` on 1 core); `find_counter_range` = `7.84 / 8.32 / 8.67 / 8.92 ns/hash`
+    (`128M/s` on 1 core; 52 B FewSelect 16-bit grind `114.6 us`, `1.34x` faster
+    than new `batch(1024)+scan` at `153.1 us` and `1.60x` faster than prior
+    `183.2 us`).
+  - AMD Threadripper PRO 7975WX AVX-512 (`x86-workhorse`): `find_counter_range`
+    `6.02 ns/hash` (`166M/s` on 1 core) on 16 B, `1.10x` over `batch(1024)+scan`
+    on 52 B 16-bit grind.
+  - AmpereOne NEON (`arm-vm`): `-15.3%` on 16 B (`36.82 → 31.19 ns`), `1.05x` on
+    `find_counter_range`.
+
+- **Fused multi-step 32-byte hash-chain batch APIs across all four SIMD ISAs**
+  (`#584`, `blake3-servil-core` `throughput::{hash_chains_32_trunc16, hash_chains_varlen_32_trunc16}`
+  and `TreeHasher::{hash_chains_32_trunc16, hash_chains_varlen_32_trunc16}`):
+  four generator-backed kernels with bounded Z3 proofs (`prove_chain_{aarch64,x86}.py`,
+  24/24 cases including dirty upper-32-bit `u32` ABI arguments) — 18-lane
+  (16 SME2 + 2 integer) hybrid (`c/blake3_chain_sme2_aarch64.S`), 11-lane NEON
+  8+3 (`c/blake3_chain_neon_aarch64.S`), 16-lane AVX-512 and 8-lane AVX2
+  (`c/blake3_chain_x86-64_unix.S`) — advance 16-byte chain state across steps
+  inside one kernel call (in registers on AVX-512 and SME2 vector lanes, or L1
+  stack slots on AVX2, NEON, and scalar lanes), prune zero message words
+  `8..15`, and schedule variable-step chains via an LPT continuous
+  lane-refilling queue (stack storage for <= 128 nonzero chains; call-local
+  `Vec<usize>` above 128). Measured (`Mode::Keyed`, `steps = 59` fixed;
+  `steps[i] = (i*23+7) % 60` varlen):
+  - Apple M6 (`mac-m6-timing`, `20261128T053806Z-john-example-blincs584-v2` on
+    probe `8313fa7c`, vs per-call allocating `Packed<32>` loop; shipped
+    `SME2_VARLEN_MIN_WORK = 18 * 64` routes WOTS+C 21 / U-PORS 27 to the
+    measured NEON path): fixed 59-step chains `18 / 126 / 1024 / 15840` =
+    `20.9 → 6.9 us` (`3.02x`, `6.52 ns/comp`), `115.6 → 48.5 us` (`2.38x`),
+    `564.7 → 401.9 us` (`1.41x`), `7.97 → 6.10 ms` (`1.31x`, `6.53 ns/comp`);
+    varlen `21 / 27` chains (`597 / 762` comps) = `21.5 → 6.6 us` (`3.26x`
+    NEON), `30.9 → 8.8 us` (`3.51x` NEON), `126` chains (`3,687` comps) =
+    `82.5 → 36.3 us` (`2.27x` SME2).
+  - AMD Threadripper PRO 7975WX AVX-512 (`x86-workhorse`): vs allocation-free
+    per-step `Packed<32>` loop, fixed `18..15840` = `1.20x..1.27x` (`15840`:
+    `5.10 ms`, `5.46 ns/comp`), varlen `21 / 27 / 126` = `1.70x / 1.84x / 1.38x`
+    (and `1.28x..1.52x` fixed, `2.09x..2.45x` varlen vs the allocating probe
+    baseline); `PAD_SIMD_MIN = 2` removes the 2/3-chain serial cliff (`6.37/8.57 → 4.49 us`).
+  - AmpereOne NEON VM (`arm-vm`, best-effort, allocating probe baseline):
+    fixed `15840×59` = `1.13x`, varlen `21 / 27 / 126` = `1.62x / 1.49x / 1.34x`.
+
+- **AArch64 inline `<= 64`-byte single-block fast path for `TreeHasher::hash`**
+  (`#586`, `#589`, `blake3-servil-core` `src/throughput.rs`, `src/lib.rs`): on
+  AArch64, `TreeHasher::hash` checks `input.len() <= 64` inline, verifies
+  `Platform::detect()`, and dispatches straight to `hash_one_block_root` (with
+  lazy zero-padding only on short tails, keeping `> 64`-byte inputs out of line
+  and avoiding `Sme2Turn::take` and 64-byte stack realignment; x86-64 already
+  dispatches directly through `chunk_root` and is unchanged). Prototype probe
+  on Apple M6 (`mac-m6-timing`, `on_this_core()`, `Mode::Keyed`, job
+  `20261128T034802Z-john-example-blincs586`, comparing old `hash` against the
+  unchecked prototype before adding the `Platform::detect()` check):
+  - Fixed-size arrays (`&[u8; 32/36/48/64]`): `47.8/47.7/49.6/43.1 → 41.9/42.3/42.4/41.6 ns` (`-11.3%` to `-14.5%` for `32..48 B`, `-3.5%` for `64 B`).
+  - Dynamic slices (`&[u8]`): `48.1/48.3/49.5/43.2 → 42.3/43.0/43.5/41.7 ns` (`-11.0%` to `-12.1%` for `32..48 B`, `-3.5%` for `64 B`).
+
+- **AArch64 NEON padded/in-place tail for `8..=10`-message `Packed<{16,32,48}>` remainders**
+  (`#583`, `#589`, `blake3-servil-core` `src/ffi_packed.rs`, `src/many.rs`):
+  remainders of `8..=10` messages on AArch64 NEON finish in one 11-lane
+  `blake3_servil_neon_p11_packed` call instead of expanding into a 1 KiB block
+  buffer for `p8`/`p9`/`pn10` — running in place over the final 11 messages
+  without tail scratch when a prior group already ran (`w = 19..=21` and
+  post-SME2 remainders), and via an out-of-line size-matched `[[u8; N]; 11]`
+  stack scratch (`176`/`352`/`528` B) for a lone `8..=10`-message batch; the
+  1 KiB expansion fallback in `many::hash_packed` is also outlined into
+  `hash_packed_expand` so direct-packed calls keep a small frame with no
+  dynamic 64-byte realignment. Historical expansion-vs-padding probe on Apple M6
+  (`mac-m6-timing`, `on_this_core()`, `Mode::Keyed`, jobs
+  `20261128T002745Z-john-example-blincs583586-{base3,cand3}`):
+  - `w = 8..=10`: `Packed<16>` `139.0..146.1 → 126.0..131.4 ns` (`-6.9%` to `-13.3%`),
+    `Packed<32>` `141.4..149.7 → 128.3..130.0 ns` (`-9.3%` to `-13.2%`),
+    `Packed<48>` `143.8..155.9 → 135.4..136.2 ns` (`-5.7%` to `-12.6%`).
+  - `w = 19..=21`: `Packed<16>` `251.2..265.2 → 244.0..245.1 ns` (`-2.9%` to `-7.6%`),
+    `Packed<32>` `258.0..275.5 → 253.4..257.0 ns` (`-1.4%` to `-6.7%`),
+    `Packed<48>` `265.4..281.0 → 263.3..264.7 ns` (`-0.8%` to `-5.8%`).
+  - `w = 7` and `w = 18` stay unpadded on `p7` (where padding regressed `+5.4%..+8.5%`).
+
+## Memory and lifecycle
+
+- **`Pipeline` frees per-pipeline storage on drop** (`#465`): dropping a
+  `Pipeline` (and any surviving `Room`s) now frees its `PipeStorage`
+  (64 KiB `Room` buffers, short-message groups, piece nodes, slots, and
+  completion buffers) back to the allocator instead of retaining it on a
+  room-count-matched process free list. Creating and dropping `Pipeline`s
+  across 40 distinct `Limits.rooms` values (`1..=40`) no longer retains
+  51.25+ MiB of room buffers, and `PipeStorage` is deallocated immediately
+  on drop even while completed `Lent` guards survive (dropping a `Pipeline`
+  with dispatched work still unfinished continues to abort, as documented).
+  Only the worker-facing `PipeSlot` (power-of-two action ring, waker slot,
+  and monotonic completion lines) is retained for reuse in per-tier free
+  lists.
+- **Slower (short-lived equal-limits `Pipeline` churn):** freeing
+  per-pipeline storage on drop means creating and dropping a fresh
+  `Pipeline` per short message with identical `Limits` now allocates and
+  frees `PipeStorage` each time instead of reusing a cached arena. On
+  Ryzen 7 9700X (`x86-9700x`, `Limits { messages: 4, rooms: 8 }`, 64 B
+  room hash, 1 thread): creating and dropping a `Pipeline` per message
+  takes `2,205–2,256 ns` vs `295–304 ns` previously (~7.4×), whereas
+  reusing one `Pipeline` across requests stays unchanged at `165 ns` vs
+  `164–167 ns` (and steady-state `bench-hashes --cells all` shows no
+  regression on Ryzen 7 9700X or Apple M6). Keep a `Pipeline` alive
+  across requests rather than creating and dropping one per short
+  message.
+
+## Quality, testing, and proofs
+
+- **Style Audits Rounds 1–3, stricter static safety, and Causal Testing**
+  (`#556`–`#592`): replaced `#[doc(hidden)]` worker bridges (`#460`), enabled
+  `clippy::cast_possible_truncation = "deny"` with zero shipped suppressions
+  (`#592`), enforced `// Sound:` and `// Debug-only:` rationales across all
+  shipped crates (`tools/unsafe_reasons.py`, `tools/counts.py`), and retired
+  per-landing `tools/mutants/` (`-5,225` lines) in favor of **Causal Testing**
+  (`tools/causal_check.py` red→green split verification + cross-family AI
+  Rule 2 semantic fault planting + handcrafted concurrency/proof/policy fault
+  controls).
+- **Pre-release verification:** full `long-proofs` passed `21/21` across all
+  x86-64 and AArch64 kernels (including Lean 4 spec + Z3 proofs), four
+  independent pre-release delta audits reported `0` Critical / `0` High
+  findings in shipped library code (credible Medium/Low items fixed in
+  `0d461f17`), and native `0.11.0 → 0.12.0` `--cells all` checks found zero
+  confirmed regressions across AMD EPYC 9255 (with `ManyLongMessages|16`
+  `-60.4%`, `shared-two-caches|ContinuousMessages|64 B` `-32.8%`,
+  `ReceivingMessage|2 µs` `-9.9%`), AMD Ryzen 7 9700X, Intel Xeon Ice Lake,
+  and AMD EPYC Zen 3 (and every landing passed Apple M6 `--cells all` with no
+  regression; the full `0.11.0 → 0.12.0` Apple M6 check runs on the version
+  commit per `tools/release-check.py`).
+
 # blake3-servil 0.11.0+2c43b150bd18c89b6c08a133446c51a3fe6981bc, against blake3-servil 0.10.0
 
 What changed since `0.10.0`, each item with its issue or commit. Every
@@ -102,13 +954,15 @@ figure names its machine.
   the 8 KiB stack expansion on full SIMD groups — up to `2.55×` faster
   `Packed<32>` on Apple M6 (`18.77 → 7.36 ns/h`), `-42.5%` (`1.74×`) on
   Apple M4 `MerkleTree 65536×32 B`, and `-21.1%` on Ryzen 9700X.
-- **Register-only `hash_counter_range` across all 4 ISAs (`#511`,
+- **Single-template `hash_counter_range` across all 4 ISAs (`#511`,
   `846ca533`):** hashes a 4..=64-byte single-block template over a
   consecutive range of one 32-bit counter word in any `Mode` (plain,
-  keyed, or derive-key) without materializing per-message input buffers
-  across AVX-512, AVX2, Apple SME2, and AArch64 NEON (`no_std`, 45/45
-  Z3 proofs; `1.49×` end-to-end BLINCS `from_seed` speedup on Apple M6,
-  `-55%` instructions).
+  keyed, or derive-key) without caller-side per-message input buffers
+  across AVX-512 and Apple SME2 (register-resident template) and AVX2
+  and AArch64 NEON (stack template table); `no_std`, 45/45 Z3 proofs.
+  Combined with `#509`'s borrowed `&[[u8; N]]`, measured `1.49×`
+  end-to-end BLINCS `from_seed` speedup on Apple M6 (`-55%`
+  instructions).
 - **Zero-copy `Packed<N>` & `Pipeline` ergonomics (`#509`, `#512`,
   `#502`, `d13e5037`, `7b7a4509`, `905e5eba`, `1ecb67ff`, `444e6ef7`):**
   added `Packed<48>`, borrowed `&[[u8; 16/32/48]]` via `Prepared + ?Sized`,
@@ -126,7 +980,7 @@ figure names its machine.
   (`#376`, `#398`, `#404`, `#448`, `e60cfd27`, `8030cb39`, `704dcd1c`,
   `c1a91893`, `7ecc8803`, `6348b723`, `c891b2b8`, `5d250f20`):**
   zero-spill EVEX AVX-512F+VL partial-chunk kernels (`4`/`8`/`16` lanes,
-  80/80 Z3 proof cases); SIMD partial last chunks and in-place Merkle reduction
+  48 AVX-512 proof cases; 80 across all x86 partial kernels); SIMD partial last chunks and in-place Merkle reduction
   in `hash_each` (Apple M6 `Collection | Nix files -10.8%` and `git
   objects -10.2%` instructions); SIMD `output16`/`output8` final blocks
   in `hash_each` (up to `5.3×`) and staged/padded `finalize_each`
@@ -257,7 +1111,7 @@ figure names its machine. bench-hashes' page for this release sets 0.8,
   (`B: 'static`): a `Vec<u8>`, not a `&[u8]`.
 - `b3sum`'s Linux release binaries and the four crates are
   reproducible: anyone can rebuild one from the tag and compare its
-  bytes ([how](b3sum/README.md)). The crates are packed from a
+  bytes ([how](https://github.com/servil-software-factory/b3sum/blob/main/README.md)). The crates are packed from a
   committed dependency lock. A release's tag names its source by hash
   and cannot be moved. Releases come with SHA-256 files; the `.b3`
   files and the C library's archive are no longer published (build the

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What the library holds, counted five ways, at a commit or as a change:
+"""What the library holds, counted four ways, at a commit or as a change:
 its crates together (the core, and the crate with the pool where the tree
 has one).
 
@@ -9,14 +9,11 @@ has one).
 For a change's record, beside its speed (AGENTS, "Size beside speed").
 The numbers prompt a question (what does the growth buy?); none is a gate
 or a goal, and a simplification is credited by the thing it removes, which
-its author names. Five measures, since each alone can be moved by making
+its author names. Four measures, since each alone can be moved by making
 the code worse to read, and together they cannot:
 
   what a user learns   public items (functions, methods, types, constants)
                        that the crate's documentation lists
-  decisions            the mutants cargo-mutants finds in the library's
-                       source: every operator, branch and return it can
-                       alter; layout does not move it
   build conditions     the `cfg` conditions in the library's code
   machine code         the bytes of instructions in a release build of the
                        library for this machine: the assembly kernels', and
@@ -28,11 +25,10 @@ the code worse to read, and together they cannot:
                        the library, its generated assembly, the generators
                        and tools, the tests
 
-Reads committed code (`git show REV:path`), as the mutation tools do. The
-first two and the machine code need their tools: `cargo mutants`, a
-toolchain whose rustdoc writes JSON (RUSTC_BOOTSTRAP=1 on a stable one),
-and binutils' `size` on the library a release build makes; where one is
-missing its line says so, and the others stand.
+Reads committed code (`git show REV:path`). Public items and machine code
+need a toolchain whose rustdoc writes JSON (RUSTC_BOOTSTRAP=1 on a stable
+one) and binutils' `size` on the library a release build makes; where one
+is missing its line says so, and the others stand.
 """
 import json
 import os
@@ -157,10 +153,10 @@ def checkout(rev, into):
 
 
 def crate_dirs(tree):
-    """(the crate's folder, its mutation lists' folder) for each crate of a checkout."""
-    dirs = [(tree, os.path.join(tree, "tools", "mutants"))]
+    """Each crate folder of a checkout."""
+    dirs = [tree]
     if os.path.exists(os.path.join(tree, "threads", "Cargo.toml")):
-        dirs.append((os.path.join(tree, "threads"), os.path.join(tree, "tools", "mutants", "threads")))
+        dirs.append(os.path.join(tree, "threads"))
     return dirs
 
 
@@ -171,32 +167,12 @@ def lib_name(crate):
     return next(t["name"] for t in package["targets"] if "lib" in t["kind"]).replace("-", "_")
 
 
-def mutants(tree):
-    """Every crate's mutants, in the files its lists name."""
-    total = 0
-    for crate, lists in crate_dirs(tree):
-        listed = set()
-        for name in sorted(os.listdir(lists)) if os.path.isdir(lists) else []:
-            if name.startswith("known-") and name.endswith(".txt"):
-                for line in open(os.path.join(lists, name)):
-                    if line.startswith("files:"):
-                        listed |= set(line.split()[1:])
-        if not listed:
-            return None
-        args = ["cargo", "mutants", "--list"] + [a for f in sorted(listed) if os.path.exists(os.path.join(crate, f)) for a in ("--file", f)]
-        try:
-            total += len(subprocess.run(args, cwd=crate, capture_output=True, text=True, check=True).stdout.splitlines())
-        except (OSError, subprocess.CalledProcessError):
-            return None
-    return total
-
-
 def public_items(tree, target):
     """Every crate's public items: the core's, and what the crate with the
     pool adds (its own items, and one for each re-export of the core's)."""
     env = dict(os.environ, RUSTC_BOOTSTRAP="1", CARGO_TARGET_DIR=target)
     total = 0
-    for crate, _ in crate_dirs(tree):
+    for crate in crate_dirs(tree):
         try:
             subprocess.run(["cargo", "rustdoc", "--lib", "--quiet", "--", "-Z", "unstable-options", "--output-format", "json"],
                            cwd=crate, env=env, capture_output=True, text=True, check=True)
@@ -275,7 +251,7 @@ def machine_code(tree, target):
     file names (legacy cc builds) or `blake3_servil_*` symbols (`global_asm!`)."""
     env = machine_code_env(tree, target)
     kernels = rust = 0
-    for crate, _ in crate_dirs(tree):
+    for crate in crate_dirs(tree):
         rlib = os.path.join(target, "release", f"lib{lib_name(crate)}.rlib")
         try:
             subprocess.run(["cargo", "build", "--release", "--lib", "--quiet"], cwd=crate, env=env, capture_output=True, text=True, check=True)
@@ -319,7 +295,6 @@ def measures(rev):
         tree = os.path.join(scratch, "tree")
         checkout(rev, tree)
         try:
-            out["decisions (mutants)"] = mutants(tree)
             out["public items"] = public_items(tree, os.path.join(scratch, "target"))
             out["machine code: kernels"], out["machine code: Rust"] = machine_code(tree, os.path.join(scratch, "target"))
         finally:
@@ -327,7 +302,7 @@ def measures(rev):
     return rev, out
 
 
-ORDER = ["public items", "decisions (mutants)", "build conditions", "machine code: kernels", "machine code: Rust", "library code", "library comments",
+ORDER = ["public items", "build conditions", "machine code: kernels", "machine code: Rust", "library code", "library comments",
          "unit tests", "integration tests", "generated assembly", "generators and tools"]
 
 

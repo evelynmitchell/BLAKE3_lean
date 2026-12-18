@@ -40,14 +40,22 @@ pub trait Kernels {
     fn parent_root(&self, children: &[Cv; 2]) -> Cv;
 }
 
+/// The largest power of two strictly below `n` (`n >= 2`), in chunks/leaves:
+/// the single source of truth shared by `tree::left_len` and `each::subtree`.
+#[inline]
+pub(crate) const fn left_chunks(n: usize) -> usize {
+    assert!(n >= 2, "left_chunks requires at least 2 leaves");
+    // Largest power of two at most `n - 1` from its top 1-bit: no doubling
+    // loop that a mutant could keep from terminating.
+    1usize << (usize::BITS - 1 - (n - 1).leading_zeros())
+}
+
 /// The bytes of the left subtree of an input of `len` > CHUNK_LEN bytes:
-/// the largest power of two chunks below its chunk count.
+/// the largest power of two chunks below its chunk count (shared with
+/// [`crate::throughput::left_len`]).
+#[inline]
 pub fn left_len(len: usize) -> usize {
-    let chunks = (len - 1) / CHUNK_LEN;
-    // The largest power of two at most `chunks` (1 or more), from its top
-    // 1-bit, as each.rs's left_len: no doubling loop that a change could
-    // keep from ending.
-    (1usize << (usize::BITS - 1 - chunks.leading_zeros())) * CHUNK_LEN
+    usize::try_from(crate::throughput::left_len(len as u64)).expect("left subtree fits in usize")
 }
 
 /// The chaining values of a cut through the subtree over `input` (at least
@@ -95,24 +103,32 @@ pub fn children<K: Kernels>(k: &K, input: &[u8], ahead: usize, counter: u64, cvs
 /// Inputs of at most this many chunks condense in arrays of this size.
 pub const SMALL: usize = 16;
 
+/// Inputs of at most four chunks (4 KiB) condense in minimal stack arrays
+/// without zero-initializing 768 bytes of scratch space.
+const TINY: usize = 4;
+
+#[inline(always)]
+fn root_children_with<const N: usize, const HALF: usize, K: Kernels>(k: &K, input: &[u8], ahead: usize, counter: u64) -> [Cv; 2] {
+    let mut cvs = [[0u8; OUT_LEN]; N];
+    let mut next = [[0u8; OUT_LEN]; HALF];
+    children(k, input, ahead, counter, &mut cvs, &mut next)
+}
+
 /// The chaining values of the root's two children, for `input` of more
 /// than one chunk, its first chunk numbered `counter`; `ahead` bytes of the
 /// caller's input follow it. Out of line: its arrays (6 KiB at a degree of
-/// 128) stay out of its callers' frames, and an input of SMALL chunks or
-/// fewer gets arrays of that size.
+/// 128) stay out of its callers' frames, and short trees use smaller arrays.
 #[inline(never)]
 pub fn root_children<K: Kernels>(k: &K, input: &[u8], ahead: usize, counter: u64) -> [Cv; 2] {
     if let Some(c) = k.children(input, ahead, counter) {
         return c;
     }
-    if input.len() <= SMALL * CHUNK_LEN {
-        let mut cvs = [[0u8; OUT_LEN]; SMALL];
-        let mut next = [[0u8; OUT_LEN]; SMALL / 2];
-        children(k, input, ahead, counter, &mut cvs, &mut next)
+    if input.len() <= TINY * CHUNK_LEN {
+        root_children_with::<TINY, { TINY / 2 }, _>(k, input, ahead, counter)
+    } else if input.len() <= SMALL * CHUNK_LEN {
+        root_children_with::<SMALL, { SMALL / 2 }, _>(k, input, ahead, counter)
     } else {
-        let mut cvs = [[0u8; OUT_LEN]; MAX];
-        let mut next = [[0u8; OUT_LEN]; MAX / 2];
-        children(k, input, ahead, counter, &mut cvs, &mut next)
+        root_children_with::<MAX, { MAX / 2 }, _>(k, input, ahead, counter)
     }
 }
 
@@ -163,7 +179,7 @@ impl Kernels for PlatformKernels<'_> {
         // Whole subtrees of 256 KiB to 1 MiB (> DEGREE chunks) on SME2:
         // the flat walk keeps DEGREE chaining values (see
         // sme2::compress_subtree_flat).
-        #[cfg(blake3_sme2)]
+        #[cfg(target_arch = "aarch64")]
         if matches!(self.platform, Platform::SME2) && crate::sme2::flat_subtree_takes(input.len()) {
             // Sound: startup verified FEAT_SME2 (assembly checks SVL at entry and falls back to NEON if != 512 bits),
             // and `out` holds `simd_degree()` values (`sme2::DEGREE`).
@@ -177,7 +193,7 @@ impl Kernels for PlatformKernels<'_> {
     fn children(&self, input: &[u8], ahead: usize, counter: u64) -> Option<[Cv; 2]> {
         // Whole subtrees of 32 KiB to 1 MiB on SME2: the flat walk down to
         // the two children, SME2 alone (see sme2::compress_subtree_flat_to_parent).
-        #[cfg(blake3_sme2)]
+        #[cfg(target_arch = "aarch64")]
         if matches!(self.platform, Platform::SME2) && crate::sme2::flat_takes(input.len()) {
             // Sound: startup verified FEAT_SME2; SME2 assembly checks the calling thread's SVL at entry and falls back to NEON if != 512 bits.
             let block = unsafe { crate::sme2::compress_subtree_flat_to_parent(input, ahead, self.key, counter, self.flags) };
@@ -188,22 +204,23 @@ impl Kernels for PlatformKernels<'_> {
 
     #[inline(always)]
     fn chunk_root(&self, input: &[u8]) -> Cv {
-        // The scalar kernel, on every AArch64 core (crate::hash_one_chunk_root).
-        #[cfg(blake3_neon)]
+        // The scalar kernel on non-x86-64 targets (crate::hash_one_chunk_root).
+        #[cfg(not(target_arch = "x86_64"))]
         return crate::hash_one_chunk_root(input, self.key, self.flags).0;
         // One kernel call that keeps off the stack (src/ffi_chunk_root.rs):
         // a caller's just-written message has none of our loads to hold back.
-        // Sound: detect() found the platform's instructions.
         #[cfg(target_arch = "x86_64")]
-        match self.platform {
-            crate::platform::Platform::AVX512 => unsafe { crate::chunk_root::chunk_root(true, input, self.key, self.flags) },
-            crate::platform::Platform::SSE41 | crate::platform::Platform::AVX2 => unsafe { crate::chunk_root::chunk_root(false, input, self.key, self.flags) },
-        }
+        crate::chunk_root::chunk_root(self.platform, input, self.key, self.flags)
     }
 
     #[inline(always)]
     fn parent_root(&self, children: &[Cv; 2]) -> Cv {
-        crate::hasher::parent_output(&children[0], &children[1], self.key, self.flags, self.platform).root_bytes()
+        // `children` is already 64 contiguous bytes (`2 * OUT_LEN == BLOCK_LEN`);
+        // compress directly without copying into a temporary `Output` block.
+        let mut cv = *self.key;
+        let block: &[u8; crate::BLOCK_LEN] = children.as_flattened().try_into().expect("2 * OUT_LEN == BLOCK_LEN");
+        self.platform.compress_in_place(&mut cv, block, u8::try_from(crate::BLOCK_LEN).unwrap(), 0, self.flags | crate::PARENT | crate::ROOT);
+        crate::hasher::le_bytes(&cv)
     }
 }
 
@@ -256,7 +273,9 @@ mod test {
     fn test_root_children_arrays_are_the_smallest_that_hold_the_walk() {
         let input = [0u8; (SMALL + 1) * CHUNK_LEN];
         for (chunks, rooms, parents) in [
-            (2, std::vec![SMALL], std::vec![]),
+            (2, std::vec![TINY], std::vec![]),
+            (TINY, std::vec![TINY], std::vec![TINY / 2]),
+            (TINY + 1, std::vec![SMALL], std::vec![SMALL / 2; 2]),
             (SMALL, std::vec![SMALL], std::vec![SMALL / 2; 3]),
             // Past SMALL the walk splits: SMALL chunks (the left subtree,
             // in its own room) and one more, then their parents into MAX.
@@ -345,9 +364,9 @@ mod test {
             assert_eq!(k.subtree(&input[..chunks * CHUNK_LEN], 0, 0, &mut out[..k.degree()]), None, "{chunks} chunks");
         }
         let got = k.subtree(&input, 0, 0, &mut out[..k.degree()]);
-        #[cfg(blake3_sme2)]
+        #[cfg(target_arch = "aarch64")]
         let expect_some = matches!(platform, Platform::SME2);
-        #[cfg(not(blake3_sme2))]
+        #[cfg(not(target_arch = "aarch64"))]
         let expect_some = false;
         if expect_some {
             let n = got.expect("256-chunk subtree must use SME2 flat shortcut");

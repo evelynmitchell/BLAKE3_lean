@@ -29,29 +29,25 @@
 //! assert_eq!(hash1, hash2);
 //!
 //! // Extended output. OutputReader also implements Read and Seek.
-//! # #[cfg(feature = "std")] {
 //! let mut output = [0; 1000];
 //! let mut hasher = blake3_servil::convenience::Hasher::new(blake3_servil::Mode::Plain, None);
 //! hasher.update(b"foobarbaz");
 //! let mut output_reader = hasher.finalize_xof();
 //! output_reader.fill(&mut output);
 //! assert_eq!(hash1, output[..32]);
-//! # }
 //!
 //! // Print a hash as hex.
 //! println!("{}", hash1);
 //!
-//! // Many short messages in one call: a Batch lays them out in Blocks.
-//! # #[cfg(feature = "std")] {
-//! use blake3_servil::{throughput::{self, Batch}, Mode};
-//! let mut batch = Batch::new(64, 3);
+//! // Many short messages in one call: an OwnedBatch lays them out in Blocks.
+//! use blake3_servil::{throughput::{self, OwnedBatch}, Mode};
+//! let mut batch = OwnedBatch::new(64, 3);
 //! for i in 0..3 {
 //!     batch.set(i, &[i as u8; 64]);
 //! }
 //! let mut hashes = [[0u8; 32]; 3];
 //! throughput::hash_many(Mode::Plain, &batch, &mut hashes);
 //! assert_eq!(hashes[2], *blake3_servil::convenience::hash(&[2u8; 64]).as_bytes());
-//! # }
 //! # Ok(())
 //! # }
 //! ```
@@ -85,10 +81,10 @@
 //! | Your data | Call |
 //! |---|---|
 //! | One message in memory (now and then) | [`convenience::hash`], or for large inputs across cores [`throughput::hash_multithreaded`] |
-//! | One message in memory, repeated call after call | [`throughput::hash_multithreaded`] (on aligned [`Block`](throughput::Block)s), or on one thread [`throughput::TreeHasher::hash`] directly on caller-owned `&[u8]` slices without copying into aligned blocks (use [`throughput::update_multithreaded`] for large unaligned slices across cores) |
+//! | One message in memory, repeated call after call | [`throughput::hash_multithreaded`] (on aligned [`Block`](throughput::Block)s), or on one thread [`throughput::TreeHasher`] (`.hash(..)`) directly on caller-owned `&[u8]` slices without copying into aligned blocks (use [`throughput::update_multithreaded`] for large unaligned slices across cores) |
 //! | One message arriving in pieces | [`convenience::Hasher`], or for speed [`throughput::update_multithreaded`] |
 //! | Many messages of one length, in one buffer | [`throughput::hash_many_multithreaded`] over a [`throughput::Batch`] |
-//! | Many 16- or 32-byte messages (a Merkle layer's leaves or digests) | [`throughput::hash_many_multithreaded`] over a [`throughput::Batch`] (fastest for already-prepared batches) or [`throughput::Packed`] (compact storage; expands on the stack internally, avoids refill copies in chains) |
+//! | Many 16-, 32-, or 64-byte messages (a Merkle layer's leaves or digests) | [`throughput::hash_many_multithreaded`] over [`throughput::Packed`] / `&[[u8; N]]` (compact storage; avoids refill copies in chains; full groups loaded directly on AVX-512, AVX2 [16/32 B], NEON, and SME2; short tails and SSE4.1 expand on the stack) or an owned [`throughput::OwnedBatch::new`] (note [`Batch::from_blocks`](throughput::Batch::from_blocks) requires whole-block lengths) |
 //! | Many messages of different lengths, in memory | [`throughput::hash_each_multithreaded`] |
 //! | Many messages arriving at once (a server's uploads) | [`throughput::Pipeline`] (`owned` for zero-copy caller-owned buffers such as `Vec<u8>` or `bytes::Bytes`, `room`/`commit` for streaming); on one thread, or holding each message's running state, [`throughput::update_each`] |
 //! | Continuous stream of messages or batches (single or mixed [`Mode`]s) | [`throughput::Pipeline`] (`message` for the pipeline's default mode, `message_with` for a per-message [`Mode`]) |
@@ -152,24 +148,20 @@
 //!   CPUs, where the first flat-walk tree of 32 KiB or more on each thread
 //!   lazily allocates one reusable 64 KiB thread-local scratch block; during
 //!   thread-local teardown after that block is destroyed, it falls back to
-//!   stack scratch): [`convenience::hash`], [`throughput::hash`],
-//!   [`throughput::hash_many`], [`Hasher::update`](convenience::Hasher::update)
+//!   stack scratch): [`convenience::hash`], [`throughput::hash_blocks`],
+//!   [`throughput::hash_many`], [`throughput::hash_each`],
+//!   [`Hasher::update`](convenience::Hasher::update)
 //!   and [`Hasher::finalize`](convenience::Hasher::finalize), and
 //!   [`OutputReader`].
-//!   [`Hasher::update_reader`](convenience::Hasher::update_reader) uses a 64 KiB
+//!   [`Hasher::update_reader`](convenience::Hasher::update_reader) uses an 8 KiB
 //!   stack buffer for the first read (even on immediate EOF), and promotes to a
-//!   1 MiB heap buffer once 65,536 bytes or more are read before EOF, freed when
-//!   it returns. [`throughput::hash_each`] keeps reusable per-thread `Vec`
-//!   storage for messages of 2 to 15 chunks (16 bytes per message and 32 bytes
-//!   per chunk of payload, plus `Vec` capacity): its first such collection and
-//!   a larger one grow that storage, and a repeated collection on a live
-//!   thread allocates nothing; during thread-local teardown after that storage
-//!   is destroyed, multi-chunk collections fall back to call-local `Vec`s.
+//!   1 MiB heap buffer once 8,192 bytes or more are read before EOF, freed when
+//!   it returns.
 //! - **Grouped incremental calls** use bounded stack tables and tree buffers.
 //!   [`throughput::update_each`] allocates and frees nothing beyond the
 //!   one-time per-thread SME2 flat-walk scratch noted above if a fresh thread
 //!   hashes a whole 32 KiB+ piece on a 512-bit SME2 CPU.
-//! - **[`throughput::Pipeline`]** pre-allocates its [`Limits`](throughput::Limits) rooms and message slots once at construction and allocates nothing during steady-state message submission, hashing, and reaping on the calling thread or the workers (teardown may grow the global reusable-storage free list when the last holder retires a storage).
+//! - **[`throughput::Pipeline`]** allocates its [`Limits`](throughput::Limits) rooms and message slots at construction, allocates nothing during steady-state message submission, hashing, and reaping on the calling thread or the workers, and frees its per-pipeline storage once the `Pipeline` and any surviving [`Room`](throughput::Room)s drop (returning only its worker-facing action ring, waker slot, and monotonic completion lines to the process free list).
 //! - **[`throughput::hash_multithreaded`]** allocates nothing below 512 KiB,
 //!   where it hashes on the calling thread. Above that length it keeps a list
 //!   of the pieces it hands out, 56 bytes for each piece (most are of up
@@ -182,11 +174,17 @@
 //!   A call that needs no more pieces than an earlier one on that thread
 //!   allocates nothing. The pieces follow the cut and not the length
 //!   alone: 1 GiB less one byte is cut into more pieces than 1 GiB.
-//! - **Once per process**: the startup self-test's buffers on the calling
-//!   thread's stack while it runs (plus the one-time 64 KiB SME2 flat-walk
-//!   scratch on 512-bit SME2 CPUs),
-//!   and the threads: by default a worker per CPU beyond the first, each with the
-//!   standard library's stack, started by [`initialize_multithreaded`].
+//! - **Once per process**: the core startup self-test (stack buffers only; see
+//!   `blake3-servil-core`'s memory section for the post-init per-thread 64 KiB
+//!   SME2 flat-walk scratch, which [`initialize_multithreaded`] also allocates
+//!   on the calling thread — even with `Some(1)` — and on the dedicated SME2
+//!   worker thread on a 512-bit SME2 CPU), and the pool threads started by
+//!   [`initialize_multithreaded`]: `threads - 1` ordinary workers (plus one
+//!   dedicated SME2 thread when `threads > 1` on a 512-bit SME2 CPU), where
+//!   `None` picks the [`std::thread::available_parallelism`] estimate capped by
+//!   permitted CPUs on the chosen node or process (see
+//!   [`initialize_multithreaded`] for the exact count and sandbox caveats),
+//!   each with the standard library's stack.
 //! - **Nothing is wiped**: this crate does not clear what it held from
 //!   memory, and offers no call that does. A key, the message bytes a
 //!   [`Hasher`] or a Pipeline holds and the chaining values made from
@@ -232,20 +230,31 @@
 //! calls calls [`initialize_multithreaded`]**: a multithreaded call
 //! before it panics (one load per call).
 //!
-//! `initialize` checks the build and the CPU before the process first
-//! hashes, in well under a millisecond. It runs every assembly kernel built
-//! for this machine on fixed inputs and compares the outputs with fixed
-//! values official BLAKE3 generated. A mismatch stops the process, which no
-//! caller can catch: with `std` it writes a best-effort diagnostic directly to
-//! file descriptor 2 (bypassing Rust's stderr lock and skipping an
-//! already-full pipe) and aborts; without it, the CPU's trap instruction stops
-//! it. Other threads that call `initialize` meanwhile wait for it (parked via
-//! `std::sync::Once`).
+//! `initialize` runs a minimal "outside-the-box" self-test before the process
+//! first hashes, well under a millisecond: one unified six-case chained pass
+//! (~5.5 KiB total input, shared across x86-64 and AArch64) exercises the
+//! scalar ALU, `.rodata` IV, active SIMD vector unit (NEON+SHA-3 / SSE4.1 /
+//! AVX2 / AVX-512), and on SME2 hosts the 512-bit streaming matrix unit plus
+//! live `rdsvl` check, comparing each folded result with reference values from
+//! official BLAKE3 1.8.7 (and checking compiled x86-64 `LZCNT`/`BMI1` features
+//! on the host CPU). Individual unrolled static assembly variants are proved by
+//! Z3 and verified by unit tests rather than exercised on every process start.
+//! A mismatch stops the process, which no caller can catch: it attempts a best-effort diagnostic
+//! directly to file descriptor 2 (bypassing Rust's stderr lock, arming a
+//! best-effort `alarm(1)` watchdog around `poll(0)` and `write`, skipping
+//! already-full or already-closed pipes, and disarming `alarm(0)` before
+//! aborting — taking over and clearing any pre-existing process real-time alarm
+//! even when the write to fd 2 is skipped) and calls `std::process::abort` when
+//! control returns. Other threads that call
+//! `initialize` meanwhile wait for it (parked via `std::sync::Once`).
 //!
-//! # Cargo Features
+//! # Build requirements
 //!
-//! This crate needs the standard library; the core alone builds without
-//! it.
+//! `blake3-servil` requires the standard library (for its worker pool,
+//! `std::io` adapters, and owning `Batch`/`Packed` storage; it has no `std`
+//! Cargo feature). For `#![no_std]` with zero `alloc` or bare-metal
+//! `x86_64-unknown-none` / `aarch64-unknown-none`, use `blake3-servil-core`
+//! directly.
 //!
 //! All kernels are assembled directly by `rustc` via
 //! `core::arch::global_asm!` (no external C compiler or `cc` build dependency
@@ -256,19 +265,45 @@
 
 #![allow(clippy::too_many_arguments)]
 
-pub use blake3_servil_core::{
-    BLOCK_LEN, BUILD_VERSION, CHUNK_LEN, ContextKey, Hash, HexError, HexHash, KEY_LEN, Mode, OUT_LEN, OutputReader, convenience, initialize,
-};
+pub use blake3_servil_core::{BLOCK_LEN, BUILD_VERSION, CHUNK_LEN, ContextKey, Hash, HexError, HexHash, KEY_LEN, Mode, OUT_LEN, initialize};
 
-pub(crate) use blake3_servil_core::convenience::Hasher;
-#[cfg(test)]
-pub(crate) use blake3_servil_core::thread_support::slot_len;
-pub(crate) use blake3_servil_core::thread_support::{MAX_SIMD_DEGREE, Platform, Sme2Turn, assert_slots, prepare_collection_thread};
-#[allow(unused_imports)]
-pub(crate) mod block {
-    pub use blake3_servil_core::throughput::{Batch, Block};
+mod block;
+mod io;
+mod wrappers;
+
+pub(crate) use wrappers::Hasher;
+pub use wrappers::OutputReader;
+
+/// The convenience API: one call per hash, every feature of BLAKE3, and a
+/// [`Hasher`] with [`Hasher::update_reader`] and [`std::io::Write`].
+pub mod convenience {
+    pub use crate::wrappers::Hasher;
+    pub use blake3_servil_core::convenience::{hash, hash_with};
+
+    use crate::{Mode, OutputReader};
+
+    /// The extended output of `input` in `mode`: an [`OutputReader`] that
+    /// gives as many bytes as the program reads and implements `Read` and `Seek`.
+    #[inline]
+    pub fn hash_xof(mode: Mode<'_>, input: &[u8]) -> OutputReader {
+        OutputReader::from_core(blake3_servil_core::convenience::hash_xof(mode, input))
+    }
 }
 
+pub(crate) use blake3_servil_core::__private::{Sme2Turn, assert_slots, has_sme2};
+#[cfg(test)]
+pub(crate) fn slot_len(len: usize) -> usize {
+    len.checked_next_multiple_of(BLOCK_LEN).expect("batch slot length overflow").max(BLOCK_LEN)
+}
+
+/// The primitives src/action_ring.rs runs on: the standard library's here, and
+/// Shuttle's in tests/shuttle_source_ring.rs, which compiles that file beside
+/// its own `action_ring_sync`.
+mod action_ring_sync {
+    pub use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+}
+mod action_ring;
+mod aligned;
 /// The primitives src/finish.rs runs on: the standard library's here, and
 /// Shuttle's in tests/shuttle_finish.rs, which compiles that file beside its own
 /// `finish_sync`.
@@ -316,17 +351,36 @@ mod pipeline_sync {
         };
     }
     pub(crate) use process_static;
-}
-/// The primitives src/source.rs runs on: the standard library's here, and
-/// Shuttle's in tests/shuttle_source.rs, which compiles that file beside its
-/// own `source_sync`.
-mod source_sync {
-    pub use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
+    macro_rules! register_storage {
+        ($st:expr) => {};
+    }
+    pub(crate) use register_storage;
+    macro_rules! retire_storage {
+        ($st:expr) => {{
+            // Sound: caller released the final holder reference; free cleanly.
+            unsafe { drop(Box::from_raw($st)) };
+        }};
+    }
+    pub(crate) use retire_storage;
+
+    #[repr(transparent)]
+    pub(crate) struct SlotRef<T: 'static>(&'static T);
+    impl<T: 'static> SlotRef<T> {
+        #[inline(always)]
+        pub(crate) fn new(r: &'static T) -> Self {
+            Self(r)
+        }
+        #[inline(always)]
+        pub(crate) fn get(&self) -> &'static T {
+            self.0
+        }
+        #[inline(always)]
+        pub(crate) fn poison(&self) {}
+    }
 }
 mod lanes;
 mod park;
 mod pipeline;
-mod source;
 mod waker;
 
 #[cfg(test)]
@@ -439,14 +493,15 @@ pub(crate) fn ran(kind: Ran) {
 ///
 /// The count `None` takes is the standard library's estimate
 /// ([`std::thread::available_parallelism`], or 1 where it gives none)
-/// and, where a node is chosen, the smaller of that and the node's
-/// allowed CPUs. It is taken before any thread is bound, and a binding
-/// refused afterwards does not change it. Where the system will not tell
-/// a process its CPUs (it refuses `sched_getaffinity`), the estimate can
-/// be more than the process may use, as many as the machine has online:
-/// a program kept to fewer CPUs there does better to pass its number. A
-/// request for `n` threads starts `n - 1` workers whether or not the
-/// node, or the process, has `n` CPUs.
+/// capped by the thread's allowed CPUs (reading `/proc/thread-self/status`
+/// on Linux when `sched_getaffinity` is refused) and, where a node is
+/// chosen, by the node's allowed CPUs. It is taken before any thread is
+/// bound, and a binding refused afterwards does not change it. Where the
+/// system hides both `sched_getaffinity` and `/proc/thread-self/status`,
+/// the estimate can still be as many as the machine has online: a program
+/// kept to fewer CPUs there does better to pass its number. A request for
+/// `n` threads starts `n - 1` workers whether or not the node, or the
+/// process, has `n` CPUs.
 ///
 /// Several programs each with a full pool share the machine without
 /// trouble, and unevenly. On an i7-12700K (20 CPUs), N programs each
@@ -459,26 +514,36 @@ pub(crate) fn ran(kind: Ran) {
 /// program that needs a predictable share beside others sizes its pool
 /// to its share of the machine.
 ///
-/// The threads are this process's: in a child forked after they started,
-/// every multithreaded call panics, saying so (the child has none of
-/// them), and so does a new [`Pipeline`](throughput::Pipeline). A
-/// Pipeline made before the fork is not to be used in the child: its
-/// calls panic the same way once one needs a worker, including while
-/// waiting for a free group or piece node when work was in flight at the
-/// fork.
-/// Nor is it to be dropped there with work in flight at the fork, which
+/// The threads are this process's: fork before starting threads, or `exec` in
+/// the child and initialize in the new process (POSIX restricts a pre-`exec`
+/// child of a multithreaded process to async-signal-safe calls; this library's
+/// fork guard does not make Rust allocation, TLS, or unwinding async-signal-safe).
+/// As a diagnostic in a child forked after the pool started, every multithreaded
+/// call and every new [`Pipeline`](throughput::Pipeline) panics, saying so (the
+/// child has no pool workers). A Pipeline made before the fork is not to be used
+/// in the child: its calls panic the same way once one needs a worker, including
+/// while waiting for a free group or piece node when work was in flight at the
+/// fork. Nor is it to be dropped there with work in flight at the fork, which
 /// the child never sees finished: that drop, or the drop of a
-/// [`Lent`](throughput::Lent) guard for such work, stops the child (a
-/// child that leaves by `_exit` or `exec` drops neither). A
-/// program that forks initializes the pool in the process that hashes,
-/// after any fork; its single-threaded calls work anywhere.
+/// [`Lent`](throughput::Lent) guard for such work, stops the child (a child
+/// that leaves by `_exit` or `exec` drops neither).
 ///
-/// Each thread that makes multithreaded calls keeps a little storage for
-/// them (its cut of the input, 56 KiB for up to 1,024 pieces, and its
-/// job record), grown on its first call and on the first call that
-/// outgrows it, and otherwise untouched: a call that needs no more
-/// pieces than an earlier one allocates nothing. This call prepares the calling thread's; a call from another
-/// thread prepares that thread's the first time.
+/// Each thread that makes multithreaded calls keeps a little pool storage for
+/// them (its piece cut, its job record, and — for pooled tree calls — its
+/// chaining-value scratch; the two 1,024-piece vectors take 56 KiB together,
+/// plus the job record), grown on its first pooled call of that kind and on
+/// the first call that outgrows it, and otherwise untouched: a pooled call
+/// whose pieces fit in its thread's existing piece cut (and, for pooled tree
+/// calls including large items in [`hash_each_multithreaded`](throughput::hash_each_multithreaded),
+/// its existing chaining-value scratch) does not grow the pool's scratch.
+/// Batch jobs and the small-item pass of `hash_each_multithreaded` do not grow
+/// the pool's chaining-value vector (note that small-item / single-thread
+/// `hash_each_multithreaded` also uses `blake3-servil-core`'s own per-thread
+/// collection scratch, pre-sized to 144 middle messages / 288 chunk CVs). This
+/// call prepares the calling thread's pool storage for up to 1,024 pieces (and
+/// on a 512-bit SME2 CPU, allocates that thread's 64 KiB SME2 flat-walk
+/// scratch — even when called with `Some(1)` or on later calls from fresh
+/// threads); a call from an unprepared thread prepares its own on first use.
 ///
 /// ```
 /// blake3_servil::initialize_multithreaded(None);
@@ -502,30 +567,99 @@ pub fn initialize_multithreaded(threads: Option<core::num::NonZeroUsize>) {
     }
 }
 
-/// Keep the command-line tool's main thread on one memory node before
-/// it starts its file readers and hash workers, where the system tells
-/// the node and allows the binding (as [`initialize_multithreaded`]
-/// does for its workers).
-#[cfg(target_os = "linux")]
+/// Internal test hooks for `blake3-servil`'s own integration tests.
+/// Undocumented and unstable.
+///
+/// Retired scattered hidden items are no longer public on `blake3-servil`:
+/// ```compile_fail,E0425
+/// let _ = blake3_servil::__all_workers_parked();
+/// ```
+/// ```compile_fail,E0425
+/// let _ = blake3_servil::__is_forked();
+/// ```
+/// ```compile_fail,E0599
+/// use blake3_servil::throughput::Batch;
+/// let _ = Batch::in_place;
+/// ```
+/// ```compile_fail,E0624
+/// use blake3_servil::throughput::TreeHasher;
+/// let _ = TreeHasher::subtree_cv_under;
+/// ```
+/// ```compile_fail,E0624
+/// use blake3_servil::throughput::TreeHasher;
+/// let _ = TreeHasher::try_hash_group;
+/// ```
+///
+/// Retired 0.19.0 public API items must no longer compile:
+/// ```compile_fail
+/// use blake3_servil::{Mode, throughput::TreeHasher};
+/// let th = TreeHasher::new(Mode::Plain);
+/// let mut out = [[0u8; 16]; 1];
+/// th.hash_many_trunc16(&[[0u8; 32]; 1][..], &mut out);
+/// ```
+/// ```compile_fail
+/// use blake3_servil::{Mode, throughput::TreeHasher};
+/// let th = TreeHasher::new(Mode::Plain);
+/// let mut out = [[0u8; 16]; 1];
+/// th.compress_chains_24_addr8_trunc16(&[[0u8; 16]], &[0], 1, &mut out);
+/// ```
+/// ```compile_fail
+/// use blake3_servil::{Mode, throughput::TreeHasher};
+/// let th = TreeHasher::new(Mode::Plain);
+/// let _ = th.find_counter_range_at(&[0u8; 32], 0, 1, 0, 0);
+/// ```
+/// ```compile_fail
+/// use blake3_servil::{Mode, throughput::TreeHasher};
+/// let th = TreeHasher::new(Mode::Plain);
+/// let mut out = [[0u8; 16]; 1];
+/// th.compress_counter_range_trunc16(&[0u8; 16], 0, &mut out);
+/// ```
+/// ```compile_fail
+/// use blake3_servil::throughput::TreeHasher;
+/// let _ = TreeHasher::root_output;
+/// ```
+/// ```compile_fail,E0624
+/// use blake3_servil::{Mode, throughput::TreeHasher};
+/// let _ = TreeHasher::new(Mode::Plain).subtree_halves(1, 0, &[0; 2048]);
+/// ```
+/// ```compile_fail,E0599
+/// use blake3_servil::convenience::Hasher;
+/// let _ = Hasher::update_with;
+/// ```
 #[doc(hidden)]
-pub fn __confine_cli_to_one_node() {
-    lanes::places::confine_cli_thread();
+pub mod __private {
+    /// Whether every worker of the multithreaded calls' pool is parked (false
+    /// before [`crate::initialize_multithreaded`]).
+    pub fn all_workers_parked() -> bool {
+        crate::lanes::all_workers_parked()
+    }
+
+    /// Whether the process-wide `pthread_atfork` child handler has marked this
+    /// process as a child forked after the pool started worker threads.
+    pub fn is_forked() -> bool {
+        crate::lanes::is_forked()
+    }
 }
 
-/// Whether every worker of the multithreaded calls' pool is parked (false
-/// before [`initialize_multithreaded`]). Undocumented and unstable, for
-/// tests only: a test that needs the pool idle waits for this, not for a
-/// sleep that a loaded machine could outlast.
-#[doc(hidden)]
-pub fn __all_workers_parked() -> bool {
-    lanes::all_workers_parked()
-}
-
-/// The throughput API: the core's, and the calls that use other cores.
+/// The throughput API: the core's, the owning batch helpers, and the calls that use other cores.
 pub mod throughput {
+    pub use crate::block::{Batch, Block, OwnedBatch, Packed, Part, Prepared};
     pub use crate::pipeline::{Event, Lent, Limits, Message, Pipeline, ROOM_LEN, Room, block_on};
+    pub use blake3_servil_core::throughput::{Cv, LastCv, TreeHasher, context_key, hash_blocks, hash_each, hash_many, left_len, level_of};
+
     use crate::{Hash, Hasher, Mode, OUT_LEN};
-    pub use blake3_servil_core::throughput::*;
+
+    /// Feed each piece to its [`Hasher`], hashing full staged groups together across hashers.
+    #[inline]
+    pub fn update_each(hashers: &mut [Hasher], pieces: &[(usize, &[u8])]) {
+        blake3_servil_core::throughput::update_each(Hasher::as_core_slice_mut(hashers), pieces);
+    }
+
+    /// The hash of each message `which` names, resetting each finished [`Hasher`].
+    #[inline]
+    pub fn finalize_each(hashers: &mut [Hasher], which: &[usize], out: &mut [[u8; OUT_LEN]]) {
+        blake3_servil_core::throughput::finalize_each(Hasher::as_core_slice_mut(hashers), which, out);
+    }
 
     /// [`Hasher::update`](crate::convenience::Hasher::update), eligible to use
     /// other CPU cores above the split threshold (512 KiB per eligible aligned
@@ -533,6 +667,12 @@ pub mod throughput {
     /// single-threaded `update`. Shorter updates hash on the calling thread.
     /// One `Hasher` may take both calls. The program calls
     /// [`initialize_multithreaded`](crate::initialize_multithreaded) first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`initialize_multithreaded`](crate::initialize_multithreaded)
+    /// has not been called, if the pool was invalidated by `fork()`, or if the
+    /// cumulative input length exceeds `2^64 - 1` bytes.
     ///
     /// ```
     /// # blake3_servil::initialize_multithreaded(None);
@@ -546,7 +686,7 @@ pub mod throughput {
     /// ```
     pub fn update_multithreaded<'h>(hasher: &'h mut Hasher, input: &[u8]) -> &'h mut Hasher {
         crate::lanes::require();
-        hasher.update_with(input, crate::lanes::MIN_SPLIT_LEN, &crate::lanes::subtree_halves)
+        hasher.update_with_internal(input, crate::lanes::MIN_SPLIT_LEN, &crate::lanes::subtree_halves)
     }
 
     /// [`hash_many`], eligible to use other CPU cores above the split
@@ -555,7 +695,7 @@ pub mod throughput {
     /// ```
     /// # blake3_servil::initialize_multithreaded(None);
     /// use blake3_servil::Mode;
-    /// let mut leaves = blake3_servil::throughput::Batch::new(256, 4096);
+    /// let mut leaves = blake3_servil::throughput::OwnedBatch::new(256, 4096);
     /// (0..4096).for_each(|i| leaves.set(i, &[7u8; 256]));
     /// let mut hashes = vec![[0u8; 32]; 4096];
     /// blake3_servil::throughput::hash_many_multithreaded(Mode::Plain, &leaves, &mut hashes);
@@ -589,12 +729,12 @@ pub mod throughput {
         // `batch.part(0..out.len())`, which would otherwise silently hash a
         // prefix when `out` is too short.
         assert_eq!(Some(batch.bytes().len()), batch.slot().checked_mul(out.len()), "input holds one slot per output");
-        let (kind, key, context) = crate::lanes::parts(mode);
-        crate::lanes::hash_many_in(kind, key, context, batch.part(0..out.len()), out);
+        let (kind, key, ctx_key, context) = crate::lanes::parts(mode);
+        crate::lanes::hash_many_in(kind, key, ctx_key, context, batch.part(0..out.len()), out);
     }
 
-    /// [`hash`], eligible to use other CPU cores above the split threshold:
-    /// always the same [`Hash`](struct@Hash) as single-threaded `hash`. For a
+    /// [`hash_blocks`], eligible to use other CPU cores above the split threshold:
+    /// always the same [`Hash`](struct@Hash) as single-threaded `hash_blocks`. For a
     /// message whose bytes are not in blocks (a mapped file, say),
     /// [`update_multithreaded`] into a [`Hasher`] takes any slice, at the same
     /// speed on the i7-12700K from 512 KiB to 1 GiB (about 1% slower at 1 MiB).
@@ -609,7 +749,7 @@ pub mod throughput {
     ///
     /// **Speed**, on an Apple M4 Max (16 cores): below 512 KiB (an
     /// implementation heuristic, not a frozen contract) it hashes on the
-    /// calling thread, at [`hash`]'s speed; from 512 KiB it is eligible to
+    /// calling thread, at [`hash_blocks`]'s speed; from 512 KiB it is eligible to
     /// use available worker threads too: about 14 GB/s at 1 MiB, 21 GB/s
     /// at 4 MiB, and 26 to 29 GB/s from 16 MiB, 2 to 5 times
     /// [`hash`](crate::convenience::hash). Idle workers park between calls
@@ -630,8 +770,10 @@ pub mod throughput {
     /// and needs its single-threaded speed steady can keep that thread on the
     /// performance cores (`sched_setaffinity` on Linux).
     ///
-    /// The program calls [`initialize_multithreaded`](crate::initialize_multithreaded) first; a call before it
-    /// panics.
+    /// # Panics
+    ///
+    /// Panics if called before [`initialize_multithreaded`](crate::initialize_multithreaded)
+    /// or if `len` exceeds the number of bytes in `input`.
     // Inlined, so a constant mode folds to its constants (as
     // convenience::hash is: no mode stored for the call to read).
     #[inline]
@@ -640,15 +782,15 @@ pub mod throughput {
         // The short path first and inline, so a small input costs what
         // hash costs; everything the pool needs is behind the call after.
         if len < crate::lanes::MIN_SPLIT_LEN {
-            return hash(mode, input, len);
+            return hash_blocks(mode, input, len);
         }
-        let (kind, key, context) = crate::lanes::parts(mode);
-        crate::lanes::hash_in(kind, key, context, &Block::bytes(input)[..len])
+        let (kind, key, ctx_key, context) = crate::lanes::parts(mode);
+        crate::lanes::hash_in(kind, key, ctx_key, context, &Block::bytes(input)[..len])
     }
 
-    /// [`hash_each`], using other CPU cores where that is faster: the
-    /// same hashes, never slower. Collections of 512 KiB and more in all use
-    /// them, as [`hash_multithreaded`] does.
+    /// [`hash_each`], using other CPU cores for collections whose small items
+    /// total 512 KiB or more (and for individual items of 512 KiB or more, as
+    /// [`hash_multithreaded`] does), returning the same digests.
     /// Requires `out.len() == items.len()`.
     ///
     /// ```
@@ -667,12 +809,21 @@ pub mod throughput {
         let tree = TreeHasher::new(mode);
         let alone = |len: usize| len >= crate::lanes::MIN_SPLIT_LEN;
         // The items that hash alone are set aside in the collection's
-        // call and hashed after, each over the whole pool.
-        let small_bytes = items.iter().map(|i| i.1).filter(|&len| !alone(len)).fold(0usize, usize::saturating_add);
-        if small_bytes < crate::lanes::MIN_SPLIT_LEN {
+        // call and hashed after, each over the whole pool. Validate every
+        // item's slice bound upfront and compute the exact small-item byte
+        // total once in u128 so `lanes::hash_each` / `cut_items` never
+        // re-traverse the collection just to sum weights.
+        let small_bytes: u128 = items
+            .iter()
+            .map(|i| {
+                let n = Block::bytes(i.0)[..i.1].len();
+                if alone(n) { 0 } else { n as u128 }
+            })
+            .sum();
+        if small_bytes < crate::lanes::MIN_SPLIT_LEN as u128 {
             crate::lanes::hash_each_small(&tree, items, out);
         } else {
-            crate::lanes::hash_each(&tree, items, out);
+            crate::lanes::hash_each(&tree, items, small_bytes, out);
         }
         for (item, out) in items.iter().zip(out.iter_mut()) {
             if alone(item.1) {

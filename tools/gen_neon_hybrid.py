@@ -891,7 +891,7 @@ def block_len(dst, packed, tmp):
     ]
 
 
-def lean_kernel(name, sc, last):
+def lean_kernel(name, sc, last, rolled=None):
     """One scalar chunk with every per-block value in a register. The
     packed flags stay in x4 and the counter in x3 for the whole call; the
     block's flags (w2) and length (w0) are computed for the first block in
@@ -899,19 +899,25 @@ def lean_kernel(name, sc, last):
     the first G step of a block never waits on the frame.
 
     Two entries. The k-form takes a one-entry pointer table in x0 like
-    every other kernel. The c-form (`blake3_servil_hybrid_c1`) takes the input
-    pointer itself in x0 and, in x6, the address of the last block, which
-    may lie anywhere: a caller with a short final block hands over its
-    zero-padded copy and the kernel hashes the chunk in one call. Register
-    `last` holds that address across the loop."""
+    every other kernel. The c-form (`blake3_servil_hybrid_c1` rolled, or
+    `blake3_servil_hybrid_c1u` unrolled) takes the input pointer itself in x0
+    and, in x6, the address of the last block, which may lie anywhere: a
+    caller with a short final block hands over its zero-padded copy and the
+    kernel hashes the chunk in one call. Register `last` holds that address
+    across the loop."""
+    if rolled is None:
+        rolled = ROLLED_K1
     assert sc.preg and sc.preg not in ("x0", "x1", "x2", "x3", "x4", "x5", "x6")
     assert not sc.spill_d
     cname = name.replace("_k1", "_c1")
     GLOBALS.extend([cname, f"_{cname}"])
     # Rolled: one round in a loop, each word's offset from a table of the
     # schedule (x26 its row, x27 its end), so a call after a pause fetches
-    # a fraction of the code.
-    x_pairs, _ = callee_saved([sc], [], extra=[last] + (["x27"] if ROLLED_K1 else []))
+    # a fraction of the code. Unrolled (`c1u`): all seven rounds inline with
+    # a compact 80-byte frame for call-after-call throughput APIs.
+    x_pairs, _ = callee_saved([sc], [], extra=[last] + (["x27"] if rolled else []))
+    frame = FRAME if rolled else 8 * 2 * len(x_pairs) + 16
+    f_out = F_OUT if rolled else 8 * 2 * len(x_pairs)
     L = []
     e = L.append
     e(f"{name}:")
@@ -920,10 +926,10 @@ def lean_kernel(name, sc, last):
     e("add x6, x0, x6, lsl #6")
     e(f"_{cname}:")
     e(f"{cname}:")
-    e(f"sub sp, sp, #{FRAME}")
+    e(f"sub sp, sp, #{frame}")
     for lo, hi in x_pairs:
         e(f"stp x{lo}, x{hi}, [sp, #{F_X19 + 8 * (lo - 19)}]")
-    e(f"str x5, [sp, #{F_OUT}]")
+    e(f"str x5, [sp, #{f_out}]")
     # The running pointer starts at the last block when it is the only one.
     e("cmp x1, #1")
     e(f"csel {sc.preg}, x6, x0, eq")
@@ -931,11 +937,11 @@ def lean_kernel(name, sc, last):
     L += sc.prologue(ctr="x3")
     L += block_flags("w2", "w4", "w5", first=True)
     L += block_len("w0", "w4", "w5")
-    if ROLLED_K1:
+    if rolled:
         e(f"adr x27, {name}_schedule_end")
     e(f"{name}_loop:")
     L += sc.block_start("w2", "w0", ctr="x3")
-    if ROLLED_K1:
+    if rolled:
         e(f"adr x26, {name}_schedule")
         e(f"{name}_round:")
         for quads, base in ((COLS, 0), (DIAGS, 8)):
@@ -960,13 +966,13 @@ def lean_kernel(name, sc, last):
     L += block_flags("w2", "w4", "w5", first=False)
     L += block_len("w0", "w4", "w5")
     e(f"cbnz x1, {name}_loop")
-    e(f"ldr x2, [sp, #{F_OUT}]")
+    e(f"ldr x2, [sp, #{f_out}]")
     L += sc.store("x2")
     for lo, hi in x_pairs:
         e(f"ldp x{lo}, x{hi}, [sp, #{F_X19 + 8 * (lo - 19)}]")
-    e(f"add sp, sp, #{FRAME}")
+    e(f"add sp, sp, #{frame}")
     e("ret")
-    if ROLLED_K1:
+    if rolled:
         e(f"{name}_schedule:")
         for row in SCHEDULE:
             e(".byte " + ", ".join(str(4 * w) for w in row))
@@ -1451,11 +1457,11 @@ def build():
         "k8": kernel("blake3_servil_hybrid_k8", [], [quad(0, (2, 3, 4, 5)), pair(1, (6, 7))], seq_scalars=seq2(0, 1)),
         "k9": kernel("blake3_servil_hybrid_k9", sc1(0), [quad(0, (1, 2, 3, 4)), quad(1, (5, 6, 7, 8))]),
         "k10": kernel("blake3_servil_hybrid_k10", [], [nquad(0, (2, 3, 4, 5)), quad(1, (6, 7, 8, 9))], seq_scalars=seq2(0, 1)),
-        # q<n>: n whole chunks and, in the last slot, a partial chunk on the
-        # scalar side, which finishes early; the others run on alone.
-        # q1: one whole chunk on a NEON pair (its second lane, slot 2, a
-        # duplicate whose value is dropped) and the partial chunk in slot 1.
-        "q1": kernel("blake3_servil_hybrid_q1", sc1(1), [lone_pair((0, 2))], partial=True),
+        # q<n> (n = 2..=9): n whole chunks and, in the last slot, a partial
+        # chunk on the scalar side, which finishes early; the others run on
+        # alone. One whole chunk plus a partial one (`n = 1`) uses `k2` on
+        # their paired prefix blocks followed by `c1` tails (faster on both
+        # Apple Silicon and AmpereOne, with no duplicate lane).
         "q2": kernel("blake3_servil_hybrid_q2", sc1(2), [lone_pair((0, 1))], partial=True),
         "q3": kernel("blake3_servil_hybrid_q3", sc2(0, 3), [lone_pair((1, 2))], partial=True),
         "q4": kernel("blake3_servil_hybrid_q4", sc1(4), [pair(0, (0, 1)), pair(1, (2, 3))], partial=True),
@@ -1483,6 +1489,11 @@ def build():
         "x1": kernel("blake3_servil_hybrid_x1", sc1(0), [], xof=True),
         "x4": kernel("blake3_servil_hybrid_x4", [], [quad(0, (0, 1, 2, 3))], xof=True),
         "x8": kernel("blake3_servil_hybrid_x8", [], [quad(0, (0, 1, 2, 3)), quad(1, (4, 5, 6, 7))], xof=True),
+        # k1u / c1u: unrolled seven-round scalar kernel placed at the end so
+        # every existing kernel keeps its exact alignment. Used by the hot
+        # call-after-call `throughput::` paths (while `convenience::` keeps
+        # compact rolled `c1` for cold I-cache calls).
+        "k1u": lean_kernel("blake3_servil_hybrid_k1u", sc1(0)[0], "x25", rolled=False),
     }
 
 

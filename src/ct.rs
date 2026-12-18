@@ -11,6 +11,10 @@
 /// Constant-time equality over two 32-byte digests.
 #[inline]
 pub(crate) fn eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    #[cfg(any(miri, target_arch = "arm", target_arch = "riscv64"))]
+    {
+        eq_32_portable(a, b)
+    }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         let out: u8;
@@ -80,11 +84,6 @@ pub(crate) fn eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
         }
         out != 0
     }
-
-    #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    {
-        eq_32_portable(a, b)
-    }
 }
 
 /// Constant-time equality when `b.len() == 32`; returns `false` immediately
@@ -97,16 +96,14 @@ pub(crate) fn eq_slice_32(a: &[u8; 32], b: &[u8]) -> bool {
     eq_32(a, b)
 }
 
-#[cfg(any(test, miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(any(test, miri, target_arch = "arm", target_arch = "riscv64"))]
 #[inline]
 fn eq_32_portable(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u64;
-    let mut i = 0;
-    while i < 32 {
-        let aw = u64::from_le_bytes([a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5], a[i + 6], a[i + 7]]);
-        let bw = u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]);
+    for (ac, bc) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0.iter()) {
+        let aw = u64::from_le_bytes(*ac);
+        let bw = u64::from_le_bytes(*bc);
         diff |= core::hint::black_box(aw ^ bw);
-        i += 8;
     }
     core::hint::black_box(diff) == 0
 }
