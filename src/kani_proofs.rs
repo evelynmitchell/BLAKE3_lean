@@ -103,22 +103,46 @@ unsafe fn hash_many(width: usize, inputs: *const *const u8, n: usize, blocks: us
 }
 
 unsafe extern "C" fn hash_many_sse41(
-    inputs: *const *const u8, n: usize, blocks: usize, _key: *const u32, _counter: u64, increment: bool, _flags: u8, _start: u8,
-    _end: u8, out: *mut u8,
+    inputs: *const *const u8,
+    n: usize,
+    blocks: usize,
+    _key: *const u32,
+    _counter: u64,
+    increment: bool,
+    _flags: u8,
+    _start: u8,
+    _end: u8,
+    out: *mut u8,
 ) {
     unsafe { hash_many(4, inputs, n, blocks, increment, out) }
 }
 
 unsafe extern "C" fn hash_many_avx2(
-    inputs: *const *const u8, n: usize, blocks: usize, _key: *const u32, _counter: u64, increment: bool, _flags: u8, _start: u8,
-    _end: u8, out: *mut u8,
+    inputs: *const *const u8,
+    n: usize,
+    blocks: usize,
+    _key: *const u32,
+    _counter: u64,
+    increment: bool,
+    _flags: u8,
+    _start: u8,
+    _end: u8,
+    out: *mut u8,
 ) {
     unsafe { hash_many(8, inputs, n, blocks, increment, out) }
 }
 
 unsafe extern "C" fn hash_many_avx512(
-    inputs: *const *const u8, n: usize, blocks: usize, _key: *const u32, _counter: u64, increment: bool, _flags: u8, _start: u8,
-    _end: u8, out: *mut u8,
+    inputs: *const *const u8,
+    n: usize,
+    blocks: usize,
+    _key: *const u32,
+    _counter: u64,
+    increment: bool,
+    _flags: u8,
+    _start: u8,
+    _end: u8,
+    out: *mut u8,
 ) {
     unsafe { hash_many(16, inputs, n, blocks, increment, out) }
 }
@@ -270,14 +294,17 @@ fn any_platform() -> Platform {
 
 x86_harness! {
     /// One compression in place and its 64-byte output, on each platform,
-    /// with any length, counter and flags.
+    /// with any length a block has (the methods' own precondition, which
+    /// upstream asserts since the merge), any counter and flags.
     fn compress() {
         let platform = any_platform();
         on_cpu(platform, None);
         let mut cv = *IV;
         let block = [0u8; BLOCK_LEN];
-        platform.compress_in_place(&mut cv, &block, kani::any(), kani::any(), kani::any());
-        let _ = platform.compress_xof(&cv, &block, kani::any(), kani::any(), kani::any());
+        let (len, xof_len): (u8, u8) = kani::any();
+        kani::assume(usize::from(len) <= BLOCK_LEN && usize::from(xof_len) <= BLOCK_LEN);
+        platform.compress_in_place(&mut cv, &block, len, kani::any(), kani::any());
+        let _ = platform.compress_xof(&cv, &block, xof_len, kani::any(), kani::any());
     }
 }
 
@@ -1007,7 +1034,6 @@ avx512_chunks_harnesses! {
     avx512_chunks_31_16: 31, 16;
     avx512_chunks_32_0: 32, 0;
 }
-
 
 /// `PlatformKernels::parents` at `children` children (2 to 2 degree, the
 /// walk's calls), into exactly the room the trait asks for: every kernel

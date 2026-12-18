@@ -38,7 +38,7 @@ class Contracts(unittest.TestCase):
 
     def test_one_group_loop_left_unchecked_fails(self):
         self.edit("src/ffi_packed.rs", "crate::proved_groups(groups)", "groups as u64")
-        self.assertTrue(any("3 of 4" in line for line in contracts.problems(contracts.CLAUSES, self.root)))
+        self.assertTrue(any("4 of 5" in line for line in contracts.problems(contracts.CLAUSES, self.root)))
 
     def test_a_proof_clause_reworded_fails(self):
         self.edit("tools/verify/prove_output_aarch64.py", "MAX_NEON_GROUPS = 16", "MAX_NEON_GROUPS = 8")

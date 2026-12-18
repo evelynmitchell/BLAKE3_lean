@@ -217,11 +217,11 @@
 #![cfg_attr(kani, recursion_limit = "512")]
 
 #[cfg(test)]
-mod lifecycle_counts;
-#[cfg(test)]
 mod contract_tests;
 #[cfg(kani)]
 mod kani_proofs;
+#[cfg(test)]
+mod lifecycle_counts;
 #[cfg(test)]
 mod test;
 #[cfg(test)]

@@ -263,7 +263,9 @@ pub unsafe fn hash_block_run(run: &[u8], key: &CVWords, flags: u8, out: &mut [u8
         let lanes = if declined {
             0
         } else {
-            unsafe { ffi::blake3_servil_sme2_hash16_parents_512(run.as_ptr(), key.as_ptr(), 0, flags as u32, out.as_mut_ptr(), crate::proved_groups(full_groups)) }
+            unsafe {
+                ffi::blake3_servil_sme2_hash16_parents_512(run.as_ptr(), key.as_ptr(), 0, flags as u32, out.as_mut_ptr(), crate::proved_groups(full_groups))
+            }
         };
         if svl_ok(lanes) {
             crate::ran_kernel(ffi::blake3_servil_sme2_hash16_parents_512 as *const ());
@@ -1153,7 +1155,14 @@ pub unsafe fn xof_many(cv: &CVWords, block: &[u8; crate::BLOCK_LEN], block_len: 
     // Sound: `out` holds `groups` groups of sixteen blocks, and the caller
     // found SME2.
     let lanes = unsafe {
-        ffi::blake3_servil_sme2_xof16_512(cv.as_ptr(), block.as_ptr(), counter, flags as u64 | (block_len as u64) << 8, out.as_mut_ptr(), crate::proved_groups(groups))
+        ffi::blake3_servil_sme2_xof16_512(
+            cv.as_ptr(),
+            block.as_ptr(),
+            counter,
+            flags as u64 | (block_len as u64) << 8,
+            out.as_mut_ptr(),
+            crate::proved_groups(groups),
+        )
     };
     if svl_ok(lanes) {
         crate::ran_kernel(ffi::blake3_servil_sme2_xof16_512 as *const ());
