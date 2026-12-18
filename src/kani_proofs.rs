@@ -171,6 +171,13 @@ unsafe extern "C" fn xof_many_avx2(cv: *const u32, block: *const u8, _len_flags:
     }
 }
 
+/// `xof_many_zero_on` (an empty block of zeros, from 8 blocks of output):
+/// no harness covers it yet, so none may reach it. Stubbed, CBMC does not
+/// build its body for harnesses that rule it out (`some_block_len`).
+fn no_zero_output(_cv: &crate::CVWords, _counter: u64, _flags: u8, _out: &mut [u8], _platform: Platform) -> usize {
+    panic!("the zero-block output path: no harness covers it")
+}
+
 /// The chunk root (prove_x86.py `chunk_root`): `whole` 0 to 15 blocks
 /// before the last, no CHUNK_START in the flags (`flags & 0xFE`).
 unsafe extern "C" fn chunk_root(input: *const u8, _key: *const u32, last: *const u8, packed: u64, out: *mut u8) {
@@ -199,6 +206,7 @@ macro_rules! x86_harness {
         #[kani::stub(crate::sse41::ffi::blake3_servil_hash_many_sse41, hash_many_sse41)]
         #[kani::stub(crate::avx2::ffi::blake3_servil_hash_many_avx2, hash_many_avx2)]
         #[kani::stub(crate::avx2::ffi::blake3_servil_xof_many_avx2, xof_many_avx2)]
+        #[kani::stub(crate::ffi_packed::xof_many_zero_on, no_zero_output)]
         #[kani::stub(crate::avx512::ffi::blake3_servil_compress_in_place_avx512, compress_in_place)]
         #[kani::stub(crate::avx512::ffi::blake3_servil_compress_xof_avx512, compress_xof)]
         #[kani::stub(crate::avx512::ffi::blake3_servil_hash_many_avx512, hash_many_avx512)]
@@ -364,7 +372,18 @@ fn extended<const MAX: usize>(platform: Platform) {
     // so at most 2^58, and the output asserted to fit before 2^64 bytes.
     let counter: u64 = kani::any();
     kani::assume(counter <= u64::MAX / BLOCK_LEN as u64);
-    platform.xof_many(IV, &[0u8; BLOCK_LEN], kani::any(), counter, kani::any(), out[..blocks].as_flattened_mut());
+    platform.xof_many(IV, &[0u8; BLOCK_LEN], some_block_len(), counter, kani::any(), out[..blocks].as_flattened_mut());
+}
+
+/// A root block's length for the output harnesses: 1 to 64. From 8 blocks
+/// of output, an empty block of zeros takes `xof_many_zero_on` and its
+/// packed kernels (upstream's, since the merge), which no harness covers
+/// yet: these harnesses leave that path out, and `no_zero_output` fails
+/// any that reaches it.
+fn some_block_len() -> u8 {
+    let block_len: u8 = kani::any();
+    kani::assume(block_len >= 1 && usize::from(block_len) <= BLOCK_LEN);
+    block_len
 }
 
 // SSE4.1 compresses one block at a time: three blocks are every shape.
@@ -379,7 +398,7 @@ fn extended_exactly(platform: Platform, blocks: usize) {
     let mut out = [[0u8; BLOCK_LEN]; 33];
     let counter: u64 = kani::any();
     kani::assume(counter <= u64::MAX / BLOCK_LEN as u64);
-    platform.xof_many(IV, &[0u8; BLOCK_LEN], kani::any(), counter, kani::any(), out[..blocks].as_flattened_mut());
+    platform.xof_many(IV, &[0u8; BLOCK_LEN], some_block_len(), counter, kani::any(), out[..blocks].as_flattened_mut());
 }
 
 // AVX-512's wrapper branches on the count only by its kernel's 32 blocks
@@ -1312,8 +1331,7 @@ fn buf() -> [u8; READ_MAX] {
 
 fn any_reader(platform: Platform, cpu: Option<u8>, counter: u64) -> crate::OutputReader {
     on_cpu(platform, cpu);
-    let block_len: u8 = kani::any();
-    kani::assume(usize::from(block_len) <= BLOCK_LEN);
+    let block_len = some_block_len();
     let output = crate::Output { block: kani::any(), input_chaining_value: *IV, block_len, counter, flags: kani::any(), platform };
     crate::OutputReader::new(output)
 }
