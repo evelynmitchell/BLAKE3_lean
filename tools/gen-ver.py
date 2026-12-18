@@ -1,11 +1,14 @@
 """The crate's version: a release's, the code after it, and the check.
 
-    python3 tools/gen-ver.py X.Y.Z    # a release, from a clean tree
-    python3 tools/gen-ver.py --dev    # the code after a release: X.Y.Z+dev
-    python3 tools/gen-ver.py --check  # the version names this commit truly
+    python3 tools/gen-ver.py X.Y.Z                  # a release, from a clean tree (digest-bound +blake3- tag)
+    python3 tools/gen-ver.py X.Y.Z --allow-sha1-tag # legacy fallback only where git-bolt is unavailable
+    python3 tools/gen-ver.py --dev                  # the code after a release: X.Y.Z+dev
+    python3 tools/gen-ver.py --check                # the version names this commit truly
 
 One commit, on top of whatever HEAD is, setting the crate's version to
-X.Y.Z+<HEAD's hash>, and the tag vX.Y.Z+<hash> on it. A stamp is whole or
+X.Y.Z+<HEAD's hash>, and the git-bolt digest-bound annotated tag
+vX.Y.Z+blake3-<64-hex> on it (falling back to vX.Y.Z+<hash> only when
+--allow-sha1-tag is passed explicitly). A stamp is whole or
 not at all: where it stops, its own files go back as they were and its
 commit is taken back, and no other file or commit is touched. (Run it in a
 checkout nothing else writes to for those seconds; a process killed
@@ -20,11 +23,10 @@ Every copy of the version carries it in full, hash included, whether or
 not today's tools check it, since future tools may (Zooko, October 20):
 both libraries (crates.io, their docs) and their build version's crate
 (version/, its exact dependency), the tag, and, where the repository has
-them, the CHANGELOG's title, b3sum's own version (`b3sum --version`) and
-its exact requirement on the crate (`=X.Y.Z+<hash>`: Cargo reads it up to
-the `+` today, and warns), the C library's crate (`b3_version()`), header
-(`B3_VERSION`); cargo-c generates the pkg-config version from the crate.
-The soname alone takes X.Y: its format holds digits and dots.
+them, the CHANGELOG's title, the C library's crate (`b3_version()`), header
+(`B3_VERSION`), and `tools/release/Cargo.lock`; cargo-c generates the
+pkg-config version from the crate. The soname alone takes X.Y: its format
+holds digits and dots.
 
 A release's version names its code, so the commits after it must not keep
 it: the first change after a release, on any branch, sets X.Y.Z+dev
@@ -104,18 +106,15 @@ def current():
     return m.group(1), m.group(2)
 
 
-# Dependency order for the published crates; the C package ships as libraries.
+# Dependency order for the published crates.
 PACKAGES = {
     "blake3-servil-version": "version/Cargo.toml",
     "blake3-servil-core": "Cargo.toml",
     "blake3-servil": "threads/Cargo.toml",
-    "b3sums": "b3sum/Cargo.toml",
-    "blake3-servil-c": "capi/Cargo.toml",
 }
 PINS = {
     "Cargo.toml": "blake3-servil-version",
     "threads/Cargo.toml": "blake3-servil-core",
-    "b3sum/Cargo.toml": "blake3",
 }
 
 
@@ -146,36 +145,17 @@ def check_copies(full):
     # or to an older release's would go out over the new release's notes.
     if not full.endswith("+dev") and not title.startswith((f"# blake3-servil {full} ", f"# blake3-servil {full},", f"# blake3-servil {full}\t")) and title != f"# blake3-servil {full}":
         sys.exit(f"CHANGELOG.md: its title names the release {full} on its version commit (found {title!r})")
-    with open("capi/b3.h", newline="") as f:
-        header_lines = f.read().split("\n")
-    if f'#define B3_VERSION "{full}"' not in header_lines:
-        sys.exit(f"capi/b3.h: B3_VERSION must be {full}")
-    lock = tomllib.loads(Path("b3sum/Cargo.lock").read_text())
     release = tomllib.loads(Path(RELEASE_LOCK).read_text())
-    for name in PACKAGES.keys() - {"blake3-servil-c"}:
-        versions = [p["version"] for p in lock["package"] if p["name"] == name]
-        if versions != [full]:
-            sys.exit(f"b3sum/Cargo.lock: expected one {name} at {full}, found {versions}")
     for name in PACKAGES:
         versions = [p["version"] for p in release["package"] if p["name"] == name]
         if versions != [full]:
             sys.exit(f"{RELEASE_LOCK}: expected one {name} at {full}, found {versions}")
-    # The crates are packaged with the release lock (tools/crates-release.sh)
-    # and b3sum is built and tested with its own: one set of dependencies,
-    # so every package of b3sum's lock is in the release lock as it is there.
-    pinned = {(p["name"], p["version"]): p.get("checksum") for p in release["package"]}
-    for p in lock["package"]:
-        key = (p["name"], p["version"])
-        if key not in pinned or pinned[key] != p.get("checksum"):
-            sys.exit(f"{RELEASE_LOCK}: b3sum/Cargo.lock has {p['name']} {p['version']}, and the release lock has "
-                     f"{sorted(v for n, v in pinned if n == p['name']) or 'none'}: the crates would ship another dependency than b3sum is "
-                     f"tested with (CONTRIBUTING.md, \"The release lock\")")
 
 
 def stamp_files(notes=True):
     """The files a stamp writes, and no others: what it commits, and what
     it puts back where it stops."""
-    return [*PACKAGES.values(), *(["CHANGELOG.md"] if notes else []), "b3sum/Cargo.lock", RELEASE_LOCK, "capi/b3.h"]
+    return [*PACKAGES.values(), *(["CHANGELOG.md"] if notes else []), RELEASE_LOCK]
 
 
 def put_back(files, snapshot=None):
@@ -202,8 +182,8 @@ def check_index_unlocked():
 
 def stamped(full, message, notes=True):
     """The version written into the stamp's files and committed, whole or
-    not at all: where it stops after it has written (Cargo's update of
-    b3sum's lock fails, a copy does not agree, the commit is refused),
+    not at all: where it stops after it has written (the release lock
+    update fails, a copy does not agree, the commit is refused),
     its files go back as they were, and only they. Returns `(parent, commit, snapshot)`."""
     check_index_unlocked()
     files = stamp_files(notes)
@@ -240,9 +220,16 @@ def taken_back(stamp, parent, snapshot=None, notes=True):
 
 
 def drop_tag_if_at(tag, stamp):
-    """Atomically remove `tag` only if it points to `stamp` (cleaning up a
-    tag created right before an interrupt or error, #465)."""
-    subprocess.run(["git", "update-ref", "-d", f"refs/tags/{tag}", stamp], capture_output=True, text=True)
+    """Atomically remove `tag` (lightweight or annotated) only if its peeled
+    commit is `stamp` (cleaning up a tag created right before an interrupt or
+    error, #465)."""
+    ref = f"refs/tags/{tag}"
+    peeled = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], capture_output=True, text=True)
+    if peeled.returncode != 0 or peeled.stdout.strip() != stamp:
+        return
+    raw = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref], capture_output=True, text=True)
+    if raw.returncode == 0 and raw.stdout.strip():
+        subprocess.run(["git", "update-ref", "-d", ref, raw.stdout.strip()], capture_output=True, text=True)
 
 
 def set_version(full, notes=True):
@@ -258,8 +245,7 @@ def set_version(full, notes=True):
     lines += [(path, rf'^({dependency} = \{{ version = ")[^"]*', rf"\g<1>={full}") for path, dependency in PINS.items()]
     if notes:
         lines.append(("CHANGELOG.md", r"\A" + TITLED + r"(?=[ \t,\n]|\Z)", f"# blake3-servil {full}"))
-    lines.append(("capi/b3.h", r'^#define B3_VERSION ".*"$', f'#define B3_VERSION "{full}"'))
-    # The release lock names all five versioned packages as its
+    # The release lock names all three versioned packages as its
     # workspace's members: no workspace of theirs is in the repository for
     # Cargo to update it by.
     lines += [(RELEASE_LOCK, rf'^(name = "{re.escape(name)}"\nversion = ")[^"]*', rf"\g<1>{full}") for name in PACKAGES]
@@ -273,9 +259,6 @@ def set_version(full, notes=True):
                 sys.exit(f"{path}: no line matches {pattern}; nothing is written")
     for path, pattern, replacement in lines:
         edit(path, pattern, replacement)
-    # The CLI's tracked lock contains all four published packages.
-    subprocess.run(["cargo", "update", "-q", *[a for name in PACKAGES if name != "blake3-servil-c" for a in ("-p", name)]],
-                   cwd="b3sum", check=True)
     check_copies(full)
 
 
@@ -299,9 +282,16 @@ if sys.argv[1:] == ["--dev"]:
     stamped(full, f"Version {full}: the code after {release}", notes=False)
     print(full)
     sys.exit(0)
-if len(sys.argv) != 2 or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", sys.argv[1]):
-    sys.exit("usage: python3 tools/gen-ver.py X.Y.Z | --dev | --check")
-version = sys.argv[1]
+allow_sha1_tag = False
+args = sys.argv[1:]
+if len(args) == 2 and args[1] == "--allow-sha1-tag":
+    allow_sha1_tag = True
+    args = [args[0]]
+if len(args) != 1 or not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", args[0]):
+    sys.exit("usage: python3 tools/gen-ver.py X.Y.Z [--allow-sha1-tag] | --dev | --check")
+version = args[0]
+if any(int(part) > (1 << 64) - 1 for part in version.split(".")):
+    sys.exit(f"{version}: each SemVer numeric component must fit in u64 (0..={(1 << 64) - 1})")
 if git("status", "--porcelain"):
     sys.exit("the tree must be clean")
 number = lambda v: tuple(map(int, v.split("+")[0].split(".")))
@@ -328,19 +318,27 @@ parent, stamp, snapshot = stamped(full, f"Version {full}")
 # The release check's own reading of a version commit, before the tag
 # names this one: its parent with the version written in, and nothing
 # else. A stamp can write more than that where a tool it runs rewrites a
-# whole file (Cargo's update of b3sum's lock drops a comment there), and
-# the release check then refused a tag that already stood. The tag names
-# the commit that was read, whatever the branch's last commit is by then.
+# whole file (such as Cargo updating a lockfile), and
+# the release check then refused a tag that already stood. By SSF policy,
+# release tags always carry the commit's canonical git-bolt BLAKE3 hash
+# (vX.Y.Z+blake3-<64-hex>) unless --allow-sha1-tag is explicitly passed.
+tag = None
 try:
-    release_artifacts.Release(f"v{full}", repo=os.getcwd(), commit=stamp)
-    git("tag", f"v{full}", stamp)
+    if allow_sha1_tag:
+        tag = f"v{full}"
+    else:
+        bolt_id = release_artifacts.bolt_commit_id(os.getcwd(), stamp)
+        tag = f"v{version}+blake3-{bolt_id}"
+    release_artifacts.Release(tag, repo=os.getcwd(), commit=stamp)
+    git("tag", "-a", tag, stamp, "-m", f"Release {full}")
 except BaseException as refused:
     reason = refused.stderr.strip() if isinstance(refused, subprocess.CalledProcessError) else refused
-    drop_tag_if_at(f"v{full}", stamp)
+    if tag is not None:
+        drop_tag_if_at(tag, stamp)
     if taken_back(stamp, parent, snapshot):
         sys.exit(f"the stamp is undone: no tag is made, and its files are as they were. {reason}")
     sys.exit(f"no tag is made, and the stamp's commit {stamp} is left where it is: the branch has moved on since. {reason}")
-print(f"v{full}")
+print(tag)
 # The dependency line for the release notes: the release commit by its full
 # hash, which Cargo fetches exactly, and the full version.
 for crate in ("blake3-servil-core", "blake3-servil"):

@@ -1,11 +1,13 @@
 //! Multithreaded hashing over every CPU, with concurrent callers served
-//! round-robin.
+//! across shared sources (lowest-source-first with periodic fair turns).
 //!
 //! This module is crate-internal. The public entry points are
-//! [`crate::hash_multithreaded`], [`crate::hash_with`], and their batch
-//! forms, whose contracts speak of
-//! threads alone; pieces and the pool are how those contracts
-//! are met, and this file is where they are explained.
+//! [`crate::throughput::hash_multithreaded`],
+//! [`crate::throughput::hash_many_multithreaded`],
+//! [`crate::throughput::hash_each_multithreaded`], and
+//! [`crate::throughput::Pipeline`], whose contracts speak of threads alone;
+//! pieces and the pool are how those contracts are met, and this file is
+//! where they are explained.
 //!
 //! # Pieces
 //!
@@ -99,11 +101,11 @@
 //!   more units add heat, not throughput (4 MiB 2% less time and 7% less
 //!   energy at best).
 
+use crate::Sme2Turn;
 use crate::throughput::{Cv as ChainingValue, LastCv, Prepared, TreeHasher, level_of};
 use crate::{CHUNK_LEN, Hash};
 #[cfg(test)]
 use crate::{Hasher, KEY_LEN};
-use crate::{Platform, Sme2Turn};
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -213,6 +215,7 @@ pub(crate) const SPIN_BEFORE_SLEEP: std::time::Duration = std::time::Duration::f
 /// `threads` is positive. Pieces therefore shrink toward the end of the input, and the slowest
 /// thread's last piece is a small one.
 fn next_piece_len(remaining: usize, threads: usize) -> usize {
+    // Debug-only: `remaining / threads` already panics on `threads == 0` in release.
     debug_assert!(threads > 0, "a cut needs at least one thread");
     let want = (remaining / threads).clamp(MIN_PIECE_LEN, MAX_PIECE_LEN);
     1 << (usize::BITS - 1 - want.leading_zeros())
@@ -234,22 +237,22 @@ pub(crate) enum Kind {
 /// short path, inlined beside, read it back from there even where it is a
 /// constant (a store, a load and two compares on every short call).
 #[inline(always)]
-pub(crate) fn parts<'a>(mode: crate::Mode<'a>) -> (Kind, Option<&'a [u8; crate::KEY_LEN]>, &'a str) {
+pub(crate) fn parts<'a>(mode: crate::Mode<'a>) -> (Kind, Option<&'a [u8; crate::KEY_LEN]>, Option<&'a crate::ContextKey>, &'a str) {
     match mode {
-        crate::Mode::Plain => (Kind::Plain, None, ""),
-        crate::Mode::Keyed(key) => (Kind::Keyed, Some(key), ""),
-        crate::Mode::DeriveKey(context) => (Kind::DeriveKey, None, context),
-        crate::Mode::DeriveKeyWith(key) => (Kind::DeriveKeyWith, Some(key), ""),
+        crate::Mode::Plain => (Kind::Plain, None, None, ""),
+        crate::Mode::Keyed(key) => (Kind::Keyed, Some(key), None, ""),
+        crate::Mode::DeriveKey(context) => (Kind::DeriveKey, None, None, context),
+        crate::Mode::DeriveKeyWith(key) => (Kind::DeriveKeyWith, None, Some(key), ""),
     }
 }
 
 /// The mode [`parts`] took apart.
-fn whole<'a>(kind: Kind, key: Option<&'a [u8; crate::KEY_LEN]>, context: &'a str) -> crate::Mode<'a> {
+fn whole<'a>(kind: Kind, key: Option<&'a [u8; crate::KEY_LEN]>, ctx_key: Option<&'a crate::ContextKey>, context: &'a str) -> crate::Mode<'a> {
     match kind {
         Kind::Plain => crate::Mode::Plain,
         Kind::Keyed => crate::Mode::Keyed(key.expect("a keyed mode's key")),
         Kind::DeriveKey => crate::Mode::DeriveKey(context),
-        Kind::DeriveKeyWith => crate::Mode::DeriveKeyWith(key.expect("a context key")),
+        Kind::DeriveKeyWith => crate::Mode::DeriveKeyWith(ctx_key.expect("a context key")),
     }
 }
 
@@ -259,8 +262,8 @@ fn whole<'a>(kind: Kind, key: Option<&'a [u8; crate::KEY_LEN]>, context: &'a str
 /// `TreeHasher::new` inlined there, hash_multithreaded of 256 B read 6.3%
 /// slower on a Ryzen 9700X).
 #[inline(never)]
-pub(crate) fn hash_in(kind: Kind, key: Option<&[u8; crate::KEY_LEN]>, context: &str, input: &[u8]) -> Hash {
-    hash_over_pool(&TreeHasher::new(whole(kind, key, context)), input)
+pub(crate) fn hash_in(kind: Kind, key: Option<&[u8; crate::KEY_LEN]>, ctx_key: Option<&crate::ContextKey>, context: &str, input: &[u8]) -> Hash {
+    hash_over_pool(&TreeHasher::new(whole(kind, key, ctx_key, context)), input)
 }
 
 /// [`hash_many_over_pool`] in the mode of these [`parts`], out of line as
@@ -269,17 +272,19 @@ pub(crate) fn hash_in(kind: Kind, key: Option<&[u8; crate::KEY_LEN]>, context: &
 pub(crate) fn hash_many_in(
     kind: Kind,
     key: Option<&[u8; crate::KEY_LEN]>,
+    ctx_key: Option<&crate::ContextKey>,
     context: &str,
     batch: crate::throughput::Part,
     outputs: &mut [[u8; crate::OUT_LEN]],
 ) {
-    hash_many_over_pool(&TreeHasher::new(whole(kind, key, context)), batch, outputs)
+    hash_many_over_pool(&TreeHasher::new(whole(kind, key, ctx_key, context)), batch, outputs)
 }
 
 /// The hash of `input`, of MIN_SPLIT_LEN bytes or more, in `tree`'s mode,
 /// over the machine's threads (a shorter input is the caller's, on its
 /// own thread: the public calls' short path).
 pub(crate) fn hash_over_pool(tree: &TreeHasher, input: &[u8]) -> Hash {
+    // Debug-only: `hash_multithreaded` routes shorter inputs directly to `tree.hash`.
     debug_assert!(input.len() >= MIN_SPLIT_LEN);
     let Some((pool, _caller)) = spare_pool() else {
         return tree.hash(input);
@@ -296,7 +301,11 @@ pub(crate) fn hash_over_pool(tree: &TreeHasher, input: &[u8]) -> Hash {
 /// available; the same budget cuts the pieces and asks for the wakes.
 /// Other kernels and work kinds keep their policy (experiment, #125).
 fn tree_threads(len: usize, available: usize, degree: usize) -> usize {
-    if cfg!(all(target_arch = "x86_64", target_os = "linux")) && degree >= 16 { len.div_ceil(MAX_PIECE_LEN).max(2).min(available) } else { available }
+    if cfg!(all(target_arch = "x86_64", any(target_os = "linux", target_os = "windows"))) && degree >= 16 {
+        len.div_ceil(MAX_PIECE_LEN).max(2).min(available)
+    } else {
+        available
+    }
 }
 
 fn spare_pool() -> Option<(&'static Pool, Caller<'static>)> {
@@ -353,23 +362,21 @@ pub(crate) fn prepare_thread() {
         s.cvs.reserve(PREPARED_PIECES);
     });
     let _ = sources::try_job_source();
-    crate::prepare_collection_thread();
-    #[cfg(blake3_sme2)]
-    if matches!(Platform::detect(), Platform::SME2 { .. }) {
-        blake3_servil_core::thread_support::prepare_sme2_scratch();
+    #[cfg(target_arch = "aarch64")]
+    if crate::has_sme2() {
+        blake3_servil_core::__private::prepare_sme2_scratch();
     }
 }
 
 /// `cut` fills this thread's scratch with a job's pieces; `job` runs with
-/// what `cut` returned, the pieces, and as many chaining values, unset.
-fn with_scratch<C, T>(cut: impl FnOnce(&mut Vec<Piece>) -> C, job: impl FnOnce(C, &[Piece], &mut [ChainingValue]) -> T) -> T {
+/// what `cut` returned, the pieces, and this thread's reusable chaining-value
+/// vector (left untouched for non-tree jobs that do not need CVs).
+fn with_scratch<C, T>(cut: impl FnOnce(&mut Vec<Piece>) -> C, job: impl FnOnce(C, &[Piece], &mut Vec<ChainingValue>) -> T) -> T {
     SCRATCH.with(|s| {
         let mut s = s.try_borrow_mut().expect("one pool call at a time on a thread");
         let Scratch { pieces, cvs } = &mut *s;
         pieces.clear();
         let c = cut(pieces);
-        cvs.clear();
-        cvs.resize(pieces.len(), ChainingValue::unset());
         job(c, pieces, cvs)
     })
 }
@@ -381,16 +388,19 @@ fn with_scratch<C, T>(cut: impl FnOnce(&mut Vec<Piece>) -> C, job: impl FnOnce(C
 /// `merge` gets `tree` kept to a core's own kernels too, as the pieces
 /// ran: the merges are the pool's work like them.
 fn tree_cvs<T>(pool: &Pool, input: &[u8], tree: &TreeHasher, counter: u64, merge: impl FnOnce(&[Piece], &mut [ChainingValue], LastCv, &TreeHasher) -> T) -> T {
-    let turn = Sme2Turn::take(Platform::detect(), true);
+    let turn = Sme2Turn::acquire();
     let plan = pool.plan(places::Kind::Tree, input.len());
-    let threads = tree_threads(input.len(), plan.threads, turn.platform().simd_degree());
+    let threads = tree_threads(input.len(), plan.threads, turn.simd_degree());
     let prefix = prefix_for(&turn, input.len(), threads);
     with_scratch(
         |pieces| cut_with_prefix(pieces, input.len(), threads, prefix),
         |own, pieces, cvs| {
+            cvs.clear();
+            cvs.resize(pieces.len(), ChainingValue::unset());
             let own_core = tree.clone().on_this_core();
             let mut last = None;
-            let work = Work::Tree { input, pieces, cvs: cvs.as_mut_ptr(), last: &mut last, tree: own_core.clone(), counter, own_platform: turn.platform() };
+            let work =
+                Work::Tree { input, pieces, cvs: cvs.as_mut_ptr(), last: &mut last, tree: own_core.clone(), own_tree: tree.clone(), own_turn: &turn, counter };
             pool.run_job(work, pieces.len(), own, threads, plan.near());
             plan.done();
             drop(turn);
@@ -404,7 +414,10 @@ fn tree_cvs<T>(pool: &Pool, input: &[u8], tree: &TreeHasher, counter: u64, merge
 /// MIN_SPLIT_LEN), over the machine's threads. The Hasher checks the
 /// returned places before its stack takes the values.
 pub(crate) fn subtree_halves(tree: &TreeHasher, level: u32, index: u64, input: &[u8]) -> [ChainingValue; 2] {
-    let Some((pool, _caller)) = spare_pool() else { return tree.clone().on_this_core().subtree_halves(level, index, input) };
+    let Some((pool, _caller)) = spare_pool() else {
+        let own = tree.clone().on_this_core();
+        return blake3_servil_core::__private::tree_subtree_halves(&own, level, index, input);
+    };
     tree_cvs(pool, input, tree, index << level, |pieces, cvs, last, own| {
         let (left, right) = merge_to_children(pieces, cvs, last, own);
         // This job ends at the end of a whole subtree. The last value
@@ -415,50 +428,65 @@ pub(crate) fn subtree_halves(tree: &TreeHasher, level: u32, index: u64, input: &
     })
 }
 
-/// The hashes of `batch`'s messages, two or more in MIN_SPLIT_LEN bytes
-/// or more, in `tree`'s mode, over the machine's threads (a smaller batch
-/// is the caller's, on its own thread: the public call's short path).
-pub(crate) fn hash_many_over_pool(tree: &TreeHasher, batch: crate::throughput::Part, outputs: &mut [[u8; crate::OUT_LEN]]) {
-    let (input, slot) = (batch.bytes(), batch.slot());
-    assert_eq!(Some(input.len()), slot.checked_mul(outputs.len()), "input holds one slot per output");
+enum RangeInput<'a> {
+    Messages(crate::throughput::Part<'a>),
+    Each(&'a [(&'a [crate::throughput::Block], usize)]),
+}
+
+/// Run a range-cut batch job (`Work::Messages` or `Work::Each`) over the pool,
+/// hashing serially on the calling thread if the pool is already busy.
+fn run_ranges(
+    tree: &TreeHasher,
+    kind: places::Kind,
+    len: usize,
+    input: RangeInput<'_>,
+    outputs: &mut [[u8; crate::OUT_LEN]],
+    cut: impl FnOnce(&mut Vec<Piece>, usize),
+) {
     let Some((pool, _caller)) = spare_pool() else {
-        return tree.hash_many(&batch, outputs);
+        return match input {
+            RangeInput::Messages(batch) => tree.hash_many(&batch, outputs),
+            RangeInput::Each(items) => hash_each_small(tree, items, outputs),
+        };
     };
-    let count = outputs.len();
-    let plan = pool.plan(places::Kind::Messages, input.len());
+    let plan = pool.plan(kind, len);
     with_scratch(
-        |pieces| cut_messages(pieces, count, slot, plan.threads),
+        |pieces| cut(pieces, plan.threads),
         |(), pieces, _| {
-            let work = Work::Messages { batch, tree: tree.clone().on_this_core(), pieces, outputs: outputs.as_mut_ptr() };
+            let tree = tree.clone().on_this_core();
+            let outputs = outputs.as_mut_ptr();
+            let work = match input {
+                RangeInput::Messages(batch) => Work::Messages { batch, tree, pieces, outputs },
+                RangeInput::Each(items) => Work::Each { items, tree, pieces, outputs },
+            };
             pool.run_job(work, pieces.len(), 0, plan.threads, plan.near());
             plan.done();
         },
     )
 }
 
+/// The hashes of `batch`'s messages, two or more in MIN_SPLIT_LEN bytes
+/// or more, in `tree`'s mode, over the machine's threads (a smaller batch
+/// is the caller's, on its own thread: the public call's short path).
+pub(crate) fn hash_many_over_pool(tree: &TreeHasher, batch: crate::throughput::Part, outputs: &mut [[u8; crate::OUT_LEN]]) {
+    let (input, slot) = (batch.bytes(), batch.slot());
+    assert_eq!(Some(input.len()), slot.checked_mul(outputs.len()), "input holds one slot per output");
+    let count = outputs.len();
+    run_ranges(tree, places::Kind::Messages, input.len(), RangeInput::Messages(batch), outputs, |pieces, threads| cut_messages(pieces, count, slot, threads));
+}
+
 /// [`crate::throughput::hash_each_multithreaded`]'s pool job: the items under
-/// MIN_SPLIT_LEN, cut into ranges of about [`next_piece_len`] of the
-/// bytes that remain, each range hashed by one thread. An item of
-/// MIN_SPLIT_LEN or more is set aside here (its digest zero, a stand-in)
-/// and hashed by the caller over the whole pool after.
-pub(crate) fn hash_each(tree: &TreeHasher, items: &[(&[crate::throughput::Block], usize)], out: &mut [[u8; crate::OUT_LEN]]) {
-    let Some((pool, _caller)) = spare_pool() else {
-        return hash_each_small(tree, items, out);
-    };
-    let plan = pool.plan(places::Kind::Each, items.iter().fold(0usize, |acc, i| acc.saturating_add(i.1)));
-    with_scratch(
-        |pieces| {
-            cut_items(pieces, items, plan.threads, |item| {
-                let n = crate::throughput::Block::bytes(item.0)[..item.1].len();
-                if n >= MIN_SPLIT_LEN { 0 } else { n }
-            })
-        },
-        |(), pieces, _| {
-            let work = Work::Each { items, tree: tree.clone().on_this_core(), pieces, outputs: out.as_mut_ptr() };
-            pool.run_job(work, pieces.len(), 0, plan.threads, plan.near());
-            plan.done();
-        },
-    )
+/// MIN_SPLIT_LEN (totaling `small_bytes`), cut into ranges of about
+/// [`next_piece_len`] of the bytes that remain, each range hashed by one
+/// thread. An item of MIN_SPLIT_LEN or more is skipped here (its output slot
+/// left untouched) and hashed by the caller over the whole pool after.
+pub(crate) fn hash_each(tree: &TreeHasher, items: &[(&[crate::throughput::Block], usize)], small_bytes: u128, out: &mut [[u8; crate::OUT_LEN]]) {
+    run_ranges(tree, places::Kind::Each, usize::try_from(small_bytes).unwrap_or(usize::MAX), RangeInput::Each(items), out, |pieces, threads| {
+        cut_items(pieces, items, small_bytes, threads, |item| {
+            let n = crate::throughput::Block::bytes(item.0)[..item.1].len();
+            if n >= MIN_SPLIT_LEN { 0 } else { n }
+        })
+    });
 }
 
 /// The hashes of a collection's items under MIN_SPLIT_LEN, on this
@@ -477,13 +505,13 @@ pub(crate) fn hash_each_small(tree: &TreeHasher, items: &[(&[crate::throughput::
 /// Cut `items` into consecutive ranges for `threads` threads, in order:
 /// each range takes items until it holds [`next_piece_len`] of the bytes
 /// that remain (one item at least, however long), so ranges shrink toward
-/// the end as subtree pieces do. Callers pass 0 weight for items of
+/// the end as subtree pieces do. Callers pass the exact pre-computed `u128`
+/// sum of `weight(item)` as `remaining` and 0 weight for items of
 /// MIN_SPLIT_LEN or more, which are hashed after over the pool.
-fn cut_items<I>(pieces: &mut Vec<Piece>, items: &[I], threads: usize, weight: impl Fn(&I) -> usize) {
-    let mut remaining: u128 = items.iter().map(|item| weight(item) as u128).sum();
+fn cut_items<I>(pieces: &mut Vec<Piece>, items: &[I], mut remaining: u128, threads: usize, weight: impl Fn(&I) -> usize) {
     let mut start = 0;
     while start < items.len() {
-        let want = next_piece_len(remaining.min(usize::MAX as u128) as usize, threads) as u128;
+        let want = next_piece_len(usize::try_from(remaining).unwrap_or(usize::MAX), threads) as u128;
         let (mut end, mut bytes) = (start, 0u128);
         while end < items.len() && (bytes < want || end == start) {
             bytes += weight(&items[end]) as u128;
@@ -517,59 +545,21 @@ fn started<T>(spawned: std::io::Result<T>) -> T {
 }
 
 /// Say why, and end the process, from a thread the pool's callers may be
-/// waiting on. The words go straight to descriptor 2, and only if it
-/// says, asked for up to a tenth of a second, that it takes words:
-/// `std::io::stderr` takes a lock, and a caller that holds it while it
-/// waits for this thread would wait for ever; so would a write to a full
-/// pipe whose reader waits for that caller. A reader that is only behind
-/// has that tenth of a second to make room.
-///
-/// The tenth of a second bounds the asking, not the writing. A
-/// descriptor that took words when asked may not when written to: another
-/// writer filled the pipe in between, a terminal's flow was stopped, a
-/// file's storage waits. The write then waits as any write does, and the
-/// end with it.
+/// waiting on. Delegates to `blake3_servil_core::__private::fail_stop`
+/// (see `self_test::fail_stop_bytes` for the best-effort `alarm(1)`/`poll(0)`/
+/// `write(2)`/`alarm(0)` + `abort()` sequence and its signal/socket caveats).
 ///
 /// A panic is not this: it goes through the process's panic hook before
-/// anything here runs. The standard hook ordinarily writes its message
-/// to descriptor 2 without asking first (a write that can wait, as
-/// above; a test harness that captures output has it write there
-/// instead), and a hook of the program's does what it does, for as long
-/// as it takes. The stops that follow a panic on a pool thread
-/// (`AbortOnUnwind`, a worker's own) say their words that way.
+/// anything here runs. The standard hook ordinarily writes its message to
+/// descriptor 2 without asking first, and a hook of the program's does what it
+/// does, for as long as it takes. The stops that follow a panic on a pool
+/// thread (`AbortOnUnwind`, a worker's own) say their words that way.
+#[cold]
 pub(crate) fn stop(why: &str) -> ! {
-    #[repr(C)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
-    // The count's type in poll's declaration: Linux's nfds_t is an
-    // unsigned long, macOS's an unsigned int.
-    #[cfg(target_os = "linux")]
-    type Count = core::ffi::c_ulong;
-    #[cfg(not(target_os = "linux"))]
-    type Count = core::ffi::c_uint;
-    const POLLOUT: i16 = 4;
-    unsafe extern "C" {
-        fn poll(fds: *mut PollFd, count: Count, timeout_ms: i32) -> i32;
-        fn write(fd: i32, bytes: *const core::ffi::c_void, len: usize) -> isize;
-    }
-    let mut stderr = PollFd { fd: 2, events: POLLOUT, revents: 0 };
-    // Sound: one PollFd, written by poll, which is asked for 100 ms at most.
-    let ready = unsafe { poll(&mut stderr, 1, 100) };
-    // One descriptor ready, and for writing alone: a poll that failed or
-    // timed out says nothing of `revents`, and one that reports an error
-    // beside the room to write (a pipe nobody reads) has nobody to tell.
-    if (ready, stderr.revents) == (1, POLLOUT) {
-        // Sound: `why` is `len` readable bytes. Whether they were written
-        // changes nothing here.
-        let _ = unsafe { write(2, why.as_ptr().cast(), why.len()) };
-    }
-    std::process::abort()
+    blake3_servil_core::__private::fail_stop(why)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn fail_worker_start_for_test() {
     started::<()>(Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)));
 }
@@ -577,7 +567,7 @@ pub(crate) fn fail_worker_start_for_test() {
 /// For the tests: descriptor 2 becomes the writing end of a pipe that is
 /// full and that nobody reads, as a caller's stderr is while its reader
 /// waits for the caller.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn fill_stderr_for_test() {
     unsafe extern "C" {
         fn pipe(ends: *mut i32) -> i32;
@@ -617,7 +607,7 @@ impl Drop for AbortOnUnwind {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn drop_abort_on_unwind_for_test() {
     let _g = AbortOnUnwind;
 }
@@ -656,11 +646,12 @@ enum Work<'a> {
         /// The message's mode, kept to a core's own kernels (as every
         /// kind's `tree` is: the workers' pieces run on those).
         tree: TreeHasher,
+        /// The caller's tree for its own prefix pieces (honors `on_this_core()`).
+        own_tree: TreeHasher,
+        /// The caller's held accelerator turn for its own prefix pieces.
+        own_turn: &'a Sme2Turn,
         /// The chunk counter at `input`'s first byte.
         counter: u64,
-        /// The kernels of the caller's own first pieces: the shared
-        /// accelerator's where the caller holds its turn.
-        own_platform: Platform,
     },
     /// Ranges of a batch of messages of one length, each in its slot of
     /// whole blocks in `input` (`offset` and `len` count messages); one
@@ -671,16 +662,7 @@ enum Work<'a> {
     Each { items: &'a [(&'a [crate::throughput::Block], usize)], tree: TreeHasher, pieces: &'a [Piece], outputs: *mut [u8; crate::OUT_LEN] },
 }
 
-/// Any value on a cache line of its own.
-#[repr(align(128))]
-pub(crate) struct OwnLine<T>(pub(crate) T);
-
-impl<T> std::ops::Deref for OwnLine<T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
+use crate::aligned::Aligned128;
 
 impl Job<'_> {
     /// Hash piece `index` into its slot. The caller has taken `index`
@@ -688,12 +670,12 @@ impl Job<'_> {
     /// first (a tree's prefix), which run on the kernels its turn gave it.
     unsafe fn hash_piece(&self, index: usize, own: bool) {
         match &self.work {
-            Work::Tree { input, pieces, cvs, last, tree, counter, own_platform } => {
+            Work::Tree { input, pieces, cvs, last, tree, own_tree, own_turn, counter } => {
                 let piece = pieces[index];
                 let bytes = &input[piece.offset..][..piece.len];
                 let chunk = counter + (piece.offset / CHUNK_LEN) as u64;
                 if index + 1 == pieces.len() {
-                    // The caller's own first pieces are never the last one.
+                    // Debug-only: the caller's own first pieces are never the last one.
                     debug_assert!(!own);
                     // Sound: one thread takes the last index, and the caller reads `last` after the job.
                     unsafe { **last = Some(tree.last_cv(chunk, bytes)) };
@@ -705,31 +687,41 @@ impl Job<'_> {
                 let level = level_of(piece.len as u64);
                 let place = chunk >> level;
                 assert!(place << level == chunk, "a piece of {} bytes at chunk {chunk}", piece.len);
-                let cv = if own { tree.subtree_cv_on(*own_platform, level, place, bytes) } else { tree.subtree_cv(level, place, bytes) };
+                let cv = if own {
+                    blake3_servil_core::__private::tree_subtree_cv_under(&own_tree, own_turn, level, place, bytes)
+                } else {
+                    tree.subtree_cv(level, place, bytes)
+                };
                 // Sound: slot `index` is this piece's alone.
                 unsafe { *cvs.add(index) = cv };
             }
             Work::Messages { batch, tree, pieces, outputs } => {
+                let outputs = *outputs;
                 let piece = pieces[index];
                 // Sound: this range of outputs belongs to piece `index` alone.
-                let digests = unsafe { core::slice::from_raw_parts_mut(outputs.add(piece.offset), piece.len) };
+                let digests = unsafe { piece_outputs(outputs, piece) };
                 tree.hash_many(&batch.part(piece.offset..piece.offset + piece.len), digests);
             }
             Work::Each { items, tree, pieces, outputs } => {
+                let outputs = *outputs;
                 let piece = pieces[index];
                 // Sound: this range of outputs belongs to piece `index` alone.
-                let digests = unsafe { core::slice::from_raw_parts_mut(outputs.add(piece.offset), piece.len) };
+                let digests = unsafe { piece_outputs(outputs, piece) };
                 hash_each_small(tree, &items[piece.offset..][..piece.len], digests);
             }
         }
     }
 }
 
-/// The platform every piece runs on (see the module docs, "Kernels"): on
-/// an SME2 CPU the NEON hybrids, which no other core slows down; elsewhere
-/// the detected one.
-pub(crate) fn pool_platform() -> Platform {
-    Platform::own_core()
+/// Borrow the exclusive output slice for `piece`.
+///
+/// # Safety
+/// Caller must ensure `outputs` has at least `piece.offset + piece.len` initialized
+/// elements and no other thread accesses `[piece.offset..piece.offset + piece.len]`.
+#[inline(always)]
+unsafe fn piece_outputs<'a>(outputs: *mut [u8; crate::OUT_LEN], piece: Piece) -> &'a mut [[u8; crate::OUT_LEN]] {
+    // Sound: caller guarantees non-aliasing ownership of `[piece.offset..piece.offset + piece.len]`.
+    unsafe { core::slice::from_raw_parts_mut(outputs.add(piece.offset), piece.len) }
 }
 
 /// One piece of the input: a whole subtree (bytes), or for a batch a
@@ -800,8 +792,8 @@ fn cut_with_prefix(pieces: &mut Vec<Piece>, len: usize, threads: usize, prefix: 
 /// The SME2 thread's prefix for a call holding `turn`: [`sme2_prefix`]
 /// when the turn gave it SME2, else nothing.
 fn prefix_for(turn: &Sme2Turn, len: usize, threads: usize) -> usize {
-    #[cfg(blake3_sme2)]
-    if matches!(turn.platform(), Platform::SME2 { .. }) {
+    #[cfg(target_arch = "aarch64")]
+    if turn.is_sme2() {
         return sme2_prefix(len, threads);
     }
     let _ = (turn, len, threads);
@@ -820,7 +812,7 @@ const MAX_PREFIX_PIECE_LEN: usize = 1 << 20;
 /// A share below MAX_PIECE_LEN is no prefix: too little SME2 work to pay
 /// for the turn and the streaming session (VM, servil mt 256 KiB over
 /// sixteen threads, a 24 KiB prefix: +18-20%).
-#[cfg_attr(not(blake3_sme2), allow(dead_code))]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn sme2_prefix(len: usize, threads: usize) -> usize {
     let share = len / (100 + (threads - 1) * 10000 / 165) * 100;
     if share >= MAX_PIECE_LEN { share } else { 0 }
@@ -850,15 +842,17 @@ fn merge_to_children(pieces: &[Piece], cvs: &mut [ChainingValue], mut last: Last
     assert!(!whole.is_empty(), "two pieces or more");
     let mut count = cvs.len();
     let mut width = MIN_PIECE_LEN;
-    let mut out = [ChainingValue::unset(); crate::MAX_SIMD_DEGREE];
+    const MAX_PARENTS: usize = 32;
+    let mut out = [ChainingValue::unset(); MAX_PARENTS];
     while count > 1 {
         let prefix = whole.partition_point(|p| p.len > width);
+        // Debug-only: pieces longer than `width` carried forward from earlier rounds always stay within the live `count` entries.
         debug_assert!(prefix <= count);
         let mut read = prefix;
         let mut write = prefix;
         while read + 1 < count {
             // Whole pairs: an odd one out joins the last subtree below.
-            let children = (count - read).min(2 * crate::MAX_SIMD_DEGREE) & !1;
+            let children = (count - read).min(2 * MAX_PARENTS) & !1;
             // The inner loop's variant: each call merges at least one pair.
             assert!(children >= 2, "a parents call with under two children");
             let parents = children / 2;
@@ -891,7 +885,12 @@ fn hash_mt(input: &[u8], mode: crate::Mode) -> Hash {
 /// plain messages of `message_len` bytes in their whole blocks.
 #[cfg(test)]
 fn hash_many_mt(input: &[u8], message_len: usize, outputs: &mut [[u8; crate::OUT_LEN]]) {
-    crate::throughput::hash_many_multithreaded(crate::Mode::Plain, &crate::throughput::Batch::in_place(&crate::test::blocks(input), message_len), outputs);
+    let mut blocks = crate::test::blocks(input);
+    let slot = crate::slot_len(message_len);
+    let batch = crate::throughput::Batch::from_blocks_with(&mut blocks, message_len, |i, dst| {
+        dst.copy_from_slice(&input[i * slot..][..message_len]);
+    });
+    crate::throughput::hash_many_multithreaded(crate::Mode::Plain, &batch, outputs);
 }
 
 /// [`cut_with_prefix`] with no prefix (the tests').
@@ -916,7 +915,9 @@ fn cut_messages_vec(count: usize, message_len: usize, threads: usize) -> Vec<Pie
 #[cfg(test)]
 fn cut_items_vec(items: &[&[u8]], threads: usize) -> Vec<Piece> {
     let mut pieces = Vec::new();
-    cut_items(&mut pieces, items, threads, |item| if item.len() >= MIN_SPLIT_LEN { 0 } else { item.len() });
+    let weight = |item: &&[u8]| if item.len() >= MIN_SPLIT_LEN { 0 } else { item.len() };
+    let total: u128 = items.iter().map(|item| weight(item) as u128).sum();
+    cut_items(&mut pieces, items, total, threads, weight);
     pieces
 }
 
@@ -925,6 +926,7 @@ fn cut_items_vec(items: &[&[u8]], threads: usize) -> Vec<Piece> {
 /// parent of its two halves, cut at the subtree's left-subtree boundary.
 #[cfg(test)]
 fn subtree_cv(pieces: &[Piece], cvs: &[[u8; crate::OUT_LEN]], mode: crate::Mode) -> [u8; crate::OUT_LEN] {
+    // Debug-only: recursive internal helper; caller allocates one CV per piece.
     debug_assert_eq!(pieces.len(), cvs.len());
     if pieces.len() == 1 {
         return cvs[0];
@@ -965,16 +967,15 @@ pub(crate) fn initialize(requested: Option<core::num::NonZeroUsize>) -> usize {
         || {
             let available = std::thread::available_parallelism().map_or(1, |n| n.get());
             #[cfg(target_os = "linux")]
-            if let Some(node) = &node {
-                return available.min(node.cpu_count());
-            }
+            let available = places::cap_default_threads(available, node.as_ref(), places::allowed_cpu_count);
             available
         },
         |n| n.get(),
     );
     // With one thread, none beside the caller: no SME2 thread either.
-    let sme2 = threads > 1 && cfg!(blake3_sme2) && !matches!(pool_platform(), p if core::mem::discriminant(&p) == core::mem::discriminant(&Platform::detect()));
+    let sme2 = threads > 1 && cfg!(target_arch = "aarch64") && crate::has_sme2();
     let pool = Pool { callers: AtomicUsize::new(0), threads, sme2, park: crate::park::Park::new(Pool::workers_of(threads), crate::park::FANOUT) };
+    #[cfg(unix)]
     if threads > 1 {
         // Before any thread starts: a child forked from here on has none
         // of them, and its multithreaded calls stop at `pool` (FORKED).
@@ -1029,6 +1030,9 @@ pub(crate) fn initialize(requested: Option<core::num::NonZeroUsize>) -> usize {
     threads
 }
 
+#[cfg(all(test, not(shuttle)))]
+pub(crate) use self::places::test::TempDir;
+
 /// The workers' places. On a machine with more than one last-level cache
 /// (several sockets, or an EPYC's cores in groups of six or eight), each
 /// worker runs on the CPUs under one of them, its place, and a waker wakes
@@ -1054,8 +1058,9 @@ pub(crate) mod places {
     use std::vec::Vec;
 
     /// Which workers a job uses: its caller's place's alone, or all.
-    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
     pub(crate) enum Reach {
+        #[default]
         All = 0,
         Near = 1,
     }
@@ -1121,8 +1126,9 @@ pub(crate) mod places {
         /// Each reach's nanoseconds a KiB: the least of its last measured
         /// jobs (while they are being measured, of those so far).
         rate: [u32; 2],
-        /// This round's reach: the faster as the round began.
-        round: Option<Reach>,
+        /// This round's reach: the faster as the round began (unused during
+        /// the initial `job < 2 * TRIAL` phase).
+        round: Reach,
         /// This round is ROUND << longer jobs.
         longer: u8,
     }
@@ -1171,7 +1177,7 @@ pub(crate) mod places {
                 return (if self.job < TRIAL { Reach::All } else { Reach::Near }, self.job % TRIAL == 1);
             }
             // A round: its reach's jobs, then a trial of the other.
-            let round = self.round.unwrap_or(Reach::All);
+            let round = self.round;
             let left = self.round_end() - self.job;
             if left < TRIAL { (other(round), left == MEASURED - 1) } else { (round, left == TRIAL + MEASURED - 1) }
         }
@@ -1210,15 +1216,15 @@ pub(crate) mod places {
             let measured = self.round_end() - self.job < MEASURED;
             let kept = &mut self.rate[reach as usize];
             *kept = if first { rate } else { rate.min(*kept) };
-            let hopeless = measured && rate / HOPELESS > self.rate[self.round.unwrap_or(Reach::All) as usize];
+            let hopeless = measured && rate / HOPELESS > self.rate[self.round as usize];
             if hopeless {
                 self.job = self.round_end();
             }
             if self.job == 2 * TRIAL - 1 {
                 // The first trials are over: the first round.
-                (self.job, self.round) = (2 * TRIAL, Some(self.faster()));
+                (self.job, self.round) = (2 * TRIAL, self.faster());
             } else if self.job == self.round_end() {
-                let faster = Some(self.faster());
+                let faster = self.faster();
                 let longest = if hopeless { HOPELESS_LONGEST } else { LONGEST };
                 self.longer = if faster == self.round { (self.longer + 1).min(longest) } else { 0 };
                 (self.job, self.round) = (2 * TRIAL, faster);
@@ -1243,7 +1249,9 @@ pub(crate) mod places {
     }
 
     std::thread_local! {
-        static LEARNED: core::cell::Cell<[[Learned; CLASSES]; 4]> = const { core::cell::Cell::new([[Learned { job: 0, rate: [0; 2], round: None, longer: 0 }; CLASSES]; 4]) };
+        static LEARNED: [[core::cell::Cell<Learned>; CLASSES]; 4] = const {
+            [const { [const { core::cell::Cell::new(Learned { job: 0, rate: [0; 2], round: Reach::All, longer: 0 }) }; CLASSES] }; 4]
+        };
         /// The thread's last learning job: its kind and class, and when it ended.
         static LAST: core::cell::Cell<Option<(Kind, usize, std::time::Instant)>> = const { core::cell::Cell::new(None) };
     }
@@ -1295,7 +1303,7 @@ pub(crate) mod places {
             if len >= FAR_LEN {
                 return Plan { threads: all, in_flight: 1, learning: None };
             }
-            let reach = LEARNED.with(|l| l.get()[kind as usize][class(len)].choose());
+            let reach = LEARNED.with(|l| l[kind as usize][class(len)].get().choose());
             let threads = if reach == Reach::Near { (near + 1).min(all) } else { all };
             Plan { threads, in_flight: 1, learning: Some((kind, len, reach, now())) }
         }
@@ -1309,17 +1317,17 @@ pub(crate) mod places {
         pub(crate) fn done(&self) {
             if let Some((kind, len, reach, started)) = self.learning {
                 let ended = now();
+                let cls = class(len);
                 let nanos = cost(
                     ended - started,
-                    LAST.with(|l| l.replace(Some((kind, class(len), ended))))
-                        .filter(|&(k, c, _)| k == kind && c == class(len))
-                        .map(|(_, _, last)| ended - last),
+                    LAST.with(|l| l.replace(Some((kind, cls, ended)))).filter(|&(k, c, _)| k == kind && c == cls).map(|(_, _, last)| ended - last),
                     self.in_flight.max(1),
                 );
                 LEARNED.with(|l| {
-                    let mut all = l.get();
-                    all[kind as usize][class(len)].record_for(reach, nanos, len);
-                    l.set(all);
+                    let cell = &l[kind as usize][cls];
+                    let mut cur = cell.get();
+                    cur.record_for(reach, nanos, len);
+                    cell.set(cur);
                 });
             }
         }
@@ -1427,220 +1435,261 @@ pub(crate) mod places {
     }
 
     #[cfg(target_os = "linux")]
-    unsafe extern "C" {
-        fn sched_getcpu() -> i32;
-        fn sched_getaffinity(pid: i32, len: usize, set: *mut Set) -> i32;
-        fn sched_setaffinity(pid: i32, len: usize, set: *const Set) -> i32;
-    }
+    pub(super) use linux::*;
 
-    /// The CPUs this process may run on, as the system describes them:
-    /// None where it does not (a file missing, a call refused).
     #[cfg(target_os = "linux")]
-    fn read() -> Option<Vec<Cpu>> {
-        #[cfg(test)]
-        if let Some(pretended) = test::PRETENDED.get() {
-            return Some(pretended.clone());
+    mod linux {
+        use super::*;
+
+        unsafe extern "C" {
+            pub(super) fn sched_getcpu() -> i32;
+            fn sched_getaffinity(pid: i32, len: usize, set: *mut Set) -> i32;
+            pub(super) fn sched_setaffinity(pid: i32, len: usize, set: *const Set) -> i32;
         }
-        let number =
-            |cpu: usize, file: &str| std::fs::read_to_string(std::format!("/sys/devices/system/cpu/cpu{cpu}/{file}")).ok()?.trim().parse::<usize>().ok();
-        allowed()?
-            .into_iter()
-            .map(|cpu| Some(Cpu { cpu, cache: number(cpu, "cache/index3/id")?, socket: number(cpu, "topology/physical_package_id")? }))
-            .collect()
-    }
 
-    /// The CPU mask of the calling thread.
-    #[cfg(target_os = "linux")]
-    fn affinity() -> std::io::Result<Set> {
-        let mut allowed: Set = [0; CPUS / 64];
-        // Sound: the set is `len` writable bytes.
-        if unsafe { sched_getaffinity(0, core::mem::size_of::<Set>(), &mut allowed) } != 0 {
-            return Err(std::io::Error::last_os_error());
+        /// The CPUs this process may run on, as the system describes them:
+        /// None where it does not (a file missing, a call refused).
+        pub(super) fn read() -> Option<Vec<Cpu>> {
+            #[cfg(test)]
+            if let Some(pretended) = test::PRETENDED.get() {
+                return Some(pretended.clone());
+            }
+            let number =
+                |cpu: usize, file: &str| std::fs::read_to_string(std::format!("/sys/devices/system/cpu/cpu{cpu}/{file}")).ok()?.trim().parse::<usize>().ok();
+            allowed()?
+                .into_iter()
+                .map(|cpu| Some(Cpu { cpu, cache: number(cpu, "cache/index3/id")?, socket: number(cpu, "topology/physical_package_id")? }))
+                .collect()
         }
-        Ok(allowed)
-    }
 
-    /// The CPUs this thread may run on, in order.
-    #[cfg(target_os = "linux")]
-    fn allowed() -> Option<Vec<usize>> {
-        let allowed = affinity().ok()?;
-        Some((0..CPUS).filter(|c| allowed[c / 64] >> (c % 64) & 1 == 1).collect())
-    }
-
-    /// A number as the kernel writes one (decimal digits, no sign, no
-    /// zero before another digit) that a set has a place for: a CPU's, or
-    /// a memory node's (Linux numbers its nodes below 1,024).
-    #[cfg(target_os = "linux")]
-    fn number(text: &str) -> Option<usize> {
-        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) || (text.len() > 1 && text.starts_with('0')) {
-            return None;
+        /// Parse `Cpus_allowed_list:` from Linux `/proc/*/status` text into a `Set`.
+        pub(super) fn allowed_from_status(status: &str) -> Option<Set> {
+            status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:")).and_then(cpu_set)
         }
-        text.parse::<usize>().ok().filter(|&number| number < CPUS)
-    }
 
-    /// Whether `set` holds `member`.
-    #[cfg(target_os = "linux")]
-    fn has(set: &Set, member: usize) -> bool {
-        set.get(member / 64).is_some_and(|word| word & 1u64.rotate_left(u32::try_from(member).expect("member fits u32")) != 0)
-    }
+        /// Read this thread's CPU mask, falling back to `read_status` (Linux
+        /// `/proc/thread-self/status`) when `read_affinity` (`sched_getaffinity`)
+        /// is refused by a sandbox (#465).
+        pub(super) fn affinity_with(
+            read_affinity: impl FnOnce() -> std::io::Result<Set>,
+            read_status: impl FnOnce() -> std::io::Result<String>,
+        ) -> std::io::Result<Set> {
+            match read_affinity() {
+                Ok(set) => Ok(set),
+                Err(err) => read_status().ok().as_deref().and_then(allowed_from_status).ok_or(err),
+            }
+        }
 
-    /// A kernel CPU list, such as `0-3,8,10-11`, in the affinity layout:
-    /// None for text that is no such list (each range runs from its
-    /// lower end), or that names a CPU past the set's last. No part of
-    /// such text is used.
-    #[cfg(target_os = "linux")]
-    fn cpu_set(list: &str) -> Option<Set> {
-        let mut set = [0; CPUS / 64];
-        for range in list.trim().split(',') {
-            let (first, last) = range.split_once('-').unwrap_or((range, range));
-            let (first, last) = (number(first)?, number(last)?);
-            if first > last {
+        /// Read this thread's CPU mask directly via Linux `sched_getaffinity`.
+        pub(super) fn affinity_syscall() -> std::io::Result<Set> {
+            let mut allowed: Set = [0; CPUS / 64];
+            // Sound: the set is `len` writable bytes.
+            if unsafe { sched_getaffinity(0, core::mem::size_of::<Set>(), &mut allowed) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(allowed)
+        }
+
+        /// The CPU mask of the calling thread. Falls back to
+        /// `/proc/thread-self/status` (`Cpus_allowed_list:`) when a sandbox
+        /// refuses `sched_getaffinity` (#465).
+        pub(super) fn affinity() -> std::io::Result<Set> {
+            affinity_with(affinity_syscall, || std::fs::read_to_string("/proc/thread-self/status"))
+        }
+
+        /// Count of CPUs this thread may run on, falling back through `affinity()`
+        /// to `/proc/thread-self/status` when `sched_getaffinity` is refused (#465).
+        pub(in crate::lanes) fn allowed_cpu_count() -> Option<core::num::NonZeroUsize> {
+            let set = affinity().ok()?;
+            core::num::NonZeroUsize::new(set.iter().map(|word| word.count_ones() as usize).sum())
+        }
+
+        /// Cap `initialize(None)`'s default thread count by the chosen node's
+        /// allowed CPUs, or by `allowed()` when no single node is chosen
+        /// (preventing oversubscription in Linux sandboxes that refuse
+        /// `sched_getaffinity` while exposing `/proc/thread-self/status`, #465).
+        pub(in crate::lanes) fn cap_default_threads(available: usize, node: Option<&Node>, allowed: impl FnOnce() -> Option<core::num::NonZeroUsize>) -> usize {
+            if let Some(node) = node {
+                available.min(node.cpu_count())
+            } else if let Some(cpus) = allowed() {
+                available.min(cpus.get())
+            } else {
+                available
+            }
+        }
+
+        /// The CPUs this thread may run on, in order.
+        pub(super) fn allowed() -> Option<Vec<usize>> {
+            let allowed = affinity().ok()?;
+            Some((0..CPUS).filter(|c| allowed[c / 64] >> (c % 64) & 1 == 1).collect())
+        }
+
+        /// A number as the kernel writes one (decimal digits, no sign, no
+        /// zero before another digit) that a set has a place for: a CPU's, or
+        /// a memory node's (Linux numbers its nodes below 1,024).
+        pub(super) fn number(text: &str) -> Option<usize> {
+            if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) || (text.len() > 1 && text.starts_with('0')) {
                 return None;
             }
-            for cpu in first..=last {
-                set[cpu / 64] |= 1u64.rotate_left(u32::try_from(cpu).expect("cpu fits u32"));
-            }
-        }
-        Some(set)
-    }
-
-    /// The memory nodes the system lists as online, where it lists more
-    /// than one (the kernel's list of them has the form of a CPU list).
-    /// None where it has no list, keeps the list from the process (a
-    /// sandbox), shows text that is no list, or lists one node: there is
-    /// nothing to choose among.
-    #[cfg(target_os = "linux")]
-    fn online_nodes(online: std::io::Result<String>) -> Option<Set> {
-        cpu_set(&online.ok()?).filter(|nodes| nodes.iter().map(|word| word.count_ones()).sum::<u32>() > 1)
-    }
-
-    /// The node the pool keeps to, intersected with the initiating
-    /// thread's allowed CPUs: that thread's own node, or the node that
-    /// holds the most of those CPUs where another holds at least twice
-    /// what its own does ([`Node::largest`]). None when there is no additional
-    /// restriction to apply.
-    ///
-    /// Keeping to one node is for speed, and nothing else rests on it. So
-    /// it is done where the system allows it and tells what it needs, and
-    /// left undone anywhere else: a sandbox may show the list of nodes
-    /// and hide the rest of the topology, or refuse the binding, and the
-    /// pool then runs on the CPUs the process is allowed.
-    #[cfg(target_os = "linux")]
-    #[derive(Clone)]
-    pub(super) struct Node(Set);
-
-    #[cfg(target_os = "linux")]
-    impl Node {
-        pub(super) fn current() -> Option<Self> {
-            let system = std::path::Path::new("/sys/devices/system");
-            // One node, or no list of them: nothing more is read, and the
-            // system is asked nothing (as before this could be refused).
-            let online = online_nodes(std::fs::read_to_string(system.join("node/online")))?;
-            // Sound: sched_getcpu takes no arguments and accesses no caller memory.
-            let cpu = usize::try_from(unsafe { sched_getcpu() }).ok()?;
-            Self::largest(system, &online, cpu, affinity().ok()?)
+            text.parse::<usize>().ok().filter(|&number| number < CPUS)
         }
 
-        /// The node of `cpu` within the `allowed` CPUs, as the topology
-        /// under `system` tells it (`/sys/devices/system`, whose `online`
-        /// nodes are more than one; the tests give directories of their
-        /// own). None unless all of it agrees: the CPU's directory names
-        /// one node, by a number as the kernel writes it; that node is
-        /// online; its list of CPUs can be read, and holds this CPU.
-        /// What a sandbox shows of a machine need not hang together, and
-        /// a wrong node is worse than none.
-        fn find(system: &std::path::Path, online: &Set, cpu: usize, allowed: Set) -> Option<Self> {
-            let cpus = Self::listed(system, Self::named(system, online, cpu)?)?;
-            if !has(&cpus, cpu) {
-                return None;
-            }
-            Self::within(allowed, cpus)
+        /// Whether `set` holds `member`.
+        pub(super) fn has(set: &Set, member: usize) -> bool {
+            set.get(member / 64).is_some_and(|word| word & 1u64.rotate_left(u32::try_from(member).expect("member fits u32")) != 0)
         }
 
-        /// The one node that `cpu`'s own directory names, if it is online.
-        fn named(system: &std::path::Path, online: &Set, cpu: usize) -> Option<usize> {
-            let mut nodes = std::fs::read_dir(system.join(format!("cpu/cpu{cpu}")))
-                .ok()?
-                .filter_map(|entry| number(entry.ok()?.file_name().to_str()?.strip_prefix("node")?));
-            let node = nodes.next()?;
-            (nodes.next().is_none() && has(online, node)).then_some(node)
-        }
-
-        /// The CPUs that `node`'s own list holds.
-        fn listed(system: &std::path::Path, node: usize) -> Option<Set> {
-            cpu_set(&std::fs::read_to_string(system.join(format!("node/node{node}/cpulist"))).ok()?)
-        }
-
-        /// The CPUs a process is allowed need not lie evenly over the
-        /// nodes (cores handed out without regard to them, a set widened
-        /// by hand), and the thread that starts the pool may be on the
-        /// node that has one of them while the next has sixteen: a pool
-        /// kept to the first would have no workers. So the pool leaves
-        /// the thread's own node for another that holds at least twice
-        /// as many of the allowed CPUs (the most, where several do; of
-        /// those alike, the one with the lowest CPU). For less it stays:
-        /// the thread that starts the pool is most often the one that
-        /// hashes, and its data is near it.
-        ///
-        /// A node counts only where both of the system's tellings agree
-        /// on it: the allowed CPUs whose directories name the node are
-        /// the allowed CPUs its list holds, no more and no fewer. That
-        /// goes for the thread's own node too: where it fails there,
-        /// none is kept to.
-        fn largest(system: &std::path::Path, online: &Set, cpu: usize, allowed: Set) -> Option<Self> {
-            let own = Self::find(system, online, cpu, allowed)?;
-            let here = Self::named(system, online, cpu)?;
-            // Each node with the allowed CPUs that name it, in the order
-            // of their lowest CPUs.
-            let mut said: Vec<(usize, Set)> = Vec::new();
-            for other in (0..CPUS).filter(|&other| has(&allowed, other)) {
-                let Some(node) = Self::named(system, online, other) else { continue };
-                let at = said.iter().position(|(told, _)| *told == node).unwrap_or_else(|| {
-                    said.push((node, [0; CPUS / 64]));
-                    said.len() - 1
-                });
-                said[at].1[other / 64] |= 1u64.rotate_left(u32::try_from(other).expect("cpu fits u32"));
-            }
-            if !said.iter().any(|(node, cpus)| *node == here && *cpus == own.0) {
-                return None;
-            }
-            let mut best = own.clone();
-            for (node, cpus) in said.iter().filter(|(node, _)| *node != here) {
-                let Some(share) = Self::listed(system, *node).and_then(|list| Self::within(allowed, list)) else { continue };
-                if share.0 == *cpus && share.cpu_count() >= 2 * own.cpu_count() && share.cpu_count() > best.cpu_count() {
-                    best = share;
+        /// A kernel CPU list, such as `0-3,8,10-11`, in the affinity layout:
+        /// None for text that is no such list (each range runs from its
+        /// lower end), or that names a CPU past the set's last. No part of
+        /// such text is used.
+        pub(super) fn cpu_set(list: &str) -> Option<Set> {
+            let mut set = [0; CPUS / 64];
+            for range in list.trim().split(',') {
+                let (first, last) = range.split_once('-').unwrap_or((range, range));
+                let (first, last) = (number(first)?, number(last)?);
+                if first > last {
+                    return None;
+                }
+                for cpu in first..=last {
+                    set[cpu / 64] |= 1u64.rotate_left(u32::try_from(cpu).expect("cpu fits u32"));
                 }
             }
-            Some(best)
+            Some(set)
         }
 
-        fn within(allowed: Set, node: Set) -> Option<Self> {
-            let mask = Self(core::array::from_fn(|i| allowed[i] & node[i]));
-            // A node none of whose CPUs the thread may use is no node to
-            // keep to (and would make a pool of no threads).
-            if mask.cpu_count() == 0 {
-                return None;
+        /// The memory nodes the system lists as online, where it lists more
+        /// than one (the kernel's list of them has the form of a CPU list).
+        /// None where it has no list, keeps the list from the process (a
+        /// sandbox), shows text that is no list, or lists one node: there is
+        /// nothing to choose among.
+        pub(super) fn online_nodes(online: std::io::Result<String>) -> Option<Set> {
+            cpu_set(&online.ok()?).filter(|nodes| nodes.iter().map(|word| word.count_ones()).sum::<u32>() > 1)
+        }
+
+        /// The node the pool keeps to, intersected with the initiating
+        /// thread's allowed CPUs: that thread's own node, or the node that
+        /// holds the most of those CPUs where another holds at least twice
+        /// what its own does ([`Node::largest`]). None when there is no additional
+        /// restriction to apply.
+        ///
+        /// Keeping to one node is for speed, and nothing else rests on it. So
+        /// it is done where the system allows it and tells what it needs, and
+        /// left undone anywhere else: a sandbox may show the list of nodes
+        /// and hide the rest of the topology, or refuse the binding, and the
+        /// pool then runs on the CPUs the process is allowed.
+        #[derive(Clone)]
+        pub(in crate::lanes) struct Node(pub(super) Set);
+
+        impl Node {
+            pub(in crate::lanes) fn current() -> Option<Self> {
+                #[cfg(test)]
+                if let Some(pretended) = test::PRETENDED_NODE.get() {
+                    return Some(pretended.clone());
+                }
+                let system = std::path::Path::new("/sys/devices/system");
+                // One node, or no list of them: nothing more is read, and the
+                // system is asked nothing (as before this could be refused).
+                let online = online_nodes(std::fs::read_to_string(system.join("node/online")))?;
+                // Sound: sched_getcpu takes no arguments and accesses no caller memory.
+                let cpu = usize::try_from(unsafe { sched_getcpu() }).ok()?;
+                Self::largest(system, &online, cpu, affinity().ok()?)
             }
-            (mask.0 != allowed).then_some(mask)
-        }
 
-        pub(super) fn cpu_count(&self) -> usize {
-            self.0.iter().map(|word| word.count_ones() as usize).sum()
-        }
+            /// The node of `cpu` within the `allowed` CPUs, as the topology
+            /// under `system` tells it (`/sys/devices/system`, whose `online`
+            /// nodes are more than one; the tests give directories of their
+            /// own). None unless all of it agrees: the CPU's directory names
+            /// one node, by a number as the kernel writes it; that node is
+            /// online; its list of CPUs can be read, and holds this CPU.
+            /// What a sandbox shows of a machine need not hang together, and
+            /// a wrong node is worse than none.
+            pub(super) fn find(system: &std::path::Path, online: &Set, cpu: usize, allowed: Set) -> Option<Self> {
+                let cpus = Self::listed(system, Self::named(system, online, cpu)?)?;
+                if !has(&cpus, cpu) {
+                    return None;
+                }
+                Self::within(allowed, cpus)
+            }
 
-        /// Keep the calling thread to the node's CPUs. Where the system
-        /// refuses (a sandbox's filter), the thread stays on the CPUs it
-        /// has, as a worker does that cannot take its place ([`take`]).
-        pub(super) fn bind(&self) {
-            // Sound: the set is `len` readable bytes.
-            unsafe { sched_setaffinity(0, core::mem::size_of::<Set>(), &self.0) };
-        }
-    }
+            /// The one node that `cpu`'s own directory names, if it is online.
+            fn named(system: &std::path::Path, online: &Set, cpu: usize) -> Option<usize> {
+                let mut nodes = std::fs::read_dir(system.join(format!("cpu/cpu{cpu}")))
+                    .ok()?
+                    .filter_map(|entry| number(entry.ok()?.file_name().to_str()?.strip_prefix("node")?));
+                let node = nodes.next()?;
+                (nodes.next().is_none() && has(online, node)).then_some(node)
+            }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn confine_cli_thread() {
-        if let Some(node) = Node::current() {
-            node.bind();
+            /// The CPUs that `node`'s own list holds.
+            fn listed(system: &std::path::Path, node: usize) -> Option<Set> {
+                cpu_set(&std::fs::read_to_string(system.join(format!("node/node{node}/cpulist"))).ok()?)
+            }
+
+            /// The CPUs a process is allowed need not lie evenly over the
+            /// nodes (cores handed out without regard to them, a set widened
+            /// by hand), and the thread that starts the pool may be on the
+            /// node that has one of them while the next has sixteen: a pool
+            /// kept to the first would have no workers. So the pool leaves
+            /// the thread's own node for another that holds at least twice
+            /// as many of the allowed CPUs (the most, where several do; of
+            /// those alike, the one with the lowest CPU). For less it stays:
+            /// the thread that starts the pool is most often the one that
+            /// hashes, and its data is near it.
+            ///
+            /// A node counts only where both of the system's tellings agree
+            /// on it: the allowed CPUs whose directories name the node are
+            /// the allowed CPUs its list holds, no more and no fewer. That
+            /// goes for the thread's own node too: where it fails there,
+            /// none is kept to.
+            pub(super) fn largest(system: &std::path::Path, online: &Set, cpu: usize, allowed: Set) -> Option<Self> {
+                let own = Self::find(system, online, cpu, allowed)?;
+                let here = Self::named(system, online, cpu)?;
+                // Each node with the allowed CPUs that name it, in the order
+                // of their lowest CPUs.
+                let mut said: Vec<(usize, Set)> = Vec::new();
+                for other in (0..CPUS).filter(|&other| has(&allowed, other)) {
+                    let Some(node) = Self::named(system, online, other) else { continue };
+                    let at = said.iter().position(|(told, _)| *told == node).unwrap_or_else(|| {
+                        said.push((node, [0; CPUS / 64]));
+                        said.len() - 1
+                    });
+                    said[at].1[other / 64] |= 1u64.rotate_left(u32::try_from(other).expect("cpu fits u32"));
+                }
+                if !said.iter().any(|(node, cpus)| *node == here && *cpus == own.0) {
+                    return None;
+                }
+                let mut best = own.clone();
+                for (node, cpus) in said.iter().filter(|(node, _)| *node != here) {
+                    let Some(share) = Self::listed(system, *node).and_then(|list| Self::within(allowed, list)) else { continue };
+                    if share.0 == *cpus && share.cpu_count() >= 2 * own.cpu_count() && share.cpu_count() > best.cpu_count() {
+                        best = share;
+                    }
+                }
+                Some(best)
+            }
+
+            pub(super) fn within(allowed: Set, node: Set) -> Option<Self> {
+                let mask = Self(core::array::from_fn(|i| allowed[i] & node[i]));
+                // A node none of whose CPUs the thread may use is no node to
+                // keep to (and would make a pool of no threads).
+                if mask.cpu_count() == 0 {
+                    return None;
+                }
+                (mask.0 != allowed).then_some(mask)
+            }
+
+            pub(in crate::lanes) fn cpu_count(&self) -> usize {
+                self.0.iter().map(|word| word.count_ones() as usize).sum()
+            }
+
+            /// Keep the calling thread to the node's CPUs. Where the system
+            /// refuses (a sandbox's filter), the thread stays on the CPUs it
+            /// has, as a worker does that cannot take its place ([`take`]).
+            pub(in crate::lanes) fn bind(&self) {
+                // Sound: the set is `len` readable bytes.
+                unsafe { sched_setaffinity(0, core::mem::size_of::<Set>(), &self.0) };
+            }
         }
     }
 
@@ -1713,7 +1762,95 @@ pub(crate) mod places {
         /// The CPUs a test has the pool read in place of the machine's
         /// (set before the test's first pool call: each test is a process
         /// of its own under nextest).
+        #[cfg(target_os = "linux")]
         pub(crate) static PRETENDED: OnceLock<Vec<Cpu>> = OnceLock::new();
+
+        /// A memory node a test has `Node::current()` return in place of
+        /// `/sys/devices/system/node` so first-worker and CLI node binding are
+        /// verified on single-node machines too (#465).
+        #[cfg(target_os = "linux")]
+        pub(super) static PRETENDED_NODE: OnceLock<Node> = OnceLock::new();
+
+        /// Snapshot of every `(Kind, class)` cell's `job` counter in this
+        /// thread's TLS learner table.
+        pub(crate) fn learned_jobs() -> [[u16; CLASSES]; 4] {
+            LEARNED.with(|t| core::array::from_fn(|k| core::array::from_fn(|c| t[k][c].get().job)))
+        }
+
+        /// Size class index of `len` in the TLS learner table.
+        pub(crate) fn size_class(len: usize) -> usize {
+            class(len)
+        }
+
+        /// Set up a deterministic two-place topology (using `PRETENDED` when at
+        /// least 4 CPUs are allowed and affinity binding is permitted), wait
+        /// for `settled()` under nextest's outer timeout, and pin the calling
+        /// thread to a staffed place so `near_workers()` remains `Some(_)`
+        /// without migrating to an unstaffed LLC/NUMA node. Distinguishes
+        /// genuine prerequisite skips (non-Linux, `< 4` allowed CPUs,
+        /// `EPERM`/`EACCES` on affinity, or no pool workers) from setup
+        /// failures once the two-place topology is requested, asserting on the
+        /// latter.
+        pub(crate) fn init_two_places_and_pin() -> bool {
+            #[cfg(target_os = "linux")]
+            let requested_two_places = {
+                match affinity() {
+                    Ok(cur) => {
+                        // Sound: `cur` is a live `Set` of `size_of::<Set>()` readable bytes.
+                        let rc = unsafe { sched_setaffinity(0, core::mem::size_of::<Set>(), &cur) };
+                        if rc == 0 {
+                            if let Some(cpus) = allowed()
+                                && cpus.len() >= 4
+                            {
+                                let pretended: Vec<Cpu> = cpus.iter().enumerate().map(|(i, &cpu)| Cpu { cpu, cache: i % 2, socket: 0 }).collect();
+                                assert!(PRETENDED.set(pretended).is_ok(), "PRETENDED must be unset in a fresh test process before init_two_places_and_pin");
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            let err = std::io::Error::last_os_error();
+                            assert!(
+                                matches!(err.kind(), std::io::ErrorKind::PermissionDenied),
+                                "unexpected sched_setaffinity error probing affinity support: {err}"
+                            );
+                            false
+                        }
+                    }
+                    Err(_) => false,
+                }
+            };
+            crate::initialize();
+            let has_workers = crate::lanes::pool_has_workers();
+            if has_workers {
+                while !settled() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if requested_two_places && has_workers {
+                    let places = PLACES.get().expect("PLACES must be initialized after installing two-place PRETENDED topology");
+                    let &place = places.of_worker.first().expect("two-place topology must have at least one staffed worker place");
+                    let set = &places.cpus[place as usize];
+                    // Sound: `set` is a live `Set` of `size_of::<Set>()` readable bytes.
+                    let rc = unsafe { sched_setaffinity(0, core::mem::size_of::<Set>(), set) };
+                    assert_eq!(rc, 0, "sched_setaffinity to staffed place failed");
+                    assert!(near_workers().is_some(), "pinned caller on staffed place must observe near_workers()");
+                    return true;
+                }
+                if let Some(places) = PLACES.get()
+                    && let Some(&place) = places.of_worker.first()
+                {
+                    let set = &places.cpus[place as usize];
+                    // Sound: `set` is a live `Set` of `size_of::<Set>()` readable bytes.
+                    if unsafe { sched_setaffinity(0, core::mem::size_of::<Set>(), set) } == 0 {
+                        return near_workers().is_some();
+                    }
+                }
+            }
+            false
+        }
 
         /// A list of CPUs as the system writes one: "0-3,8,10-11".
         #[cfg(target_os = "linux")]
@@ -1809,13 +1946,14 @@ pub(crate) mod places {
             assert!(online_nodes(Ok("garbage\n".into())).is_none());
         }
 
-        #[cfg(target_os = "linux")]
-        struct TempDir(std::path::PathBuf);
+        /// Private temporary directory (0o700 on Unix) with exclusive file
+        /// creation and RAII cleanup, shared across crate test modules.
+        #[cfg(any(target_os = "linux", not(shuttle)))]
+        pub(crate) struct TempDir(std::path::PathBuf);
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", not(shuttle)))]
         impl TempDir {
-            fn new(tag: &str) -> Self {
-                use std::os::unix::fs::DirBuilderExt;
+            pub(crate) fn new(tag: &str) -> Self {
                 static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
                 let base = std::env::temp_dir();
                 let base = if base.is_absolute() { base } else { std::env::current_dir().unwrap().join(base) };
@@ -1823,7 +1961,14 @@ pub(crate) mod places {
                 for _ in 0..1024 {
                     let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     let path = base.join(format!("blake3-servil-{tag}-{pid}-{id}"));
-                    match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                    #[cfg(unix)]
+                    let created = {
+                        use std::os::unix::fs::DirBuilderExt;
+                        std::fs::DirBuilder::new().mode(0o700).create(&path)
+                    };
+                    #[cfg(not(unix))]
+                    let created = std::fs::DirBuilder::new().create(&path);
+                    match created {
                         Ok(()) => return Self(path),
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                         Err(e) => panic!("TempDir::new failed for {}: {e}", path.display()),
@@ -1832,12 +1977,20 @@ pub(crate) mod places {
                 panic!("TempDir::new exhausted unique directory attempts for {tag}");
             }
 
-            fn path(&self) -> &std::path::Path {
+            #[allow(dead_code)]
+            pub(crate) fn path(&self) -> &std::path::Path {
                 &self.0
+            }
+
+            #[cfg(not(shuttle))]
+            pub(crate) fn create_exclusive(&self, name: &str) -> (std::path::PathBuf, std::fs::File) {
+                let path = self.0.join(name);
+                let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+                (path, file)
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", not(shuttle)))]
         impl Drop for TempDir {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
@@ -2134,18 +2287,96 @@ pub(crate) mod places {
 
         #[test]
         #[cfg(target_os = "linux")]
-        fn the_cli_mask_needs_no_further_node_restriction() {
-            let before = affinity().unwrap();
-            let nodes = node_masks();
-            crate::__confine_cli_to_one_node();
-            let after = affinity().unwrap();
-            assert!(after.iter().zip(before).all(|(new, old)| new & !old == 0));
-            if allowed_nodes(&nodes, &before) > 1 {
-                assert_eq!(allowed_nodes(&nodes, &after), 1);
-                assert_ne!(before, after);
-            } else {
-                assert_eq!(before, after);
+        fn affinity_falls_back_to_proc_status_and_caps_default_threads() {
+            // 1. Direct syscall success skips reading /proc status entirely.
+            let sample = cpu_set("0,2-3").unwrap();
+            let direct = affinity_with(|| Ok(sample), || panic!("status fallback must not run when sched_getaffinity succeeds")).unwrap();
+            assert_eq!(direct, sample);
+
+            // 2. Sandbox refusal (EPERM) falls back to Cpus_allowed_list in status.
+            let fake_status = "Name:\tworker\nCpus_allowed:\t0d\nCpus_allowed_list:\t0,2-3\nMems_allowed_list:\t0\n";
+            assert_eq!(allowed_from_status(fake_status), Some(sample));
+            assert_eq!(allowed_from_status("Name:\tworker\n"), None);
+            assert_eq!(allowed_from_status("Cpus_allowed_list:\tbad\n"), None);
+            let from_fake = affinity_with(|| Err(std::io::Error::from_raw_os_error(libc::EPERM)), || Ok(fake_status.to_string())).unwrap();
+            assert_eq!(from_fake, sample);
+
+            // 3. Direct sched_getaffinity and /proc/thread-self/status agree
+            //    (when the host does not itself refuse sched_getaffinity).
+            let from_proc =
+                affinity_with(|| Err(std::io::Error::from_raw_os_error(libc::EPERM)), || std::fs::read_to_string("/proc/thread-self/status")).unwrap();
+            if let Ok(direct) = affinity_syscall() {
+                assert_eq!(direct, from_proc);
             }
+            assert_eq!(from_proc, affinity().unwrap());
+            assert_eq!(allowed_cpu_count(), core::num::NonZeroUsize::new(allowed().unwrap().len()));
+
+            // 4. When both syscall and status fail, preserve the original error.
+            let err =
+                affinity_with(|| Err(std::io::Error::from_raw_os_error(libc::EPERM)), || Err(std::io::Error::from_raw_os_error(libc::ENOENT))).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+            let err_missing = affinity_with(|| Err(std::io::Error::from_raw_os_error(libc::ENOSYS)), || Ok("Name:\tx\n".to_string())).unwrap_err();
+            assert_eq!(err_missing.raw_os_error(), Some(libc::ENOSYS));
+
+            // 5. Default thread count is capped by node or allowed CPUs without
+            //    calling allowed() when a node is already chosen.
+            let node2 = Node(cpu_set("0-1").unwrap());
+            assert_eq!(cap_default_threads(16, Some(&node2), || panic!("allowed() not needed with node")), 2);
+            assert_eq!(cap_default_threads(1, Some(&node2), || panic!("allowed() not needed with node")), 1);
+            assert_eq!(cap_default_threads(16, None, || core::num::NonZeroUsize::new(1)), 1);
+            assert_eq!(cap_default_threads(2, None, || core::num::NonZeroUsize::new(8)), 2);
+            assert_eq!(cap_default_threads(16, None, || None), 16);
+        }
+
+        #[test]
+        #[cfg(target_os = "linux")]
+        fn the_first_worker_binds_every_worker_to_a_pretended_node_without_binding_the_caller() {
+            let before = affinity().unwrap();
+            let cpus = bits(&before);
+            let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+            if cpus.len() < 4 || avail < 2 {
+                return;
+            }
+            // Sound: `before` is `len` readable bytes.
+            if unsafe { sched_setaffinity(0, core::mem::size_of::<Set>(), &before) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES)) {
+                    return;
+                }
+                panic!("sched_setaffinity failed unexpectedly: {err}");
+            }
+            // Choose every other allowed CPU and pretend a single shared L3
+            // cache so `places::take` never re-binds workers on multi-L3 hosts:
+            // every worker's mask must come from inheriting worker 1's node bind (#465).
+            let half_cpus: Vec<usize> = cpus.iter().copied().step_by(2).collect();
+            let half_list = half_cpus.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+            let half_mask = cpu_set(&half_list).unwrap();
+            assert!(PRETENDED.set(half_cpus.iter().map(|&cpu| Cpu { cpu, cache: 0, socket: 0 }).collect()).is_ok());
+            assert!(PRETENDED_NODE.set(Node(half_mask)).is_ok());
+            crate::initialize_multithreaded(None);
+            let expected_threads = avail.min(half_cpus.len());
+            assert_eq!(pool().threads, expected_threads);
+            let workers = pool().workers() + usize::from(pool().sme2);
+            let start = now();
+            while !(settled() && all_workers_parked()) {
+                assert!(now() - start < std::time::Duration::from_secs(10), "workers finish startup and park");
+                std::thread::yield_now();
+            }
+            assert_eq!(affinity().unwrap(), before, "initialization leaves the caller's mask alone");
+            let mut seen = 0;
+            for task in std::fs::read_dir("/proc/self/task").unwrap() {
+                let path = task.unwrap().path();
+                let name = std::fs::read_to_string(path.join("comm")).unwrap();
+                if !name.starts_with("blake3-worker-") && name.trim_end() != "blake3-sme2" {
+                    continue;
+                }
+                let status = std::fs::read_to_string(path.join("status")).unwrap();
+                let mask = cpu_set(status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap()).unwrap();
+                assert_eq!(mask, half_mask, "worker {} did not inherit pretended node mask", name.trim_end());
+                seen += 1;
+            }
+            assert_eq!(seen, workers);
+            assert!(seen > 0, "expected at least one bound worker");
         }
 
         /// The machine as the system describes it, read by `read` and read
@@ -2205,7 +2436,9 @@ pub(crate) mod places {
                 }
                 panic!("sched_setaffinity failed unexpectedly: {err}");
             }
-            confine_cli_thread();
+            if let Some(node) = Node::current() {
+                node.bind();
+            }
             let cpus = allowed().unwrap();
             if cpus.len() < 4 {
                 return;
@@ -2267,11 +2500,12 @@ pub(crate) mod places {
                 assert!(now() - started < std::time::Duration::from_secs(5), "the workers kept to each place: {:?} of {:?}", kept_to(), places.count);
                 std::thread::yield_now();
             }
+            let place0_cpus = bits(&places.cpus[0]).len();
             for me in 0..workers {
                 assert_eq!(
                     places.of_worker[me] as usize,
-                    usize::from(me + 1 >= cpus.len().div_ceil(2) && me + 1 < cpus.len()),
-                    "worker {me}: the starter's place first, then the other, then around"
+                    usize::from(me + 1 >= place0_cpus && me + 1 < cpus.len()),
+                    "worker {me}: the starter's place ({place0_cpus} CPUs) first, then the other, then around"
                 );
             }
             // At rest and settled: a worker in its place parks, and one
@@ -2296,7 +2530,8 @@ pub(crate) mod places {
             let base = now();
             TEST_CLOCK.with(|c| c.set(Some((base, std::time::Duration::ZERO, std::time::Duration::from_millis(1)))));
             let len = 3 << 20;
-            let learned = |kind: Kind, len: usize| LEARNED.with(|l| l.get()[kind as usize][class(len)]);
+            let learned = |kind: Kind, len: usize| LEARNED.with(|l| l[kind as usize][class(len)].get());
+            let snapshot_learned = || LEARNED.with(|l| l.each_ref().map(|row| row.each_ref().map(|c| c.get())));
             for job in 0..2 * TRIAL {
                 let plan = Plan::new(Kind::Tree, len, all);
                 let want_near = job >= TRIAL;
@@ -2326,20 +2561,16 @@ pub(crate) mod places {
             assert_eq!(learned(Kind::Tree, len).rate, [325, 651]);
             let mut other_class = learned(Kind::Tree, len);
             other_class.rate[Reach::All as usize] = 651;
-            LEARNED.with(|l| {
-                let mut all = l.get();
-                all[Kind::Tree as usize][class(len)] = other_class;
-                l.set(all);
-            });
+            LEARNED.with(|l| l[Kind::Tree as usize][class(len)].set(other_class));
             Plan::new(Kind::Tree, len / 4, all).done();
             Plan::new(Kind::Tree, len, all).done();
             assert_eq!(learned(Kind::Tree, len).rate, [325, 651]);
             // From FAR_LEN up: every thread's, and nothing learned.
-            let before = LEARNED.with(|l| l.get());
+            let before = snapshot_learned();
             let plan = Plan::new(Kind::Tree, FAR_LEN, all);
             assert_eq!((plan.threads, plan.near(), plan.learning.is_none()), (all, false, true));
             plan.done();
-            assert_eq!(LEARNED.with(|l| l.get()), before);
+            assert_eq!(snapshot_learned(), before);
             assert!(Plan::new(Kind::Tree, FAR_LEN - 1, all).learning.is_some());
             // Split Pipeline::batch learns its own kind (Kind::PipelineBatch).
             for job in 0..2 * TRIAL {
@@ -2366,6 +2597,23 @@ pub(crate) mod places {
                 }
             }
             assert!(nears >= 2, "a trial tries near: two jobs at the least, where the second finds it hopeless");
+            // M6 control: a mixed collection [256 KiB, 512 KiB, 256 KiB] charges
+            // Kind::Each for only the 512 KiB of small items (not the 1 MiB total)
+            // and hashes the 512 KiB large item separately under Kind::Tree.
+            let small_a = &input[..(256 << 10) / 64];
+            let big = &input[(256 << 10) / 64..(768 << 10) / 64];
+            let small_b = &input[(768 << 10) / 64..(1024 << 10) / 64];
+            let each_before_512k = learned(Kind::Each, 512 << 10);
+            let each_before_1m = learned(Kind::Each, 1 << 20);
+            let tree_before_512k = learned(Kind::Tree, 512 << 10);
+            let mut outs = [[0u8; crate::OUT_LEN]; 3];
+            crate::throughput::hash_each_multithreaded(crate::Mode::Plain, &[(small_a, 256 << 10), (big, 512 << 10), (small_b, 256 << 10)], &mut outs);
+            assert_eq!(outs[0], *crate::convenience::hash(crate::throughput::Block::bytes(small_a)).as_bytes());
+            assert_eq!(outs[1], *crate::convenience::hash(crate::throughput::Block::bytes(big)).as_bytes());
+            assert_eq!(outs[2], *crate::convenience::hash(crate::throughput::Block::bytes(small_b)).as_bytes());
+            assert_ne!(learned(Kind::Each, 512 << 10), each_before_512k, "Each must charge small_bytes (512 KiB)");
+            assert_eq!(learned(Kind::Each, 1 << 20), each_before_1m, "Each must not charge total bytes (1 MiB)");
+            assert_ne!(learned(Kind::Tree, 512 << 10), tree_before_512k, "large item must charge Tree (512 KiB)");
         }
 
         /// A machine of `sockets` sockets, each of `caches` caches of
@@ -2782,8 +3030,51 @@ static POOL: OnceLock<Pool> = OnceLock::new();
 /// handler, `pthread_atfork`'s child): the child has none of them.
 static FORKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn mark_forked() {
     FORKED.store(true, Ordering::Relaxed);
+}
+
+// Thread-local test override so unit tests running in a real multi-worker
+// pool process (`threads > 1`) can verify `pool()`'s rejection path on the
+// calling thread without setting process-wide `FORKED` under live workers.
+#[cfg(test)]
+std::thread_local! {
+    static TEST_THREAD_FORKED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Whether `mark_forked` has recorded a post-pool `fork()` in this process.
+#[inline]
+pub(crate) fn is_forked() -> bool {
+    #[cfg(test)]
+    if TEST_THREAD_FORKED.with(core::cell::Cell::get) {
+        return true;
+    }
+    FORKED.load(Ordering::Relaxed)
+}
+
+/// RAII guard that marks the calling thread as forked for unit tests and
+/// clears the override on drop so later cleanup (such as `Pipeline::drop`)
+/// runs cleanly in a real multi-worker pool process.
+#[cfg(test)]
+pub(crate) struct ForkedForTestGuard {
+    prev: bool,
+}
+
+#[cfg(test)]
+impl Drop for ForkedForTestGuard {
+    fn drop(&mut self) {
+        TEST_THREAD_FORKED.with(|f| f.set(self.prev));
+    }
+}
+
+/// Mark the calling thread as forked in a normal un-forked test subprocess so
+/// panic diagnostics and rejection paths can be verified on a real multi-worker
+/// pool without running non-async-signal-safe Rust code after `fork()`.
+#[cfg(test)]
+pub(crate) fn mark_forked_for_test() -> ForkedForTestGuard {
+    let prev = TEST_THREAD_FORKED.with(|f| f.replace(true));
+    ForkedForTestGuard { prev }
 }
 
 /// A multithreaded call or stream in a forked child: the threads it would
@@ -2793,13 +3084,13 @@ extern "C" fn mark_forked() {
 fn forked() -> ! {
     panic!(
         "blake3-servil: this process was forked after initialize_multithreaded started its threads, and a forked child has none: \
-         initialize the pool in the process that hashes, after any fork (single-threaded calls work anywhere)"
+         fork before starting threads, or exec in the child and initialize in the new process"
     )
 }
 
 /// Whether every worker is parked, and the SME2 thread where there is
 /// one: false before the pool exists, and until every one of its threads
-/// has started and found nothing to do ([`crate::__all_workers_parked`],
+/// has started and found nothing to do ([`crate::__private::all_workers_parked`],
 /// for tests: the SME2 thread's start, its name freed as it begins, fell
 /// inside a test's allocation window when only the workers were waited for).
 pub(crate) fn all_workers_parked() -> bool {
@@ -2824,7 +3115,7 @@ pub(crate) fn pool_has_workers() -> bool {
 #[inline]
 fn pool() -> &'static Pool {
     match POOL.get() {
-        Some(_) if FORKED.load(Ordering::Relaxed) => forked(),
+        Some(_) if is_forked() => forked(),
         Some(pool) => pool,
         None => no_pool(),
     }
@@ -2920,7 +3211,7 @@ impl Pool {
 
     /// Wake workers for `wanted` pieces of new work (crate::park).
     pub(crate) fn wake_for(&self, wanted: usize) {
-        self.park.wake_for(wanted, self.workers());
+        self.park.wake_for(wanted);
     }
 
     /// The pool's workers: every thread but the calling one.
@@ -3019,20 +3310,84 @@ pub(crate) mod sources {
 
     /// Sources registered at once. A stream or a job that finds none free
     /// is hashed on its own thread.
-    const SLOTS: usize = 64;
+    pub(super) const SLOTS: usize = 64;
 
     static REGISTERED: [AtomicPtr<Source>; SLOTS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; SLOTS];
     static ACTIVE: AtomicU64 = AtomicU64::new(0);
     /// Pipelines open: workers spin a while for more work only when some are.
-    static OPEN: OwnLine<AtomicUsize> = OwnLine(AtomicUsize::new(0));
+    static OPEN: Aligned128<AtomicUsize> = Aligned128(AtomicUsize::new(0));
 
     /// Bit 63 of an action's `arg`: whether the SME2 thread runs it under
     /// the SME2 turn (a subtree of 16 KiB or more) rather than on NEON.
     pub(crate) const ACTION_SME2: u64 = 1 << 63;
 
-    pub(crate) use crate::source::{Item, Source};
+    use crate::action_ring::Action;
+
+    #[repr(align(128))]
+    pub(crate) struct Source {
+        claimed: Aligned128<AtomicUsize>,
+        /// A pipeline's actions (`with_actions`), publication `p`'s at
+        /// `p % len`; empty for a caller's jobs.
+        actions: Box<[Action]>,
+        /// Typed runner bound once for action sources (`None` for job sources).
+        action_run: Option<unsafe fn(*const (), u64, bool)>,
+        /// A caller's current job and its first number; the job stays the
+        /// claimed numbers' until `finish.finished` passes them.
+        job: AtomicPtr<Job<'static>>,
+        base: AtomicUsize,
+        /// Whether the current job stays with the workers of its caller's
+        /// place (a job under FAR_LEN, where workers have places).
+        near: core::sync::atomic::AtomicBool,
+        /// What is published and what is finished, and the handshake
+        /// between the waiting caller and the worker finishing its last
+        /// piece (crate::finish, which Loom checks).
+        finish: crate::finish::Finish,
+    }
+
+    // `Send` and `Sync` are derived automatically by the compiler because every
+    // field of `Source` is atomic, a function pointer, or `Finish` (`Send + Sync`).
+    #[cfg(test)]
+    const _: fn() = || {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Source>();
+    };
+
+    /// What a claim takes: a stream's task, a pipeline's action, or a run
+    /// of a job's pieces (`n` from `index`, consecutive).
+    pub(crate) enum Item {
+        Action { run: unsafe fn(*const (), u64, bool), context: *const (), arg: u64 },
+        Pieces(*const Job<'static>, usize, usize),
+    }
 
     impl Source {
+        /// A source for a calling thread's one-shot jobs.
+        pub(crate) fn new() -> Source {
+            Source {
+                claimed: Aligned128(AtomicUsize::new(0)),
+                actions: Box::new([]),
+                action_run: None,
+                job: AtomicPtr::new(core::ptr::null_mut()),
+                base: AtomicUsize::new(0),
+                near: core::sync::atomic::AtomicBool::new(false),
+                finish: crate::finish::Finish::new(),
+            }
+        }
+
+        /// A source with `actions` slots and a fixed `run` handler for a pipeline's items.
+        pub(crate) fn with_actions(actions: usize, run: unsafe fn(*const (), u64, bool)) -> Source {
+            assert!(actions > 0, "an action source has at least one slot");
+            Source { actions: (0..actions).map(|_| Action::empty()).collect(), action_run: Some(run), ..Self::new() }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn actions_len(&self) -> usize {
+            self.actions.len()
+        }
+
+        fn carries_tasks(&self) -> bool {
+            !self.actions.is_empty()
+        }
+
         /// Register for the workers: the slot, or None when all are taken.
         pub(crate) fn register(&'static self) -> Option<usize> {
             let ptr = self as *const Source as *mut Source;
@@ -3044,6 +3399,148 @@ pub(crate) mod sources {
         pub(crate) fn unregister(slot: usize) {
             ACTIVE.fetch_and(!(1 << slot), Ordering::SeqCst);
             REGISTERED[slot].store(core::ptr::null_mut(), Ordering::SeqCst);
+        }
+
+        /// Publish one or more pipeline actions in order with one Release
+        /// store and one fence, then wake parked workers only where awake
+        /// workers fall short of the items waiting.
+        ///
+        /// # Safety
+        ///
+        /// This source must be an action source with a single publisher at a
+        /// time, and every `(context, arg)` pair published must be safe for the
+        /// source's bound runner to invoke once with its `use_sme2` flag.
+        pub(crate) unsafe fn publish_actions(&self, context: *const (), args: &[u64], near: bool) {
+            crate::action_ring::publish_slice(&self.actions, &self.finish.published, &self.claimed, context, args, near);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let pool = pool();
+            if pool.sme2 {
+                wake_sme2();
+            }
+            wake_on_publish(&pool.park, self);
+        }
+
+        /// Whether the action currently at the head of this source's waiting
+        /// ring prefers local-cache speculative wakes.
+        pub(crate) fn front_action_near(&self) -> bool {
+            let c = self.claimed.load(Ordering::Acquire);
+            let p = self.finish.published.load(Ordering::Acquire);
+            c < p && self.actions[c % self.actions.len()].near.load(Ordering::Relaxed)
+        }
+
+        /// Number of action tickets published to this source so far.
+        #[cfg(test)]
+        pub(crate) fn published_count(&self) -> usize {
+            self.finish.published.load(Ordering::Acquire)
+        }
+
+        /// The `near` wake hints written into every action ticket published in
+        /// `from..self.published_count()` (head through tail), independent of
+        /// whether workers already claimed them.
+        #[cfg(test)]
+        pub(crate) fn published_nears(&self, from: usize) -> Vec<bool> {
+            let p = self.finish.published.load(Ordering::Acquire);
+            let cap = self.actions.len();
+            assert!(p >= from && p - from <= cap, "published action range exceeds ring capacity");
+            (from..p).map(|idx| self.actions[idx % cap].near.load(Ordering::Relaxed)).collect()
+        }
+
+        /// Run one unclaimed action from this source on the calling thread,
+        /// if any remains.
+        pub(crate) fn run_waiting_action(&self) -> bool {
+            match self.take() {
+                Some(Item::Action { run, context, arg }) => {
+                    // Sound: `publish_actions` published live `(context, arg)` valid until completion for `self.action_run`.
+                    unsafe { run(context, arg & !ACTION_SME2, false) };
+                    true
+                }
+                Some(_) => unreachable!("an action source carries actions"),
+                None => false,
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn own_for_test(&self) {
+            self.finish.own();
+        }
+
+        /// Make `job` the caller's current job, its pieces `0..own` the
+        /// caller's own: the number `finished` must reach when it is done.
+        ///
+        /// # Safety
+        ///
+        /// This source must be a single-publisher job source, `own <= pieces`,
+        /// and `job` (along with all buffers its pieces read/write) must stay
+        /// valid until `self.wait(target)` returns.
+        pub(crate) unsafe fn publish_job(&self, job: *mut Job<'static>, pieces: usize, own: usize, near: bool) -> usize {
+            let base = self.finish.published.load(Ordering::Relaxed);
+            // Debug-only: `Source` holds exclusive ownership between sequential jobs.
+            debug_assert_eq!(self.finish.finished_count(), base, "the last job is finished");
+            let target = base.checked_add(pieces).expect("Source job counter overflow");
+            assert!(target < crate::finish::SLEEPING, "Source job counter reached Finish::SLEEPING limit");
+            self.near.store(near, Ordering::Relaxed);
+            self.job.store(job, Ordering::Relaxed);
+            self.base.store(base, Ordering::Relaxed);
+            // No worker can claim a number yet (claimed == published), so
+            // this store alone moves `claimed` past the caller's own pieces.
+            self.claimed.store(base + own, Ordering::Relaxed);
+            self.finish.published.store(target, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            target
+        }
+
+        /// Claim the next published item, if any.
+        pub(crate) fn take(&self) -> Option<Item> {
+            if let Some(run) = self.action_run {
+                let (_, context, arg) = crate::action_ring::take_one(&self.actions, &self.finish.published, &self.claimed)?;
+                return Some(Item::Action { run, context, arg });
+            }
+            let mut c = self.claimed.load(Ordering::Acquire);
+            loop {
+                let p = self.finish.published.load(Ordering::Acquire);
+                if c >= p {
+                    return None;
+                }
+                let n = Self::run_len(p - c, pool().threads);
+                match self.claimed.compare_exchange_weak(c, c + n, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return Some(Item::Pieces(self.job.load(Ordering::Relaxed), c - self.base.load(Ordering::Relaxed), n)),
+                    Err(now) => c = now,
+                }
+            }
+        }
+
+        /// Get the number of pieces one claim takes of `waiting` pieces of a
+        /// job shared by `threads` threads: a 2 * threads-th of what waits,
+        /// one at least, so runs shrink toward the end (guided
+        /// self-scheduling).
+        fn run_len(waiting: usize, threads: usize) -> usize {
+            (waiting / (2 * threads)).max(1)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn run_len_for_tests(waiting: usize, threads: usize) -> usize {
+            Self::run_len(waiting, threads)
+        }
+
+        fn waiting(&self) -> usize {
+            self.finish.published.load(Ordering::Acquire).saturating_sub(self.claimed.load(Ordering::Acquire))
+        }
+
+        /// Wake a parked worker for a task this stream has published that no
+        /// thread has taken: `publish` wakes one for the second task in
+        /// waiting, expecting the caller to take a lone one, and a caller
+        /// that only collects never does (it waited forever, the workers
+        /// asleep: the C API's stream test on an i7-12700K and on GitHub's
+        /// 4-CPU runners; Devon Jonte, #99). Always calls `wake_one()` (which
+        /// tries the caller's place first and still wakes a remote parked
+        /// worker if local workers are busy) so sleeping external executors
+        /// always make progress.
+        pub(crate) fn wake_for_waiting(&self) {
+            let pool = pool();
+            if self.waiting() > 0 {
+                noted(Noted::WakeTry);
+                pool.park.wake_one();
+            }
         }
 
         /// Whether `slot`'s bit is set in ACTIVE, the word the workers scan
@@ -3058,35 +3555,27 @@ pub(crate) mod sources {
         pub(crate) fn registered(slot: usize) -> bool {
             !REGISTERED[slot].load(Ordering::SeqCst).is_null()
         }
-    }
 
-    /// After `Source::publish_actions`: the SME2 thread told, and a parked
-    /// worker woken where two or more items wait.
-    pub(crate) fn wake_after_publish(source: &Source) {
-        let pool = pool();
-        if pool.sme2 {
-            wake_sme2();
+        /// Count `n` of the caller's job's pieces finished (their outputs
+        /// written before); the last one wakes a caller parked for it.
+        pub(crate) fn finished(&self, n: usize) {
+            self.finish.finished(n);
         }
-        if source.waiting() >= 2 {
-            wake_speculative(&pool.park, source.front_action_near());
+
+        /// Wait until `finished` reaches `target`: polling for
+        /// SPIN_BEFORE_SLEEP, then parked until the worker finishing the
+        /// last piece unparks this thread.
+        pub(crate) fn wait(&self, target: usize) {
+            let started = now();
+            let mut yielded = started;
+            self.finish.wait(target, || keeps_polling(started, &mut yielded));
         }
-    }
-
-    /// `Source::wake_for_waiting`'s wake.
-    pub(crate) fn wake_one_for_waiting() {
-        noted(Noted::WakeTry);
-        pool().park.wake_one();
-    }
-
-    /// The pool's threads (a job's runs are cut by them).
-    pub(crate) fn threads() -> usize {
-        pool().threads
     }
 
     /// One poll of a caller waiting for its pieces: a pause (yielding the
     /// CPU every YIELD_EVERY), and whether to poll on, which it does for
     /// SPIN_BEFORE_SLEEP from `started` before it sleeps.
-    pub(crate) fn keeps_polling(started: std::time::Instant, yielded: &mut std::time::Instant) -> bool {
+    fn keeps_polling(started: std::time::Instant, yielded: &mut std::time::Instant) -> bool {
         poll_pause(yielded);
         now() - started < SPIN_BEFORE_SLEEP
     }
@@ -3156,7 +3645,7 @@ pub(crate) mod sources {
     /// The slot of the first registered source for which `f` says yes, in
     /// a walk of the slots from `start` up and then of those below it.
     fn find_from(start: usize, mut f: impl FnMut(&'static Source) -> bool) -> Option<usize> {
-        let mut active = ACTIVE.load(Ordering::SeqCst).rotate_right(u32::from(start.to_le_bytes()[0]));
+        let mut active = ACTIVE.load(Ordering::SeqCst).rotate_right(u32::try_from(start).expect("start fits in u32"));
         while active != 0 {
             let slot = (active.trailing_zeros() as usize + start) % SLOTS;
             active &= active - 1;
@@ -3222,11 +3711,25 @@ pub(crate) mod sources {
         if in_turn {
             // The slot after this one (after the last, the first: the
             // walk takes its start round).
-            *turn = Turn { taken: 0, cursor: u32::from((slot + 1).to_le_bytes()[0]) };
+            *turn = Turn { taken: 0, cursor: u32::try_from(slot + 1).expect("slot + 1 fits in u32") };
         } else {
             turn.taken += 1;
         }
         true
+    }
+
+    /// Speculative wake on action publication: at 2+ waiting actions, wakes
+    /// via `wake_speculative`; at 1 waiting action on a multi-place topology,
+    /// wakes one local worker when the caller's own cache place has zero awake
+    /// workers so concurrent callers on separate L3 caches do not serialize
+    /// behind a remote worker (BLAKE3 #556).
+    fn wake_on_publish(park: &crate::park::Park, source: &Source) {
+        let waiting = source.waiting();
+        if waiting >= 2 {
+            wake_speculative(park, source.front_action_near());
+        } else if waiting == 1 {
+            park.wake_if_place_asleep();
+        }
     }
 
     /// Speculative publication / worker-chain wake: prefers the waker's own
@@ -3254,9 +3757,8 @@ pub(crate) mod sources {
         }
         match item {
             Item::Action { run, context, arg } => {
-                // Sound: `publish_actions` stored an `unsafe fn(*const (), u64, Platform)` function pointer and live `context` valid until completion.
-                let f: unsafe fn(*const (), u64, Platform) = unsafe { core::mem::transmute(run) };
-                unsafe { f(context as *const (), arg & !ACTION_SME2, pool_platform()) };
+                // Sound: `publish_actions` published live `(context, arg)` valid until completion for this source's runner.
+                unsafe { run(context, arg & !ACTION_SME2, false) };
             }
             Item::Pieces(job, index, n) => {
                 // Sound: the job lives until its pieces are finished,
@@ -3303,10 +3805,10 @@ pub(crate) mod sources {
         #[test]
         fn test_take_stream_item_claims_from_registered_action_source() {
             crate::initialize_multithreaded(core::num::NonZeroUsize::new(1));
-            unsafe fn noop(_: *const (), _: u64, _: Platform) {}
-            let source: &'static Source = &*Box::leak(Box::new(Source::with_actions(4)));
+            unsafe fn noop(_: *const (), _: u64, _: bool) {}
+            let source: &'static Source = &*Box::leak(Box::new(Source::with_actions(4, noop)));
             let slot = source.register().expect("a free slot");
-            unsafe { source.publish_actions(noop, core::ptr::null(), &[77], false) };
+            unsafe { source.publish_actions(core::ptr::null(), &[77], false) };
             let item = take_stream_item();
             Source::unregister(slot);
             assert!(matches!(item, Some(Item::Action { arg: 77, .. })));
@@ -3322,8 +3824,9 @@ pub(crate) mod sources {
             // Made-up items (no job, an unwritten ring): safe only because
             // nothing here starts the pool, so no worker takes one (see
             // test_a_worker_serves_the_lowest_source_until_it_is_empty).
+            unsafe fn noop(_: *const (), _: u64, _: bool) {}
             let job: &'static Source = &*Box::leak(Box::new(Source::new()));
-            let stream: &'static Source = &*Box::leak(Box::new(Source::with_actions(4)));
+            let stream: &'static Source = &*Box::leak(Box::new(Source::with_actions(4, noop)));
             let slots = [job.register().expect("a free slot"), stream.register().expect("a free slot")];
             assert!(!visible(false) && !visible(true), "nothing published: nothing visible");
             assert!(!stays(true) && !stays(false), "no work, and no places settled (no pool here): a worker parks");
@@ -3356,28 +3859,28 @@ pub(crate) mod sources {
         #[test]
         #[should_panic(expected = "a source's actions hold every item not yet taken")]
         fn a_publication_past_actions_capacity_is_stopped() {
-            unsafe fn noop(_: *const (), _: u64, _: Platform) {}
+            unsafe fn noop(_: *const (), _: u64, _: bool) {}
             crate::initialize_multithreaded(core::num::NonZeroUsize::new(1));
-            let source = Source::with_actions(2);
+            let source = Source::with_actions(2, noop);
             unsafe {
-                source.publish_actions(noop, core::ptr::null(), &[1, 2], false);
-                source.publish_actions(noop, core::ptr::null(), &[3], false);
+                source.publish_actions(core::ptr::null(), &[1, 2], false);
+                source.publish_actions(core::ptr::null(), &[3], false);
             }
         }
 
         #[test]
         #[cfg(not(shuttle))]
         fn action_near_hint_is_per_ticket_across_mixed_publications() {
-            unsafe fn noop(_: *const (), _: u64, _: Platform) {}
+            unsafe fn noop(_: *const (), _: u64, _: bool) {}
             let _ = pool();
-            let source = Source::with_actions(8);
+            let source = Source::with_actions(8, noop);
             assert!(!source.front_action_near(), "empty source has no front action");
 
             // Near batch followed by a far room/group action: earlier near
             // items keep near=true until all of them are claimed, then the
             // trailing far item observes near=false.
-            unsafe { source.publish_actions(noop, core::ptr::null(), &[101, 102, 103], true) };
-            unsafe { source.publish_actions(noop, core::ptr::null(), &[200], false) };
+            unsafe { source.publish_actions(core::ptr::null(), &[101, 102, 103], true) };
+            unsafe { source.publish_actions(core::ptr::null(), &[200], false) };
             assert!(source.front_action_near(), "head 101 stays near after trailing far publish");
             assert!(source.take().is_some());
             assert!(source.front_action_near(), "head 102 stays near");
@@ -3390,8 +3893,8 @@ pub(crate) mod sources {
 
             // Far large batch followed by a near batch: earlier far items keep
             // near=false until drained, then the trailing near item sees true.
-            unsafe { source.publish_actions(noop, core::ptr::null(), &[301, 302], false) };
-            unsafe { source.publish_actions(noop, core::ptr::null(), &[400], true) };
+            unsafe { source.publish_actions(core::ptr::null(), &[301, 302], false) };
+            unsafe { source.publish_actions(core::ptr::null(), &[400], true) };
             assert!(!source.front_action_near(), "head 301 stays far after trailing near publish");
             assert!(source.take().is_some());
             assert!(!source.front_action_near(), "head 302 stays far");
@@ -3403,7 +3906,7 @@ pub(crate) mod sources {
             // Fill a full ring of near=true items and drain all of them so
             // slot `claimed % len` still holds `near == true` from the prior
             // lap: an empty source (`c == p`) must still return false.
-            unsafe { source.publish_actions(noop, core::ptr::null(), &[1, 2, 3, 4, 5, 6, 7, 8], true) };
+            unsafe { source.publish_actions(core::ptr::null(), &[1, 2, 3, 4, 5, 6, 7, 8], true) };
             for _ in 0..8 {
                 assert!(source.front_action_near());
                 assert!(source.take().is_some());
@@ -3427,8 +3930,8 @@ pub(crate) mod sources {
                 || PLACE_HERE.with(|p| p.get()),
             );
             PLACE_HERE.with(|p| p.set(0));
-            unsafe { source.publish_actions(noop, core::ptr::null(), &[1, 2], true) };
-            unsafe { source.publish_actions(noop, core::ptr::null(), &[3], false) };
+            unsafe { source.publish_actions(core::ptr::null(), &[1, 2], true) };
+            unsafe { source.publish_actions(core::ptr::null(), &[3], false) };
             assert_eq!(park.parked_count(), 2);
             wake_speculative(&park, source.front_action_near());
             assert_eq!(park.parked_count(), 2, "speculative near wake keeps remote workers parked");
@@ -3445,16 +3948,51 @@ pub(crate) mod sources {
         }
 
         #[test]
+        #[cfg(not(shuttle))]
+        fn wake_on_publish_wakes_asleep_place_at_one_waiting_and_never_at_zero() {
+            unsafe fn noop(_: *const (), _: u64, _: bool) {}
+            std::thread_local! {
+                static PLACE_HERE: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+            }
+            let source = Source::with_actions(4, noop);
+            let park = crate::park::test::park_with(4, 4, &[2, 3]);
+            // Place 0 = {0, 1} (awake), Place 1 = {2, 3} (both parked).
+            park.set_places(
+                vec![vec![0b0011u64].into_boxed_slice(), vec![0b1100u64].into_boxed_slice()].into_boxed_slice(),
+                vec![vec![0b1111u64].into_boxed_slice(), vec![0b1111u64].into_boxed_slice()].into_boxed_slice(),
+                || PLACE_HERE.with(|p| p.get()),
+            );
+            PLACE_HERE.with(|p| p.set(1));
+            // Zero waiting: wakes nobody even though place 1 is asleep.
+            wake_on_publish(&park, &source);
+            assert_eq!(park.parked_count(), 2, "zero waiting must not wake an asleep place");
+
+            // One waiting: wakes exactly one local worker in asleep place 1,
+            // and leaves the second local worker parked on re-check.
+            unsafe { source.publish_actions(core::ptr::null(), &[1], false) };
+            wake_on_publish(&park, &source);
+            assert_eq!(park.parked_count(), 1, "one waiting wakes one local worker in an asleep place");
+            wake_on_publish(&park, &source);
+            assert_eq!(park.parked_count(), 1, "once a local worker is awake, one waiting wakes nobody");
+
+            // Two waiting with far hint: wakes the remaining worker via wake_speculative.
+            unsafe { source.publish_actions(core::ptr::null(), &[2], false) };
+            wake_on_publish(&park, &source);
+            assert_eq!(park.parked_count(), 0, "two waiting triggers speculative wake");
+            assert!(source.take().is_some() && source.take().is_some());
+        }
+
+        #[test]
         fn actions_len_and_run_waiting_action_execute_queued_action() {
-            unsafe fn set_val(ctx: *const (), arg: u64, _: Platform) {
+            unsafe fn set_val(ctx: *const (), arg: u64, _: bool) {
                 unsafe { (*(ctx as *const AtomicU64)).store(arg, Ordering::SeqCst) };
             }
             let _ = pool();
-            let source = Source::with_actions(3);
+            let source = Source::with_actions(3, set_val);
             assert_eq!(source.actions_len(), 3);
             assert!(!source.run_waiting_action());
             let flag = AtomicU64::new(0);
-            unsafe { source.publish_actions(set_val, (&flag as *const AtomicU64).cast(), &[42 | ACTION_SME2], false) };
+            unsafe { source.publish_actions((&flag as *const AtomicU64).cast(), &[42 | ACTION_SME2], false) };
             assert!(source.run_waiting_action());
             assert_eq!(flag.load(Ordering::SeqCst), 42, "ACTION_SME2 bit stripped before running");
             assert!(!source.run_waiting_action());
@@ -3559,50 +4097,62 @@ pub(crate) mod sources {
             use core::sync::atomic::AtomicBool;
             struct State {
                 low: &'static Source,
+                publish_lock: std::sync::Mutex<()>,
                 stop: AtomicBool,
                 low_runs: AtomicU64,
                 high_ran: AtomicBool,
             }
-            unsafe fn run_low(ctx: *const (), _arg: u64, _platform: Platform) {
+            unsafe fn run_low(ctx: *const (), _arg: u64, _use_sme2: bool) {
                 // Sound: `ctx` points to a leaked `'static State`.
                 let st = unsafe { &*(ctx as *const State) };
                 st.low_runs.fetch_add(1, Ordering::Relaxed);
+                // Serialize republishing: on SME2 CPUs `blake3-sme2` runs beside
+                // worker 0, and `Source::publish_actions` is single-publisher.
+                let _guard = st.publish_lock.lock().unwrap();
                 if !st.stop.load(Ordering::Acquire) {
-                    // Sound: `run_low` matches `unsafe fn(*const (), u64, Platform)` and
-                    // `low` has capacity 4 with at most 2 items in flight.
-                    unsafe { st.low.publish_actions(run_low, ctx, &[1], false) };
+                    // Sound: serialized by `publish_lock`; `low` has capacity 4
+                    // with at most 3 circulating tickets (1..=3 unclaimed).
+                    unsafe { st.low.publish_actions(ctx, &[1], false) };
                 }
             }
-            unsafe fn run_high(ctx: *const (), _arg: u64, _platform: Platform) {
+            unsafe fn run_high(ctx: *const (), _arg: u64, _use_sme2: bool) {
                 // Sound: `ctx` points to a leaked `'static State`.
                 let st = unsafe { &*(ctx as *const State) };
                 st.stop.store(true, Ordering::Release);
                 st.high_ran.store(true, Ordering::Release);
             }
 
-            // Two threads (1 caller + 1 worker): only the single worker serves
-            // these sources, so if `Pool::serve` reset `Turn` each iteration
-            // `low` would monopolize it forever and `high` would never run.
+            // Two threads (1 caller + 1 ordinary worker, plus `blake3-sme2` on
+            // SME2 CPUs): `blake3-sme2` scans from slot 0 without a `Turn`, so
+            // while `low` stays continuously nonempty only `Pool::serve`'s
+            // persistent `Turn` lets the ordinary worker rotate to `high`.
             crate::initialize_multithreaded(core::num::NonZeroUsize::new(2));
-            if pool().workers() == 0 {
-                return;
+            let low: &'static Source = Box::leak(Box::new(Source::with_actions(4, run_low)));
+            let high: &'static Source = Box::leak(Box::new(Source::with_actions(2, run_high)));
+            let state: &'static State = Box::leak(Box::new(State {
+                low,
+                publish_lock: std::sync::Mutex::new(()),
+                stop: AtomicBool::new(false),
+                low_runs: AtomicU64::new(0),
+                high_ran: AtomicBool::new(false),
+            }));
+            let ctx = (state as *const State).cast::<()>();
+            // Seed both sources BEFORE registering them so:
+            // (a) no worker can scan past an empty `low` slot and hit `high` on
+            //     its first walk without taking a fair turn;
+            // (b) initial publication completes before any worker callback can
+            //     call `low.publish_actions`, satisfying single-publisher
+            //     exclusion literally.
+            // 3 circulating tickets keep `low` nonempty even when worker 0 and
+            // `blake3-sme2` both hold a callback concurrently.
+            // Sound: `run_low` / `run_high` match the action ABI and `ctx` is `'static`.
+            unsafe {
+                low.publish_actions(ctx, &[1, 2, 3], false);
+                high.publish_actions(ctx, &[9], false);
             }
-            let low: &'static Source = Box::leak(Box::new(Source::with_actions(4)));
-            let high: &'static Source = Box::leak(Box::new(Source::with_actions(2)));
             let low_slot = low.register().expect("low slot");
             let high_slot = high.register().expect("high slot");
             assert!(low_slot < high_slot, "low slot ({low_slot}) must precede high slot ({high_slot})");
-            let state: &'static State =
-                Box::leak(Box::new(State { low, stop: AtomicBool::new(false), low_runs: AtomicU64::new(0), high_ran: AtomicBool::new(false) }));
-            let ctx = (state as *const State).cast::<()>();
-            // Seed `low` with 2 items so it stays continuously nonempty as the
-            // worker drains one and immediately republishes another, plus 1
-            // item on `high`.
-            // Sound: `run_low` / `run_high` match the action ABI and `ctx` is `'static`.
-            unsafe {
-                low.publish_actions(run_low, ctx, &[1, 2], false);
-                high.publish_actions(run_high, ctx, &[9], false);
-            }
             pool().park.wake_one();
             let deadline = now() + std::time::Duration::from_secs(5);
             while !state.high_ran.load(Ordering::Acquire) {
@@ -3706,7 +4256,6 @@ pub(crate) const TASK_LEN: usize = 64 * CHUNK_LEN;
 /// A gathered group of up to [`MEMBERS`] short messages (or small batches of
 /// one message length), hashed side by side via [`Task::run_members`].
 pub(crate) struct Task {
-    pub(crate) len: usize,
     pub(crate) batch: Option<(usize, usize)>,
     pub(crate) members: usize,
     pub(crate) member: [Member; MEMBERS],
@@ -3731,7 +4280,7 @@ unsafe impl Send for Task {}
 impl Task {
     /// An empty task of short messages, or batches of one `(message_len, slot)` shape.
     pub(crate) fn members(batch: Option<(usize, usize)>) -> Task {
-        Task { len: 0, batch, members: 0, member: [NO_MEMBER; MEMBERS] }
+        Task { batch, members: 0, member: [NO_MEMBER; MEMBERS] }
     }
 }
 
@@ -3750,7 +4299,7 @@ impl Task {
     /// messages padded to `slot = BLOCK_LEN` — with trailing slot bytes zeroed),
     /// and `m.out` must point to non-overlapping writable output space for the
     /// member's digest(s) until completion is published.
-    pub(crate) unsafe fn run_members(&self, tree: &TreeHasher, platform: Platform) {
+    pub(crate) unsafe fn run_members(&self, tree: &TreeHasher) {
         let members = &self.member[..self.members];
         if let Some((message_len, slot)) = self.batch {
             for m in members {
@@ -3761,8 +4310,8 @@ impl Task {
                 let digests = unsafe { core::slice::from_raw_parts_mut(m.out as *mut [u8; crate::OUT_LEN], count) };
                 // Sound: the Pipeline keeps a validated `Prepared` batch's
                 // slots alive until the group publishes `completed_epoch`.
-                let part = unsafe { crate::throughput::Part::from_checked_slots(bytes, message_len, slot) };
-                tree.hash_many_on(platform, &part, digests);
+                let part = unsafe { blake3_servil_core::__private::part_from_checked_slots(bytes, message_len, slot) };
+                tree.hash_many(&part, digests);
             }
             return;
         }
@@ -3776,13 +4325,13 @@ impl Task {
             // Sound: each member has its own output, kept until completion.
             unsafe { members[i].out.cast::<[u8; crate::OUT_LEN]>().write(digest) };
         };
-        if tree.try_hash_group_on(platform, members.len(), input, output) {
+        if members.len() >= 2 && blake3_servil_core::__private::tree_try_hash_group(tree, members.len(), input, output) {
             crate::ran(crate::Ran::EqualMembers);
             return;
         }
         crate::ran(crate::Ran::MemberAlone);
         for i in 0..members.len() {
-            output(i, *tree.hash_on(platform, input(i)).as_bytes());
+            output(i, *tree.hash(input(i)).as_bytes());
         }
     }
 }
@@ -3804,21 +4353,15 @@ fn sme2_serve() -> ! {
     assert!(SME2_THREAD.set(std::thread::current()).is_ok(), "one SME2 thread");
     // Prepare the flat-walk scratch before reporting parked, so the
     // first task on this worker allocates nothing.
-    #[cfg(blake3_sme2)]
-    blake3_servil_core::thread_support::prepare_sme2_scratch();
+    #[cfg(target_arch = "aarch64")]
+    blake3_servil_core::__private::prepare_sme2_scratch();
     loop {
         if let Some(item) = sources::take_stream_item() {
             match item {
                 sources::Item::Action { run, context, arg } => {
-                    // Sound: `publish_actions` stored an `unsafe fn(*const (), u64, Platform)` function pointer and live `context` valid until completion.
-                    let f: unsafe fn(*const (), u64, Platform) = unsafe { core::mem::transmute(run) };
-                    if arg & sources::ACTION_SME2 == 0 {
-                        unsafe { f(context as *const (), arg, pool_platform()) };
-                    } else {
-                        let turn = Sme2Turn::take(Platform::detect(), true);
-                        unsafe { f(context as *const (), arg & !sources::ACTION_SME2, turn.platform()) };
-                        drop(turn);
-                    }
+                    let sme2 = arg & sources::ACTION_SME2 != 0;
+                    // Sound: `publish_actions` published live `(context, arg)` valid until completion for this source's runner.
+                    unsafe { run(context, arg & !sources::ACTION_SME2, sme2) };
                 }
                 sources::Item::Pieces(..) => unreachable!("the SME2 thread takes stream and pipeline items alone"),
             }
@@ -3866,9 +4409,6 @@ fn worker_main(me: usize) {
     let _ = std::panic::catch_unwind(move || {
         let pool = pool();
         pool.park.register(me);
-        // Before the first piece: a collection's range then allocates
-        // nothing here.
-        crate::prepare_collection_thread();
         pool.serve(me)
     });
     std::process::abort()
@@ -3895,7 +4435,7 @@ mod test {
     /// later calls, which would then hash alone, right and slower).
     /// Arbitrary CVs isolate the merge's tree shape from chunk hashing:
     /// a cut of a few pieces, and one whose first level holds more
-    /// children than one parents call takes (2 x MAX_SIMD_DEGREE),
+    /// children than one parents call takes (2 x MAX_PARENTS),
     /// one left over to carry up.
     #[test]
     fn test_simd_merge_matches_recursive() {
@@ -3968,7 +4508,8 @@ mod test {
     }
 
     /// Members of one length side by side, against fixed values (official
-    /// BLAKE3's digests): every platform this machine runs, the three modes,
+    /// BLAKE3's digests): the machine's detected and own-core platforms (narrower
+    /// x86 ISAs are exercised by the cross-CPU/SDE CI jobs), the three modes,
     /// equal and mixed lengths, unaligned inputs; the slots beside the
     /// outputs untouched.
     /// Keep: it detects, by hanging, mutants the clock then stops
@@ -3976,18 +4517,7 @@ mod test {
     #[test]
     fn equal_members_match_the_reference() {
         crate::initialize();
-        #[allow(unused_mut)]
-        let mut platforms: Vec<Platform> = std::vec::Vec::new();
-        #[cfg(target_arch = "x86_64")]
-        platforms.extend([Platform::sse41(), Platform::avx2()].into_iter().flatten());
-        #[cfg(blake3_avx512_ffi)]
-        platforms.extend(Platform::avx512());
-        let detected = Platform::detect();
-        platforms.push(detected);
-        let own = Platform::own_core();
-        if own != detected && !platforms.contains(&own) {
-            platforms.push(own);
-        }
+        let own_core_variants: &[bool] = if crate::has_sme2() { &[false, true] } else { &[true] };
         let key = [0x5Au8; crate::KEY_LEN];
         let context = "equal queue members";
         let counts: &[usize] = &[2, 3, 4, 7, 8, 15, 16, 17, 63, MEMBERS];
@@ -4005,13 +4535,14 @@ mod test {
                             })
                             .collect();
                         for (mode, api_mode) in api_modes.iter().copied().enumerate() {
-                            let tree = TreeHasher::new(api_mode);
+                            let base_tree = TreeHasher::new(api_mode);
                             let expected: Vec<[u8; crate::OUT_LEN]> =
                                 inputs.iter().map(|input| *crate::convenience::hash_with(api_mode, &input[offset..]).as_bytes()).collect();
                             golden.add(expected.as_flattened(), || {
                                 inputs.iter().flat_map(|input| crate::test::official::hash(api_mode, &input[offset..])).collect()
                             });
-                            for &platform in &platforms {
+                            for &on_this_core in own_core_variants {
+                                let tree = if on_this_core { base_tree.clone().on_this_core() } else { base_tree.clone() };
                                 let mut out = vec![[0xAA; crate::OUT_LEN]; count + 2];
                                 let mut task = Task::members(None);
                                 task.members = count;
@@ -4022,7 +4553,7 @@ mod test {
                                     task.member[m] = Member { input: inputs[m][offset..].as_ptr(), len: inputs[m].len() - offset, out };
                                 }
                                 crate::RAN.with(|r| r.set(0));
-                                unsafe { task.run_members(&tree, platform) };
+                                unsafe { task.run_members(&tree) };
                                 // Which path (BLAKE3 #219): one length, two
                                 // members or more, a power-of-two block length
                                 // (64 B to 1 KiB): side by side; else one at a time.
@@ -4031,14 +4562,18 @@ mod test {
                                 assert_eq!(
                                     ran & crate::Ran::EqualMembers as u32 != 0,
                                     side_by_side,
-                                    "{platform:?}, {count} x {len}, mixed {mixed}: side by side"
+                                    "on_this_core={on_this_core}, {count} x {len}, mixed {mixed}: side by side"
                                 );
                                 assert_eq!(
                                     ran & crate::Ran::MemberAlone as u32 != 0,
                                     !side_by_side,
-                                    "{platform:?}, {count} x {len}, mixed {mixed}: one at a time"
+                                    "on_this_core={on_this_core}, {count} x {len}, mixed {mixed}: one at a time"
                                 );
-                                assert_eq!(&out[1..count + 1], &expected[..], "{platform:?}, {count} x {len}, mixed {mixed}, offset {offset}, mode {mode}");
+                                assert_eq!(
+                                    &out[1..count + 1],
+                                    &expected[..],
+                                    "on_this_core={on_this_core}, {count} x {len}, mixed {mixed}, offset {offset}, mode {mode}"
+                                );
                                 assert_eq!(out[0], [0xAA; crate::OUT_LEN]);
                                 assert_eq!(out[count + 1], [0xAA; crate::OUT_LEN]);
                             }
@@ -4052,7 +4587,7 @@ mod test {
 
     #[test]
     fn test_tree_thread_budget() {
-        let enabled = cfg!(all(target_arch = "x86_64", target_os = "linux"));
+        let enabled = cfg!(all(target_arch = "x86_64", any(target_os = "linux", target_os = "windows")));
         for degree in [1, 8, 16, 32] {
             for (len, available, budget) in [
                 (512 * CHUNK_LEN, 48, 4),
@@ -4232,20 +4767,65 @@ mod test {
         // subtract cleanly back below the word boundary into exact cuts.
         let mut pieces = Vec::new();
         let huge = [usize::MAX / 2, usize::MAX / 2, usize::MAX / 2, 1024, 1024];
-        cut_items(&mut pieces, &huge, 4, |&w| w);
+        let huge_total: u128 = huge.iter().map(|&w| w as u128).sum();
+        cut_items(&mut pieces, &huge, huge_total, 4, |&w| w);
         assert_eq!(pieces, tiling(&[(3, 1), (1, 2)]));
         // Large items (>= MIN_SPLIT_LEN) weigh zero when filtered by the caller
         // and are covered alongside smaller items without overflowing.
         pieces.clear();
-        cut_items(&mut pieces, &huge, 4, |&n| if n >= MIN_SPLIT_LEN { 0 } else { n });
+        let small_total: u128 = huge.iter().map(|&n| if n >= MIN_SPLIT_LEN { 0 } else { n as u128 }).sum();
+        cut_items(&mut pieces, &huge, small_total, 4, |&n| if n >= MIN_SPLIT_LEN { 0 } else { n });
         assert_eq!(pieces, vec![Piece { offset: 0, len: huge.len() }]);
-        // The planner's all-items saturating byte sum handles aliased totals
-        // past `usize::MAX`.
-        let saturated = huge.iter().fold(0usize, |acc, &n| acc.saturating_add(n));
+        // The planner's clamped byte sum handles aliased totals past `usize::MAX`.
+        let saturated = usize::try_from(huge_total).unwrap_or(usize::MAX);
         assert_eq!(saturated, usize::MAX);
         let plan = pool().plan(places::Kind::Each, saturated);
         assert!(plan.threads >= 1);
         plan.done();
+    }
+
+    /// In an ordinary (un-forked) subprocess where the fork flag is marked,
+    /// multithreaded calls panic with a diagnostic naming `forked` while
+    /// single-threaded hashing still returns the right digest. Combined with
+    /// `tests/forked_child.rs` (which observes only the async-signal-safe flag
+    /// after a real `fork()`), this verifies the full fork contract without
+    /// running non-async-signal-safe code after a multithreaded `fork()`.
+    #[test]
+    fn marked_forked_state_rejects_multithreaded_and_allows_single_threaded() {
+        const ENV: &str = "BLAKE3_LANES_MARKED_FORK_CASE";
+        if std::env::var_os(ENV).is_some() {
+            // Exercise a real multi-worker pool (`threads == 2`, the configuration
+            // that registers `pthread_atfork`) using the calling-thread override so
+            // background workers keep running cleanly with zero abort race.
+            crate::initialize_multithreaded(core::num::NonZeroUsize::new(2));
+            assert!(pool_has_workers(), "expected a multi-worker pool for fork rejection test");
+            let blocks = std::vec![crate::throughput::Block([7u8; 64]); (1 << 20) / 64];
+            let bytes: std::vec::Vec<u8> = blocks.iter().flat_map(|b| b.0).collect();
+            let want = crate::convenience::hash(&bytes);
+            assert_eq!(crate::throughput::hash_multithreaded(crate::Mode::Plain, &blocks, bytes.len()), want);
+            assert!(!is_forked());
+            let _fork_guard = mark_forked_for_test();
+            assert!(is_forked());
+            assert_eq!(crate::convenience::hash(&bytes), want, "single-threaded hash must work when FORKED is set");
+            let err = std::panic::catch_unwind(|| crate::throughput::hash_multithreaded(crate::Mode::Plain, &blocks, bytes.len()))
+                .expect_err("multithreaded hash must panic when FORKED is set");
+            let msg = err.downcast_ref::<&str>().copied().or_else(|| err.downcast_ref::<std::string::String>().map(|s| s.as_str())).unwrap_or("");
+            assert!(msg.contains("forked"), "unexpected fork panic message: {msg}");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .env(ENV, "1")
+            .args(["--exact", "lanes::test::marked_forked_state_rejects_multithreaded_and_allows_single_threaded", "--nocapture"])
+            .output()
+            .unwrap();
+        let stdout = std::string::String::from_utf8_lossy(&out.stdout);
+        let stderr = std::string::String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "marked-forked test failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
     }
 
     /// Where the pool begins (BLAKE3 #219: a threshold between two correct
@@ -4376,9 +4956,9 @@ mod test {
     #[test]
     fn test_a_wake_is_tried_for_the_second_task_waiting() {
         let _ = pool();
-        unsafe fn noop(_: *const (), _: u64, _: Platform) {}
-        let source: &'static sources::Source = Box::leak(Box::new(sources::Source::with_actions(8)));
-        let pub1 = || unsafe { source.publish_actions(noop, core::ptr::null(), &[0], false) };
+        unsafe fn noop(_: *const (), _: u64, _: bool) {}
+        let source: &'static sources::Source = Box::leak(Box::new(sources::Source::with_actions(8, noop)));
+        let pub1 = || unsafe { source.publish_actions(core::ptr::null(), &[0], false) };
         counts();
         pub1();
         assert_eq!(counts()[Noted::WakeTry as usize], 0, "one task waiting: the caller's");
@@ -4448,6 +5028,39 @@ mod test {
         TEST_CLOCK.with(|c| c.set(None));
     }
 
+    #[test]
+    fn test_non_tree_scratch_cut_does_not_resize_cvs() {
+        let cap_before = SCRATCH.with(|s| {
+            let mut s = s.borrow_mut();
+            s.cvs.clear();
+            s.cvs.capacity()
+        });
+        let want_pieces = cap_before.max(PREPARED_PIECES) + 64;
+        with_scratch(
+            |pieces| {
+                for i in 0..want_pieces {
+                    pieces.push(Piece { offset: i, len: 1 });
+                }
+            },
+            |(), pieces, cvs| {
+                assert_eq!(pieces.len(), want_pieces);
+                assert_eq!(cvs.len(), 0, "non-tree scratch cuts must not populate cvs");
+                assert_eq!(cvs.capacity(), cap_before, "non-tree scratch cuts must not grow cvs capacity");
+            },
+        );
+    }
+
+    #[test]
+    fn test_unregistered_pipeline_does_not_enable_worker_spin() {
+        crate::initialize_multithreaded(core::num::NonZeroUsize::new(1));
+        let _pipe = crate::throughput::Pipeline::<(), ()>::new(crate::Mode::Plain, crate::throughput::Limits { messages: 2, rooms: 1 });
+        counts();
+        clock(1000, 1);
+        assert!(!spin_for_work());
+        assert_eq!(counts()[Noted::Poll as usize], 16, "unregistered synchronous Pipeline must not keep workers spinning");
+        TEST_CLOCK.with(|c| c.set(None));
+    }
+
     /// A poller hands the CPU on every YIELD_EVERY (BLAKE3 #219): with the
     /// clock stepping 20 us a read, every call after the first yields (the
     /// read that resets `yielded` steps too); with 10 us a read, every
@@ -4498,7 +5111,8 @@ mod test {
         // Read at run time, not embedded (include_str!): an embedded copy put
         // lanes.rs's text in the test binary, so every mutant of the file
         // changed it, and code_hash.py found none of them same code (#219).
-        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lanes.rs")).expect("lanes.rs, beside the crate's manifest");
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lanes.rs")).expect("lanes.rs, beside the crate's manifest").replace("\r\n", "\n");
         let (code, _tests) = source.split_once("#[cfg(test)]\nmod test {").expect("the tests' module");
         assert_eq!(code.matches("Instant::now()").count(), 1, "one read of the real clock, in now()");
         assert_eq!(code.matches(".elapsed()").count(), 0, "no elapsed: a wait subtracts now() from its start");
@@ -4512,7 +5126,8 @@ mod test {
     /// refused before the pool is published, the fork handler, is.
     #[test]
     fn every_pool_thread_starts_through_started() {
-        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lanes.rs")).expect("lanes.rs, beside the crate's manifest");
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lanes.rs")).expect("lanes.rs, beside the crate's manifest").replace("\r\n", "\n");
         let (code, _tests) = source.split_once("#[cfg(test)]\nmod test {").expect("the tests' module");
         assert_eq!(code.matches(".spawn(").count(), 3, "the SME2 thread, worker 1, and the workers that worker 1 starts");
         assert_eq!(code.matches("started(std::thread::Builder::new()").count(), 3, "each spawn's result goes to `started`");
@@ -4538,16 +5153,20 @@ mod test {
         assert_eq!(pool_has_workers(), pool().threads > 1);
     }
 
-    /// A stream open is what makes an idle worker spin before it parks
+    /// A registered stream open is what makes an idle worker spin before it parks
     /// (sources::open, BLAKE3 #219): none open at rest; one open while a
     /// stream runs; none again when it has finished.
     #[test]
     fn test_a_stream_is_what_opens_the_sources() {
         use crate::throughput::{Event, Limits, Pipeline, block_on};
-        let _ = pool();
+        // Request 2 threads explicitly so this test registers a Pipeline source
+        // even when run under a 1-CPU affinity mask (`taskset -c 0`); the
+        // 1-thread unregistered case is covered separately by
+        // `test_unregistered_pipeline_does_not_enable_worker_spin`.
+        crate::initialize_multithreaded(core::num::NonZeroUsize::new(2));
         assert!(!sources::open(), "at rest, nothing is open");
         let digest = {
-            let mut pipe = Pipeline::new(crate::Mode::Plain, Limits { messages: 2, rooms: 1 });
+            let mut pipe: Pipeline<_> = Pipeline::new(crate::Mode::Plain, Limits { messages: 2, rooms: 1 });
             assert!(sources::open(), "a pipeline open");
             block_on(async {
                 let mut m = pipe.message((), None).await;
@@ -4568,6 +5187,24 @@ mod test {
         assert_eq!(digest, crate::convenience::hash(&[7u8; 64]));
     }
 
+    /// Filling all `sources::LIMIT` slots leaves the next Pipeline unregistered
+    /// (synchronous): dropping all registered Pipelines clears `sources::open()`
+    /// while the unregistered one is still live, and dropping the unregistered
+    /// one must not underflow `OPEN` back to non-zero.
+    #[test]
+    fn test_overflow_unregistered_pipeline_drop_does_not_underflow_sources_open() {
+        use crate::throughput::{Limits, Pipeline};
+        crate::initialize_multithreaded(core::num::NonZeroUsize::new(2));
+        assert!(!sources::open(), "at rest, nothing is open");
+        let registered: Vec<_> = (0..sources::SLOTS).map(|_| Pipeline::<()>::new(crate::Mode::Plain, Limits { messages: 1, rooms: 0 })).collect();
+        let overflow = Pipeline::<()>::new(crate::Mode::Plain, Limits { messages: 1, rooms: 0 });
+        assert!(sources::open(), "registered pipelines keep sources open");
+        drop(registered);
+        assert!(!sources::open(), "only the unregistered overflow pipeline remains");
+        drop(overflow);
+        assert!(!sources::open(), "dropping an unregistered pipeline must not decrement OPEN");
+    }
+
     /// A task of one member runs it alone, whatever its length: the
     /// side-by-side kernels are for two or more.
     #[test]
@@ -4581,7 +5218,7 @@ mod test {
             task.members = 1;
             task.member[0] = Member { input: input.as_ptr(), len, out: out.as_mut_ptr().cast::<u8>() };
             crate::RAN.with(|r| r.set(0));
-            unsafe { task.run_members(&TreeHasher::new(crate::Mode::Plain), Platform::detect()) };
+            unsafe { task.run_members(&TreeHasher::new(crate::Mode::Plain)) };
             let ran = crate::RAN.with(|r| r.get());
             assert!(ran & crate::Ran::MemberAlone as u32 != 0 && ran & crate::Ran::EqualMembers as u32 == 0, "{len} B alone");
             assert_eq!(out[0], *crate::convenience::hash(&input).as_bytes());
@@ -4615,8 +5252,10 @@ mod test {
         assert_eq!(wanted(), Some(7), "eight pieces: seven workers");
         // A 1 MiB tree: dozens of pieces, so every other thread of the
         // pool, within the wide kernel's budget where the kernel is wide.
-        let degree = Platform::detect().simd_degree();
+        let turn = Sme2Turn::acquire();
+        let degree = turn.simd_degree();
         let budget = tree_threads(1 << 20, pool.threads, degree) - 1;
+        drop(turn);
         hash_mt(&input, crate::Mode::Plain);
         assert_eq!(wanted(), Some((pool.threads - 1).min(budget)), "a 1 MiB tree: every other thread, or the budget");
         // A tree of three pieces (24 KiB cut for two threads, run as a job
@@ -4627,17 +5266,20 @@ mod test {
         assert_eq!((pieces.len(), own), (3, 0));
         let mut cvs = std::vec![ChainingValue::unset(); 3];
         let mut last = None;
+        let own_turn = Sme2Turn::acquire();
         let work = Work::Tree {
             input: &input[..24 * 1024],
             pieces: &pieces,
             cvs: cvs.as_mut_ptr(),
             last: &mut last,
             tree: TreeHasher::new(crate::Mode::Plain).on_this_core(),
+            own_tree: TreeHasher::new(crate::Mode::Plain),
+            own_turn: &own_turn,
             counter: 0,
-            own_platform: Platform::detect(),
         };
         let budget = tree_threads(24 * 1024, pool.threads, degree) - 1;
         pool.run_job(work, 3, 0, budget + 1, false);
+        drop(own_turn);
         assert_eq!(wanted(), Some(2.min(budget)), "three pieces: two workers, or the budget");
         assert_eq!(
             merge_root(&pieces, &mut cvs[..2], last.unwrap(), &TreeHasher::new(crate::Mode::Plain), 24 * 1024),
@@ -4761,7 +5403,7 @@ mod test {
         assert_eq!(pieces[0].len, 256 * 1024);
     }
 
-    #[cfg(blake3_sme2)]
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn sme2_prefix_hashes_through_the_public_call() {
         crate::initialize_multithreaded(core::num::NonZeroUsize::new(2));
@@ -4915,7 +5557,11 @@ mod test {
             }
             let input = &owned[..];
             let mut want = vec![[0u8; crate::OUT_LEN]; count];
-            crate::throughput::hash_many(crate::Mode::Plain, &crate::throughput::Batch::in_place(&crate::test::blocks(input), message_len), &mut want);
+            let mut want_blocks = crate::test::blocks(input);
+            let want_batch = crate::throughput::Batch::from_blocks_with(&mut want_blocks, message_len, |i, dst| {
+                dst.copy_from_slice(&input[i * slot..][..message_len]);
+            });
+            crate::throughput::hash_many(crate::Mode::Plain, &want_batch, &mut want);
             for (i, digest) in want.iter().enumerate().take(200) {
                 assert_eq!(*digest, *crate::convenience::hash(&input[i * slot..][..message_len]).as_bytes(), "message {i}");
             }
@@ -4934,7 +5580,7 @@ mod test {
         crate::test::paint_test_input(&mut buffer);
         let count = buffer.len() / crate::BLOCK_LEN;
         let mut want = vec![[0u8; crate::OUT_LEN]; count];
-        crate::throughput::hash_many(crate::Mode::Plain, &crate::throughput::Batch::in_place(&crate::test::blocks(&buffer), crate::BLOCK_LEN), &mut want);
+        crate::throughput::hash_many(crate::Mode::Plain, &crate::throughput::Batch::from_blocks(&crate::test::blocks(&buffer), crate::BLOCK_LEN), &mut want);
         let tree_want = crate::convenience::hash(&buffer);
         let (want, buffer) = (&want[..], &buffer[..]);
         let barrier = std::sync::Barrier::new(16);

@@ -1,34 +1,45 @@
+[workspace]
+members = [".", "threads", "version", "test_vectors"]
+exclude = ["supercop/crypto_hash/blake3/rust_servil", "tools/cortex_m_test"]
+resolver = "3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(shuttle)'] }
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+complexity = { level = "allow", priority = -1 }
+style = { level = "allow", priority = -1 }
+perf = { level = "allow", priority = -1 }
+cast_possible_truncation = "deny"
+
 [package]
 name = "blake3-servil-core"
 # BLAKE3-Servil's own version series, from 0.1.0, based on upstream BLAKE3 1.8.7:
 # tools/gen-ver.py sets X.Y.Z+<commit> here and tags vX.Y.Z+<commit>.
-version = "0.11.0+2c43b150bd18c89b6c08a133446c51a3fe6981bc"
+version = "0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822"
 authors = ["Jack O'Connor <oconnor663@gmail.com>", "Samuel Neves", "John Servil"]
 description = "the BLAKE3 hash function, on one thread: proved SME2 and integer + NEON kernels for AArch64, and x86-64 kernels"
 repository = "https://github.com/servil-software-factory/BLAKE3"
 license = "MIT OR Apache-2.0 OR TGPPL-1.0" # OR BOSL-1.0, see LICENSE-BOSL.txt
 readme = "README.md"
 edition = "2024"
-# Its build script tells the crates that depend on it what it built
-# (DEP_BLAKE3_SERVIL_CORE_SME2: the SME2 kernels).
+# The assembly kernels export unmangled `blake3_servil_*` global symbols; keeping
+# `links` tells Cargo to reject two copies of this crate in one dependency graph
+# at resolve time rather than colliding at link time.
 links = "blake3_servil_core"
 # What a build from crates.io needs: the library, its assembly and build
-# script, the pages users read, the licences, and the file the tests include.
-include = ["/src", "/c", "/build.rs", "/README.md", "/CHANGELOG.md", "/QUALITY.md", "/LICENSE-*", "/tools/require_nextest.rs"]
-
-[features]
-default = ["std"]
-
-# Enables std::io traits, including impl Write for Hasher, impl Read and Seek
-# for OutputReader, and the Hasher::update_reader method. This feature is
-# enabled by default. (Previously this also controlled runtime CPU feature
-# detection on x86, which now reads CPUID directly, with or without std.)
-std = []
+# script, the pages users read, the licences, and the files the unit tests include.
+include = ["/src", "/c", "/build.rs", "/README.md", "/CHANGELOG.md", "/QUALITY.md", "/LICENSE-*", "/tools/require_nextest.rs", "/tests/common/golden.rs"]
 
 [dependencies]
 # BUILD_VERSION, in a crate of its own: its build script reruns on every
 # edit, and the library's, which assembles the kernels, does not.
-blake3-servil-version = { version = "=0.11.0+2c43b150bd18c89b6c08a133446c51a3fe6981bc", path = "version" }
+blake3-servil-version = { version = "=0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822", path = "version" }
 
 # The guard-page and self-test pipe tests on Linux and macOS.
 [target.'cfg(any(target_vendor = "apple", target_os = "linux"))'.dev-dependencies]
@@ -53,26 +64,5 @@ debug = false
 debug-assertions = true
 overflow-checks = true
 
-# Mutation testing (tools/mutants/check.py) builds what users run: a mutant
-# that only a debug assertion or an overflow check would catch is uncaught
-# in a release. Built incrementally, since cargo-mutants rebuilds the crate
-# once per mutant (opt-level 1 made a whole run no faster, October 21).
-[profile.mutants]
-inherits = "release"
-incremental = true
-
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-unused_must_use = "deny"
-unreachable_patterns = "deny"
-
-[lints.clippy]
-correctness = { level = "deny", priority = -1 }
-suspicious = { level = "warn", priority = -1 }
-complexity = { level = "allow", priority = -1 }
-style = { level = "allow", priority = -1 }
-perf = { level = "allow", priority = -1 }
-cast_possible_truncation = "deny"
-
-# The fairness probes (#213) use the pool, which needs std: the no_std
-# build (--no-default-features) leaves them out.
+[lints]
+workspace = true

@@ -148,7 +148,11 @@ from pathlib import Path
 from exchange import Exchange, utc
 
 FORK_URL = "https://github.com/servil-software-factory/BLAKE3.git"
+B3SUM_URL = "https://github.com/servil-software-factory/b3sum.git"
 BENCH_URL = "https://github.com/servil-software-factory/bench-hashes.git"
+BENCH_SIGS_URL = "https://github.com/devonjonte/bench-sigs.git"
+BENCH_SIGS_REPOS = {BENCH_SIGS_URL, BENCH_SIGS_URL.removesuffix(".git")}
+BENCH_SIGS_CONTENDERS = ("signet", "slh_dsa_sha2_128s", "mldsa44", "mldsa44_vg", "faest_em_128s")
 HOME = Path.home()
 CHECKOUTS = HOME / "checkouts"
 CARGO_BIN = HOME / ".cargo" / "bin"
@@ -611,14 +615,17 @@ class Job:
             self.stacks = f"no stacks: {type(e).__name__}: {e}".encode("ascii", "backslashreplace").decode()
         print(f"runner: {self.stacks}", file=self.log, flush=True)
 
-    def run(self, cmd, cwd, capture=False):
+    def run(self, cmd, cwd, capture=False, extra_env=None):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise TimedOut(f"the job's {self.limit} s limit passed before: {' '.join(cmd)}")
         print(f"$ (cd {cwd} && {' '.join(cmd)})", file=self.log, flush=True)
         # A new session, so Ctrl-C in the runner's terminal reaches the
         # runner alone and the current job finishes.
-        proc = subprocess.Popen(cmd, cwd=cwd, env=environment(), start_new_session=True,
+        env = environment()
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, start_new_session=True,
                                 stdout=subprocess.PIPE if capture else self.log, stderr=self.log, text=True)
         began = started(proc.pid)
         SESSION_FILE.write_text(f"{proc.pid}\t{began or ''}\n")
@@ -781,16 +788,29 @@ def benchmark(job, run, work, out):
 
 
 def b3sum(job, run, work, out):
+    """Benchmark b3sum contenders. Supports both standalone
+    `servil-software-factory/b3sum` jobs (`b3sum_commit`, with `fork_commit`
+    building `bench-hashes`) and historical pre-split `BLAKE3` jobs
+    (`fork_commit` alone)."""
     fork_commit = hex_commit(job, "fork_commit")
+    b3sum_commit = hex_commit(job, "b3sum_commit") if "b3sum_commit" in job else None
     old_commit = hex_commit(job, "against") if "against" in job else None
     fork, bench = run.checkouts(fork_commit, hex_commit(job, "bench_commit"))
-    commits = [old_commit, fork_commit] if old_commit is not None else [fork_commit]
+    if b3sum_commit is not None:
+        contender_repo = CHECKOUTS / "b3sum"
+        run.sync(B3SUM_URL, contender_repo, b3sum_commit)
+        run.run(["git", "clean", "-ffd", "--quiet"], cwd=contender_repo)
+        target_commit = b3sum_commit
+    else:
+        contender_repo = fork
+        target_commit = fork_commit
+    commits = [old_commit, target_commit] if old_commit is not None else [target_commit]
     # One contender a line, each one argument (a command may hold flags).
-    contenders = [line for line in run.run([sys.executable, "tools/b3sum-contenders.py", str(fork), str(HOME / "b3sum-contenders"), *commits],
+    contenders = [line for line in run.run([sys.executable, "tools/b3sum-contenders.py", str(contender_repo), str(HOME / "b3sum-contenders"), *commits],
                                            cwd=bench, capture=True).splitlines() if "=" in line]
     if old_commit is not None:
-        # Head-to-head comparison: old_commit is the base (first), followed by fork_commit and official.
-        old_tag, new_tag = f"b3sum-{old_commit[:7]}=", f"b3sum-{fork_commit[:7]}="
+        # Head-to-head comparison: old_commit is the base (first), followed by target_commit and official.
+        old_tag, new_tag = f"b3sum-{old_commit[:7]}=", f"b3sum-{target_commit[:7]}="
         contenders = (
             [c for c in contenders if c.startswith(old_tag)]
             + [c for c in contenders if c.startswith(new_tag)]
@@ -801,7 +821,6 @@ def b3sum(job, run, work, out):
     quick = ["--quick"] if job.get("quick") else []
     run.run([exe, "b3sum", "--files", str(HOME / "b3sum-bench-files"), *quick, *contenders], cwd=out)
     return "ok"
-
 
 def check(job, run, work, out):
     """bench-hashes check: BLAKE3-Servil at new_commit, with bench-hashes at
@@ -1001,14 +1020,69 @@ def crowd(job, run, work, out):
     return "ok"
 
 
+def bench_sigs(job, run, work, out):
+    """Single-core signature benchmark (`devonjonte/bench-sigs`, ops #51).
+    Writes `results.tsv` in `out` with BEGIN_RUN/END_RUN markers for
+    `tools/build_map.py`."""
+    if "repo" in job:
+        assert job["repo"] in BENCH_SIGS_REPOS, f"repo must be one of {sorted(BENCH_SIGS_REPOS)}"
+    commit = hex_commit(job, "commit")
+    rounds = job.get("rounds", 4)
+    assert isinstance(rounds, int) and not isinstance(rounds, bool) and 1 <= rounds <= 16, "rounds must be 1-16"
+    contenders = job.get("contenders", list(BENCH_SIGS_CONTENDERS))
+    assert isinstance(contenders, list) and contenders and all(
+        isinstance(c, str) and re.fullmatch(r"[a-z0-9_]{1,48}", c) for c in contenders
+    ), "contenders must be non-empty list of [a-z0-9_] names"
+    batches = job.get("batches", 8)
+    batch_ms = job.get("batch_ms", 120)
+    idle_batches = job.get("idle_batches", 12)
+    for k, v in (("batches", batches), ("batch_ms", batch_ms), ("idle_batches", idle_batches)):
+        assert isinstance(v, int) and not isinstance(v, bool) and v > 0, f"{k} must be a positive integer"
+
+    CHECKOUTS.mkdir(exist_ok=True)
+    repo = CHECKOUTS / "bench-sigs"
+    deps = CHECKOUTS / "bench-sigs-deps"
+    run.sync(BENCH_SIGS_URL, repo, commit)
+    run.run(["git", "clean", "-ffd", "--quiet"], cwd=repo)
+
+    # Prepend the runner's Python bin dir so build.rs's `python3` finds Python 3.14
+    # (macOS /usr/bin/python3 is 3.9 and lacks int.bit_count() needed by FAEST's build).
+    extra_env = {
+        "BENCH_SIGS_DEPS": str(deps),
+        "PATH": f"{Path(sys.executable).parent}:{environment()['PATH']}",
+    }
+    run.run(["sh", "tools/fetch_deps.sh"], cwd=repo, extra_env=extra_env)
+    run.run(["cargo", "build", "--release"], cwd=repo, extra_env=extra_env)
+    exe = repo / "target" / "release" / "bench-sigs"
+    run.run([str(exe), "--self-test"], cwd=repo, extra_env=extra_env)
+
+    with open(out / "results.tsv", "w") as tsv:
+        for r in range(rounds):
+            pad = r * 512
+            for c in contenders:
+                tsv.write(f"=== BEGIN_RUN round={r} contender={c} ===\n")
+                text = run.run(
+                    [str(exe), "--contender", c, "--when-quiet",
+                     "--batches", str(batches), "--batch-ms", str(batch_ms),
+                     "--idle-batches", str(idle_batches), "--layout-pad", str(pad)],
+                    cwd=repo, capture=True, extra_env=extra_env,
+                )
+                tsv.write(text)
+                if text and not text.endswith("\n"):
+                    tsv.write("\n")
+                tsv.write(f"=== END_RUN round={r} contender={c} ===\n")
+                tsv.flush()
+    return "ok"
+
+
 # The jobs that time (README, "Running a job"): on mains power alone. On
 # battery the Mac runs another machine's speeds (more calls on the
 # efficiency cores, job 351), so such a job is refused before it runs, and
 # one whose power leaves mains on the way says so in its status.
-TIMED = {"benchmark", "b3sum", "crowd", "example", "check"}
+TIMED = {"benchmark", "b3sum", "bench-sigs", "crowd", "example", "check"}
 
-HANDLERS = {"benchmark": benchmark, "b3sum": b3sum, "check": check, "crowd": crowd, "mutants": mutants, "mutants-whole": mutants_whole,
-            "example": example, "test": test}
+HANDLERS = {"benchmark": benchmark, "b3sum": b3sum, "bench-sigs": bench_sigs, "check": check, "crowd": crowd,
+            "mutants": mutants, "mutants-whole": mutants_whole, "example": example, "test": test}
 # A job's time limit where it names none: a whole mutation run is longer than the others.
 LIMITS = {"mutants-whole": MAX_LIMIT}
 

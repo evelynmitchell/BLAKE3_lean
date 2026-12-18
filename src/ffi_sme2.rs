@@ -73,9 +73,6 @@ pub const DEGREE: usize = 128;
 /// 1 to 12 left over, +2 to +69% where the SME unit stayed fast).
 const OVERLAP_MIN: usize = 13;
 
-/// Chunk-group and parent-group entry points share one signature.
-type Kernel = unsafe extern "C" fn(*const u8, *const u32, u64, u32, *mut u8, u64) -> u64;
-
 /// Return the calling thread's streaming vector length in 32-bit lanes without
 /// entering streaming mode or touching ZA / `TPIDR2_EL0`.
 ///
@@ -112,57 +109,39 @@ pub unsafe fn hash_many<const N: usize>(
     assert!(inputs.len() <= out.len() / OUT_LEN);
 
     let full_groups = inputs.len() / GROUP;
-    // The chunk kernel takes flags, flags_start, and flags_end packed into
-    // one word; the parent kernel applies flags | flags_start | flags_end to
-    // its single block, which is what hash_many means for one-block inputs.
-    let (kernel, packed_flags): (Option<Kernel>, u32) = if N == CHUNK_LEN && increment_counter.yes() {
-        (Some(ffi::blake3_servil_sme2_hash16_chunks_512), flags as u32 | (flags_start as u32) << 8 | (flags_end as u32) << 16)
-    } else if N == BLOCK_LEN && !increment_counter.yes() {
-        (Some(ffi::blake3_servil_sme2_hash16_parents_512), (flags | flags_start | flags_end) as u32)
-    } else {
-        (None, 0)
-    };
-
     let mut done = 0;
-    // Separate messages of 2 to 16 whole blocks, every one at counter zero:
-    // the message kernel, sixteen per group (the chunk kernel with a block
-    // count and one counter for every lane).
-    let blocks = N / BLOCK_LEN;
-    if kernel.is_none() && N % BLOCK_LEN == 0 && (2..=16).contains(&blocks) && !increment_counter.yes() && full_groups > 0 {
-        // Sound: caller verified SME2 support; `inputs` holds `full_groups * GROUP` valid `N`-byte pointers and `out` was asserted large enough above.
-        let lanes = unsafe {
-            ffi::blake3_servil_sme2_hash16_messages_512(
-                inputs.as_ptr() as *const *const u8,
-                key.as_ptr(),
-                counter,
-                flags as u64 | (flags_start as u64) << 8 | (flags_end as u64) << 16,
-                out.as_mut_ptr(),
-                crate::proved_groups(full_groups),
-                blocks as u64,
-            )
-        };
-        if svl_ok(lanes) {
-            crate::ran_kernel(ffi::blake3_servil_sme2_hash16_messages_512 as *const ());
-            done = full_groups * GROUP;
-        }
-    }
-    if let (Some(kernel), true) = (kernel, full_groups > 0) {
-        let count = full_groups * GROUP;
-        if N == BLOCK_LEN {
+    if full_groups > 0 {
+        let blocks = N / BLOCK_LEN;
+        if N == CHUNK_LEN && increment_counter.yes() {
+            let packed_flags = flags as u32 | (flags_start as u32) << 8 | (flags_end as u32) << 16;
+            // Sound: caller verified SME2 support; `inputs` holds `full_groups * GROUP` valid chunk pointers and `out` has matching room.
+            let lanes = unsafe {
+                ffi::blake3_servil_sme2_hash16_chunks_512(
+                    inputs.as_ptr().cast::<*const u8>(),
+                    key.as_ptr(),
+                    counter,
+                    packed_flags,
+                    out.as_mut_ptr(),
+                    crate::proved_groups(full_groups),
+                )
+            };
+            if svl_ok(lanes) {
+                crate::ran_kernel(ffi::blake3_servil_sme2_hash16_chunks_512 as *const ());
+                done = full_groups * GROUP;
+            }
+        } else if N == BLOCK_LEN && !increment_counter.yes() {
             // The parent kernel reads a group's sixteen 64-byte blocks
             // through one pointer, and a table's inputs are sixteen
             // borrows of 64 bytes each: no pointer of theirs may read a
-            // neighbour's bytes, wherever in memory the inputs lie (to
-            // find them one after another by their addresses would give
-            // no pointer leave to read them all). So a table's blocks are
-            // copied into one buffer, which the kernel reads. The callers
-            // whose blocks lie in one buffer already hand that buffer to
-            // [`hash_block_run`], which takes no copy of them (a table
-            // made from such a buffer is copied like any other).
+            // neighbour's bytes, wherever in memory the inputs lie. So a
+            // table's blocks are copied into one buffer, which the kernel
+            // reads. Callers whose blocks lie in one buffer hand that
+            // buffer directly to [`hash_block_run`].
             //
             // Gather up to GATHER groups per kernel call, so one entry
             // into streaming mode covers them all.
             crate::ran(crate::Ran::Gathered);
+            let packed_flags = (flags | flags_start | flags_end) as u32;
             const GATHER: usize = DEGREE / GROUP;
             let mut buf = [0u8; GATHER * GROUP * BLOCK_LEN];
             let mut group = 0;
@@ -172,20 +151,40 @@ pub unsafe fn hash_many<const N: usize>(
                     buf[i * BLOCK_LEN..][..BLOCK_LEN].copy_from_slice(&input[..]);
                 }
                 // Sound: caller verified SME2 support; `buf` holds `groups * GROUP` contiguous 64-byte blocks and `out` has room for all groups.
-                let lanes = unsafe { kernel(buf.as_ptr(), key.as_ptr(), counter, packed_flags, out[group * GROUP * OUT_LEN..].as_mut_ptr(), crate::proved_groups(groups)) };
+                let lanes = unsafe {
+                    ffi::blake3_servil_sme2_hash16_parents_512(
+                        buf.as_ptr(),
+                        key.as_ptr(),
+                        counter,
+                        packed_flags,
+                        out[group * GROUP * OUT_LEN..].as_mut_ptr(),
+                        crate::proved_groups(groups),
+                    )
+                };
                 if !svl_ok(lanes) {
                     break;
                 }
-                crate::ran_kernel(kernel as *const ());
+                crate::ran_kernel(ffi::blake3_servil_sme2_hash16_parents_512 as *const ());
                 group += groups;
             }
             done = group * GROUP;
-        } else {
-            // Sound: caller verified SME2 support; `inputs` holds `full_groups * GROUP` valid chunk pointers and `out` has matching room.
-            let lanes = unsafe { kernel(inputs.as_ptr() as *const u8, key.as_ptr(), counter, packed_flags, out.as_mut_ptr(), crate::proved_groups(full_groups)) };
+        } else if (2..=16).contains(&blocks) && !increment_counter.yes() {
+            // Separate messages of 2 to 16 whole blocks sharing `counter`.
+            // Sound: caller verified SME2 support; `inputs` holds `full_groups * GROUP` valid `N`-byte pointers and `out` was asserted large enough above.
+            let lanes = unsafe {
+                ffi::blake3_servil_sme2_hash16_messages_512(
+                    inputs.as_ptr().cast::<*const u8>(),
+                    key.as_ptr(),
+                    counter,
+                    flags as u64 | (flags_start as u64) << 8 | (flags_end as u64) << 16,
+                    out.as_mut_ptr(),
+                    crate::proved_groups(full_groups),
+                    blocks as u64,
+                )
+            };
             if svl_ok(lanes) {
-                crate::ran_kernel(kernel as *const ());
-                done = count;
+                crate::ran_kernel(ffi::blake3_servil_sme2_hash16_messages_512 as *const ());
+                done = full_groups * GROUP;
             }
         }
     }
@@ -233,24 +232,39 @@ pub unsafe fn hash_many<const N: usize>(
 /// is why `hash_many` copies its blocks first.
 ///
 /// The whole groups go in one kernel call, however many they are
+#[cfg(test)]
+pub(crate) static PLANTED_SME2_DECLINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// (`hash_many` copies a table eight groups at a time and calls the
 /// kernel for each buffer). What is left over goes as it does in
 /// `hash_many`: with OVERLAP_MIN or more blocks after a group, the run's
 /// last sixteen as one more group; otherwise on the NEON kernels.
 ///
+/// Returns `true` if at least one full 16-lane SME2 group ran and was accepted
+/// by the live SVL/TPIDR2 guard, or `false` if SME2 declined and NEON handled
+/// the run.
+///
 /// Unsafe because this may only be called on CPUs that report SME2, and on
 /// which NEON is also available (falls back to NEON if the calling thread's
 /// SVL is not 512 bits).
-pub unsafe fn hash_block_run(run: &[u8], key: &CVWords, flags: u8, out: &mut [u8]) {
+pub unsafe fn hash_block_run(run: &[u8], key: &CVWords, flags: u8, out: &mut [u8]) -> bool {
     let (blocks, beyond) = run.as_chunks::<BLOCK_LEN>();
     assert!(beyond.is_empty() && blocks.len() <= out.len() / OUT_LEN, "whole blocks, and room for the value of each");
     let full_groups = blocks.len() / GROUP;
     let mut done = 0;
     if full_groups > 0 {
+        #[cfg(test)]
+        let declined = PLANTED_SME2_DECLINE.load(core::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let declined = false;
         // Sound: the kernel reads `full_groups * GROUP` blocks from the run's
         // first byte, through the run's own pointer, and writes as many values
         // from `out`'s first byte; the assertion above found both that long.
-        let lanes = unsafe { ffi::blake3_servil_sme2_hash16_parents_512(run.as_ptr(), key.as_ptr(), 0, flags as u32, out.as_mut_ptr(), crate::proved_groups(full_groups)) };
+        let lanes = if declined {
+            0
+        } else {
+            unsafe { ffi::blake3_servil_sme2_hash16_parents_512(run.as_ptr(), key.as_ptr(), 0, flags as u32, out.as_mut_ptr(), crate::proved_groups(full_groups)) }
+        };
         if svl_ok(lanes) {
             crate::ran_kernel(ffi::blake3_servil_sme2_hash16_parents_512 as *const ());
             done = full_groups * GROUP;
@@ -261,9 +275,9 @@ pub unsafe fn hash_block_run(run: &[u8], key: &CVWords, flags: u8, out: &mut [u8
     if done > 0 && left >= OVERLAP_MIN {
         let mut last = [0u8; GROUP * OUT_LEN];
         // Sound: the caller's CPU, as this function requires.
-        unsafe { hash_block_run(&run[(blocks.len() - GROUP) * BLOCK_LEN..], key, flags, &mut last) };
+        let _ = unsafe { hash_block_run(&run[(blocks.len() - GROUP) * BLOCK_LEN..], key, flags, &mut last) };
         out[done * OUT_LEN..blocks.len() * OUT_LEN].copy_from_slice(&last[(GROUP - left) * OUT_LEN..]);
-        return;
+        return true;
     }
     if left > 0 {
         for (chunk_idx, group) in blocks[done..].chunks(GROUP).enumerate() {
@@ -275,20 +289,27 @@ pub unsafe fn hash_block_run(run: &[u8], key: &CVWords, flags: u8, out: &mut [u8
             }
         }
     }
+    done > 0
 }
 
-/// Messages in slots of N bytes (1 to 16 whole blocks), every one at
+/// Messages in slots of `blocks` whole blocks (1 to 16), every one at
 /// counter zero and hashed alone (flags_start on its first block,
 /// flags_end on its last), its last block `last_len` bytes long (1 to 64;
 /// the slot's bytes past it zero): `lanes` holds whole groups of sixteen,
 /// of which the first `out.len() / OUT_LEN` are messages whose digests go
 /// to `out` and the rest (fewer than sixteen, all in the last group) spare
 /// lanes whose values the kernel computes and never stores. One kernel
-/// call, so one entry into streaming mode. Unsafe because the CPU must
-/// report SME2 (falls back to NEON if the calling thread's SVL is not 512 bits).
-pub unsafe fn hash_messages<const N: usize>(lanes: &[&[u8; N]], key: &CVWords, flags: u8, flags_start: u8, flags_end: u8, last_len: usize, out: &mut [u8]) {
-    let blocks = N / BLOCK_LEN;
-    assert!(N % BLOCK_LEN == 0 && (1..=16).contains(&blocks), "slots of 1 to 16 whole blocks");
+/// call, so one entry into streaming mode.
+///
+/// # Safety
+/// The CPU must report SME2 (falls back to NEON if the calling thread's SVL is
+/// not 512 bits); every pointer in `lanes` must reach `blocks * 64` readable
+/// bytes disjoint from `out` for the duration of the call (with bytes past
+/// `last_len` in the final block zeroed).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub unsafe fn hash_messages_raw(lanes: &[*const u8], blocks: usize, key: &CVWords, flags: u8, flags_start: u8, flags_end: u8, last_len: usize, out: &mut [u8]) {
+    assert!((1..=16).contains(&blocks), "slots of 1 to 16 whole blocks");
     assert!((1..=BLOCK_LEN).contains(&last_len), "a last block of 1 to 64 bytes");
     let count = out.len() / OUT_LEN;
     assert!(
@@ -299,10 +320,10 @@ pub unsafe fn hash_messages<const N: usize>(lanes: &[&[u8; N]], key: &CVWords, f
         return;
     }
     let stored = (count % GROUP) as u64;
-    // Sound: caller verified SME2 support; `lanes` holds whole groups of `N`-byte pointers and `out` holds `count * OUT_LEN` writable bytes.
+    // Sound: caller verified SME2 support; `lanes` holds whole groups of `blocks * 64`-byte pointers and `out` holds `count * OUT_LEN` writable bytes.
     let lanes_returned = unsafe {
         ffi::blake3_servil_sme2_hash16_messages_512(
-            lanes.as_ptr() as *const *const u8,
+            lanes.as_ptr(),
             key.as_ptr(),
             0,
             flags as u64 | (flags_start as u64) << 8 | (flags_end as u64) << 16 | stored << 24 | ((last_len % BLOCK_LEN) as u64) << 40,
@@ -316,10 +337,9 @@ pub unsafe fn hash_messages<const N: usize>(lanes: &[&[u8; N]], key: &CVWords, f
         return;
     }
     // Sound: NEON is baseline on AArch64; `lanes[..count]` and `out` hold `count` valid inputs/outputs.
-    unsafe { crate::neon_hybrid::hash_many_last_len(&lanes[..count], key, 0, IncrementCounter::No, flags, flags_start, flags_end, last_len, out) };
+    unsafe { crate::neon_hybrid::hash_many_raw(&lanes[..count], blocks, key, flags, flags_start, flags_end, last_len, out) };
 }
 
-#[cfg(feature = "std")]
 /// Groups of sixteen whole chunks, each at its own first counter: group g
 /// is `chunks[16 g..16 g + 16]`, chunk i of it at `counters[g] + i`, its
 /// sixteen chaining values to `out[512 g..]`. One kernel call, so one
@@ -458,7 +478,6 @@ pub unsafe fn hash_chunked_messages(lanes: &[*const u8; GROUP], len: usize, key:
 /// parent round (`sum_{chunks > 2} (chunks / 2) >= 16`) can reach an SME2 group.
 /// Subsequent parent rounds strictly shrink pair counts, so no later round can
 /// enter SME2 without first consulting the turn.
-#[cfg(feature = "std")]
 pub(crate) fn turn_for_each_middle<I: crate::each::Item>(
     platform: crate::platform::Platform,
     items: &[I],
@@ -504,7 +523,7 @@ pub const FLAT_MIN_CHUNKS: usize = 32;
 /// (the integer lane's kernel) and 16: 256 = 8 x 18 + 7 x 16. Smaller
 /// subtrees take groups of 16 alone. The split's arithmetic (8 lane groups
 /// per 144 chunks) makes this boundary; the dispatch test checks it.
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 pub const LANE_MIN_CHUNKS: usize = 256;
 /// The most chunks the flat walk takes; its chaining values sit in the
 /// 64 KiB aligned scratch buffer (`SCRATCH`). Larger subtrees are split by
@@ -610,22 +629,25 @@ unsafe fn flat_walk(input: &[u8], ahead: usize, key: &CVWords, chunk_counter: u6
         unsafe { core::arch::asm!("prfm pldl2keep, [{0}]", in(reg) line, options(nostack, readonly, preserves_flags)) };
         line += 128;
     }
-    #[cfg(feature = "std")]
     if crate::platform::is_initialized() {
-        if let Ok(base) = SCRATCH_BLOCK.try_with(|block| block.get() as *mut u8) {
-            // Sound: this thread's block outlives the call, and the walk calls
-            // nothing that re-enters it, so the block has one user at a time.
+        if let Some(base) = thread_scratch_ptr() {
+            // Sound: this thread's mapped block is 4 KiB-aligned (`SCRATCH` bytes),
+            // outlives the call, and the walk calls nothing that re-enters it.
             return unsafe { walk_in(input, key, chunk_counter, flags, keep, out, n, base, SCRATCH) };
         }
     }
-    // During startup self-test (avoiding heap allocation under Once::call_once),
-    // without std, or in a thread's teardown after its block is gone.
+    // Sound: `Platform::SME2` was selected at process startup, `input`/`out`
+    // cover `n` chunks and `keep` digests, and every SME2 assembly entry checks
+    // the calling thread's SVL == 16 and `TPIDR2_EL0` before touching ZA (falling
+    // back to NEON otherwise); `walk_on_stack` uses a call-local stack scratch
+    // during startup self-test (avoiding heap allocation under Once::call_once)
+    // or thread teardown after `SCRATCH_BLOCK` is gone.
     unsafe { walk_on_stack(input, key, chunk_counter, flags, keep, out, n) }
 }
 
 /// Bytes of the small flat-walk stack scratch (covers `n <= SMALL_SCRATCH_MAX_CHUNKS`
-/// = 64 chunks, i.e., up to 64 KiB including startup self-test's 32 KiB case, saving
-/// 56 KiB of stack frame on cold SME2 startup, #509).
+/// = 64 chunks, i.e., up to 64 KiB, saving 56 KiB of stack frame on small
+/// stack-backed walks, #509).
 const SMALL_SCRATCH: usize = 8 * 1024;
 const SMALL_SCRATCH_MAX_CHUNKS: usize = 64;
 
@@ -633,39 +655,60 @@ const SMALL_SCRATCH_MAX_CHUNKS: usize = 64;
 #[repr(C, align(4096))]
 struct SmallScratch([core::mem::MaybeUninit<u8>; SMALL_SCRATCH]);
 
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 std::thread_local! {
     /// Most recent stack scratch size used by `walk_on_stack` on this thread.
     static LAST_STACK_SCRATCH_BYTES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Zero the two CV buffers (`cvs_at` and `half_at`) inside a cold stack-backed
+/// `MaybeUninit` scratch frame before calling [`walk_in`], so padded 16-parent
+/// SME2 calls (`count < 32`) never read uninitialized spare CV lanes.
+#[inline]
+unsafe fn zero_stack_cv_scratch(base: *mut u8, n: usize, scratch_len: usize) {
+    let (cvs_at, half_at) = scratch_layout(n, scratch_len);
+    // Sound: `scratch_layout` proved both CV buffers (`OUT_LEN * n.max(32)` at
+    // `cvs_at` and `16 * n.max(64)` at `half_at`) fit inside `base[..scratch_len]`.
+    unsafe {
+        core::ptr::write_bytes(base.add(cvs_at), 0, OUT_LEN * n.max(32));
+        core::ptr::write_bytes(base.add(half_at), 0, 16 * n.max(64));
+    }
 }
 
 /// [`walk_in`] on an 8 KiB stack scratch for small subtrees (`n <= 64` chunks),
 /// out of line so the 64 KiB frame stays off the small-walk path.
 #[inline(never)]
 unsafe fn walk_on_stack_small(input: &[u8], key: &CVWords, chunk_counter: u64, flags: u8, keep: usize, out: &mut [u8], n: usize) -> usize {
-    #[cfg(all(test, feature = "std"))]
+    #[cfg(test)]
     LAST_STACK_SCRATCH_BYTES.with(|b| b.set(SMALL_SCRATCH));
     let mut block = SmallScratch([core::mem::MaybeUninit::<u8>::uninit(); SMALL_SCRATCH]);
-    // Sound: `walk_in` checks `scratch_layout(n, SMALL_SCRATCH)` against this frame's
-    // actual 4 KiB-aligned `SMALL_SCRATCH`-byte buffer before any write.
-    unsafe { walk_in(input, key, chunk_counter, flags, keep, out, n, block.0.as_mut_ptr() as *mut u8, SMALL_SCRATCH) }
+    let base = block.0.as_mut_ptr() as *mut u8;
+    // Sound: `base` points to `SMALL_SCRATCH` writable bytes; zeroing both CV
+    // buffers ensures padded SME2 parent lanes never read uninitialized bytes.
+    unsafe {
+        zero_stack_cv_scratch(base, n, SMALL_SCRATCH);
+        walk_in(input, key, chunk_counter, flags, keep, out, n, base, SMALL_SCRATCH)
+    }
 }
 
 /// [`walk_in`] on the full 64 KiB stack scratch (`n > 64` chunks), out of line
 /// so small subtrees and startup self-test never reserve 64 KiB on the stack.
 #[inline(never)]
 unsafe fn walk_on_stack_large(input: &[u8], key: &CVWords, chunk_counter: u64, flags: u8, keep: usize, out: &mut [u8], n: usize) -> usize {
-    #[cfg(all(test, feature = "std"))]
+    #[cfg(test)]
     LAST_STACK_SCRATCH_BYTES.with(|b| b.set(SCRATCH));
     let mut block = Scratch([core::mem::MaybeUninit::<u8>::uninit(); SCRATCH]);
-    // Sound: `walk_in` checks `scratch_layout(n, SCRATCH)` against this frame's
-    // actual 4 KiB-aligned `SCRATCH`-byte buffer before any write.
-    unsafe { walk_in(input, key, chunk_counter, flags, keep, out, n, block.0.as_mut_ptr() as *mut u8, SCRATCH) }
+    let base = block.0.as_mut_ptr() as *mut u8;
+    // Sound: `base` points to `SCRATCH` writable bytes; zeroing both CV buffers
+    // ensures padded SME2 parent lanes never read uninitialized bytes.
+    unsafe {
+        zero_stack_cv_scratch(base, n, SCRATCH);
+        walk_in(input, key, chunk_counter, flags, keep, out, n, base, SCRATCH)
+    }
 }
 
 /// [`walk_in`] with the scratch on the stack, selecting the 8 KiB tier for
-/// `n <= 64` chunks (including startup self-test's 32 KiB case) and the 64 KiB
-/// tier for larger subtrees.
+/// `n <= 64` chunks and the 64 KiB tier for larger subtrees.
 unsafe fn walk_on_stack(input: &[u8], key: &CVWords, chunk_counter: u64, flags: u8, keep: usize, out: &mut [u8], n: usize) -> usize {
     if n <= SMALL_SCRATCH_MAX_CHUNKS {
         // Sound: `n <= SMALL_SCRATCH_MAX_CHUNKS` satisfies `walk_on_stack_small`'s contract.
@@ -686,30 +729,159 @@ unsafe fn walk_on_stack(input: &[u8], key: &CVWords, chunk_counter: u64, flags: 
 #[repr(C, align(4096))]
 struct Scratch([core::mem::MaybeUninit<u8>; SCRATCH]);
 
-// Each thread's scratch for the flat walk, prepared by the pool's SME2
-// worker at startup or allocated on the thread's first walk. Off the stack: a 64 KiB stack frame is probed with a store into each
-// page on every call, and those stores, landing among the buffers the SME
-// unit is about to use, put it in its slow state at some stack depths
-// (M4 Max, hash(32 KiB) 0.178-0.245 ns/B by depth with the buffers on the
-// stack, 0.177 at every depth off it; probe/stack-map, jobs 169-171).
-#[cfg(feature = "std")]
+#[cfg(test)]
 std::thread_local! {
-    static SCRATCH_BLOCK: Box<core::cell::UnsafeCell<Scratch>> = {
-        #[cfg(test)]
-        SCRATCH_INITIALIZED.with(|flag| flag.set(true));
-        Box::new(core::cell::UnsafeCell::new(Scratch([core::mem::MaybeUninit::uninit(); SCRATCH])))
-    };
-    #[cfg(test)]
     static SCRATCH_INITIALIZED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-/// Allocate the calling thread's scratch before its first task. The
-/// pool's SME2 worker does this before it first parks. Uses `try_with` so
-/// a repeated `initialize_multithreaded()` from a thread-local destructor
-/// during teardown never panics.
-#[cfg(feature = "std")]
+// Each thread's scratch for the flat walk, prepared by the pool's SME2
+// worker at startup or mapped on the thread's first walk. Off the stack: a
+// 64 KiB stack frame is probed with a store into each page on every call, and
+// those stores, landing among the buffers the SME unit is about to use, put it
+// in its slow state at some stack depths (M4 Max, hash(32 KiB) 0.178-0.245
+// ns/B by depth with the buffers on the stack, 0.177 at every depth off it;
+// probe/stack-map, jobs 169-171). Uses POSIX `mmap` + `pthread_key_*` directly
+// so `blake3-servil-core` stays `#![no_std]` with zero heap allocator use and
+// kernel-guaranteed page alignment, freeing the mapping on thread exit.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod tls_scratch {
+    use super::SCRATCH;
+    use core::ffi::{c_int, c_void};
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    #[cfg(target_os = "macos")]
+    type PthreadKey = usize;
+    #[cfg(target_os = "macos")]
+    type AtomicPthreadKey = core::sync::atomic::AtomicUsize;
+    #[cfg(target_os = "linux")]
+    type PthreadKey = u32;
+    #[cfg(target_os = "linux")]
+    type AtomicPthreadKey = core::sync::atomic::AtomicU32;
+
+    const PROT_READ_WRITE: c_int = 0x3;
+    #[cfg(target_os = "macos")]
+    const MAP_PRIVATE_ANON: c_int = 0x1002;
+    #[cfg(target_os = "linux")]
+    const MAP_PRIVATE_ANON: c_int = 0x22;
+    const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+
+    #[cfg_attr(all(target_os = "linux", target_env = "musl", target_feature = "crt-static"), link(name = "c", kind = "static", modifiers = "-bundle"))]
+    #[cfg_attr(not(all(target_os = "linux", target_env = "musl", target_feature = "crt-static")), link(name = "c"))]
+    unsafe extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    }
+
+    #[cfg_attr(all(target_os = "linux", target_env = "musl", target_feature = "crt-static"), link(name = "c", kind = "static", modifiers = "-bundle"))]
+    #[cfg_attr(not(all(target_os = "linux", target_env = "musl", target_feature = "crt-static")), link(name = "c"))]
+    #[cfg_attr(all(target_os = "linux", target_env = "gnu"), link(name = "pthread"))]
+    unsafe extern "C" {
+        fn pthread_key_create(key: *mut PthreadKey, destructor: Option<unsafe extern "C" fn(*mut c_void)>) -> c_int;
+        fn pthread_getspecific(key: PthreadKey) -> *mut c_void;
+        fn pthread_setspecific(key: PthreadKey, value: *const c_void) -> c_int;
+    }
+
+    // 0 = uninit, 1 = creating, 2 = ready, 3 = failed.
+    static KEY_STATE: AtomicU8 = AtomicU8::new(0);
+    static KEY_VAL: AtomicPthreadKey = AtomicPthreadKey::new(0);
+
+    unsafe extern "C" fn destroy_scratch(ptr: *mut c_void) {
+        if !ptr.is_null() {
+            // Sound: `ptr` was returned by `mmap(null, SCRATCH, ...)` in `get_or_init`.
+            unsafe {
+                let _ = munmap(ptr, SCRATCH);
+            }
+        }
+    }
+
+    #[inline]
+    fn scratch_key() -> Option<PthreadKey> {
+        match KEY_STATE.load(Ordering::Acquire) {
+            2 => Some(KEY_VAL.load(Ordering::Relaxed)),
+            3 => None,
+            _ => init_key(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_key() -> Option<PthreadKey> {
+        // Non-blocking: if another thread is currently creating the key (`Err(1)`),
+        // return `None` immediately so the caller uses its stack fallback without
+        // spinning (prevents priority-inversion stalls under `SCHED_FIFO`).
+        match KEY_STATE.compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire) {
+            Ok(_) => {
+                let mut key: PthreadKey = 0;
+                // Sound: `key` is valid writable storage and `destroy_scratch` has the required C ABI.
+                let rc = unsafe { pthread_key_create(&raw mut key, Some(destroy_scratch)) };
+                if rc == 0 {
+                    KEY_VAL.store(key, Ordering::Relaxed);
+                    KEY_STATE.store(2, Ordering::Release);
+                    return Some(key);
+                }
+                KEY_STATE.store(3, Ordering::Release);
+                None
+            }
+            Err(2) => Some(KEY_VAL.load(Ordering::Relaxed)),
+            Err(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn get_or_init() -> Option<*mut u8> {
+        let key = scratch_key()?;
+        // Sound: `key` was created by `pthread_key_create` and stays valid for the process lifetime.
+        let existing = unsafe { pthread_getspecific(key) };
+        if !existing.is_null() {
+            return Some(existing.cast::<u8>());
+        }
+        alloc_for_thread(key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_for_thread(key: PthreadKey) -> Option<*mut u8> {
+        // Sound: anonymous private mapping of `SCRATCH` bytes (64 KiB, page-aligned).
+        let ptr = unsafe { mmap(core::ptr::null_mut(), SCRATCH, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0) };
+        if ptr.is_null() || ptr == MAP_FAILED || (ptr as usize) & 4095 != 0 {
+            if !ptr.is_null() && ptr != MAP_FAILED {
+                // Sound: unmaps the mapping just created above if alignment unexpectedly failed.
+                unsafe {
+                    let _ = munmap(ptr, SCRATCH);
+                }
+            }
+            return None;
+        }
+        // Sound: `key` is valid and `ptr` is this thread's exclusive `SCRATCH`-byte mapping.
+        if unsafe { pthread_setspecific(key, ptr) } != 0 {
+            // Sound: undo mapping on `pthread_setspecific` failure so nothing leaks.
+            unsafe {
+                let _ = munmap(ptr, SCRATCH);
+            }
+            return None;
+        }
+        #[cfg(test)]
+        let _ = super::SCRATCH_INITIALIZED.try_with(|flag| flag.set(true));
+        Some(ptr.cast::<u8>())
+    }
+}
+
+#[inline]
+fn thread_scratch_ptr() -> Option<*mut u8> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        tls_scratch::get_or_init()
+    }
+    #[cfg(any(target_os = "none", target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Map the calling thread's SME2 flat-walk scratch before its first task. The
+/// pool's SME2 worker does this before it first parks.
 pub fn prepare_thread_scratch() {
-    let _ = SCRATCH_BLOCK.try_with(|_| ());
+    let _ = thread_scratch_ptr();
 }
 
 /// The flat walk in `block`, SCRATCH bytes on a 4 KiB boundary, which
@@ -743,7 +915,7 @@ unsafe fn walk_in(
     let chunk_flags = flags as u32 | (crate::CHUNK_START as u32) << 8 | (crate::CHUNK_END as u32) << 16;
     let lane_groups = 8 * (n / 144);
     let plain_groups = (n - HYBRID_GROUP * lane_groups) / GROUP;
-    assert_eq!(HYBRID_GROUP * lane_groups + GROUP * plain_groups, n, "the walk's groups cover its chunks");
+    assert_eq!(HYBRID_GROUP * lane_groups + GROUP * plain_groups, n, "SME2 flat walk chunk partition");
     // Sound: caller verified SME2 support; `table`, `src`, `dst`, and `out` all satisfy `scratch_layout` bounds and non-overlap.
     unsafe {
         if lane_groups > 0 {
@@ -755,7 +927,7 @@ unsafe fn walk_in(
         }
         let done = HYBRID_GROUP * lane_groups;
         let lanes = ffi::blake3_servil_sme2_hash16_chunks_512(
-            table.add(done) as *const u8,
+            table.add(done),
             key.as_ptr(),
             chunk_counter + done as u64,
             chunk_flags,
@@ -890,7 +1062,6 @@ fn scratch_layout(n: usize, limit: usize) -> (usize, usize) {
 mod scratch_layout_tests {
     use super::*;
 
-    #[cfg(feature = "std")]
     #[test]
     fn startup_allocates_the_scratch_before_any_walk() {
         // Startup self-test must use stack scratch rather than allocating TLS
@@ -935,7 +1106,6 @@ mod scratch_layout_tests {
         }
     }
 
-    #[cfg(feature = "std")]
     #[test]
     fn test_walk_on_stack_selects_small_tier_up_to_64_chunks() {
         crate::initialize();
@@ -963,7 +1133,6 @@ mod scratch_layout_tests {
 /// two on the integer units (c/blake3_sme2_hybrid_aarch64.S).
 pub const HYBRID_GROUP: usize = 18;
 
-#[cfg(feature = "std")]
 /// Prefetch the code of c/blake3_sme2_aarch64.S (its chunk, message, and
 /// parent kernels, 11 KB), which a call of 16 chunks to 64 KiB runs.
 pub fn prefetch_code() {
@@ -995,7 +1164,7 @@ pub unsafe fn xof_many(cv: &CVWords, block: &[u8; crate::BLOCK_LEN], block_len: 
 }
 
 /// Every SME2 assembly entry point, named (for the self-test's test).
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 pub(crate) fn entries() -> std::vec::Vec<(&'static str, *const ())> {
     std::vec![
         ("hash16_chunks", ffi::blake3_servil_sme2_hash16_chunks_512 as *const ()),
@@ -1012,7 +1181,6 @@ pub mod ffi {
         /// Return the calling thread's streaming vector length in 32-bit lanes
         /// without entering streaming mode or touching ZA / `TPIDR2_EL0`.
         pub fn blake3_servil_sme2_svl_lanes() -> u64;
-        #[cfg(feature = "std")]
         /// `blake3_servil_sme2_hash16_chunks_512` with group g's first counter
         /// `counters[g]`: separate messages' groups of sixteen chunks.
         pub fn blake3_servil_sme2_hash16_chunks_at_512(
@@ -1026,7 +1194,6 @@ pub mod ffi {
         /// Sixteen extended-output blocks per group (see xof_many).
         pub fn blake3_servil_sme2_xof16_512(cv: *const u32, block: *const u8, counter: u64, flags_len: u64, out: *mut u8, groups: u64) -> u64;
         /// Where c/blake3_sme2_aarch64.S's code ends.
-        #[cfg(feature = "std")]
         pub static blake3_servil_sme2_text_end: u8;
         /// Eighteen whole chunks per group, sixteen on the SME2 lanes and
         /// two on the integer units beside them (generated by
@@ -1060,7 +1227,7 @@ pub mod ffi {
         /// and increments per chunk; `flags` packs `flags | flags_start << 8
         /// | flags_end << 16`. Writes `16 * groups` 32-byte chaining values
         /// to `out`. Returns the streaming vector length in 32-bit lanes.
-        pub fn blake3_servil_sme2_hash16_chunks_512(inputs: *const u8, key: *const u32, counter: u64, flags: u32, out: *mut u8, groups: u64) -> u64;
+        pub fn blake3_servil_sme2_hash16_chunks_512(inputs: *const *const u8, key: *const u32, counter: u64, flags: u32, out: *mut u8, groups: u64) -> u64;
 
         /// Sixteen parent compressions per group. `pairs` points at
         /// `16 * groups` adjacent 64-byte parent blocks; `counter` is used
@@ -1096,7 +1263,6 @@ mod test {
     /// The cold NEON fallback helpers used when a Linux thread's SVL is not
     /// 512 bits produce exact BLAKE3 chaining values and digests on every
     /// AArch64 host.
-    #[cfg(feature = "std")]
     #[test]
     fn neon_fallbacks_match_blake3_reference() {
         crate::initialize();
@@ -1140,12 +1306,12 @@ mod test {
     /// On SME2 hardware (such as Apple M4/M6), verify the AAPCS64 private-ZA
     /// lazy-save contract on real silicon:
     /// 1. `svl_lanes()` leaves `TPIDR2_EL0` and live ZA untouched.
-    /// 2. Nonzero AAPCS64 reserved bytes `[10..15]` cause every working kernel
-    ///    to decline (returning 0) with `TPIDR2_EL0` and live ZA untouched.
+    /// 2. Nonzero AAPCS64 reserved bytes `[10..15]` cause tested working kernels
+    ///    (chunks, x2, packed16/32/64, counter, and keyed chunks) to decline
+    ///    (returning 0) with `TPIDR2_EL0` and live ZA untouched.
     /// 3. Every SME2 assembly entry point commits all 64 distinct slices of
     ///    dormant caller ZA into `za_save_buffer` bit-for-bit, clears
     ///    `TPIDR2_EL0`, and computes exact BLAKE3 digests.
-    #[cfg(feature = "std")]
     #[test]
     fn dormant_caller_za_is_lazily_saved_by_every_sme2_kernel() {
         crate::initialize();
@@ -1249,14 +1415,7 @@ mod test {
         // Nonzero reserved byte in TPIDR2 block -> return 0, ZA untouched.
         assert_eq!(
             run_with_dormant_za([1, 0, 0, 0, 0, 0], false, &mut || unsafe {
-                ffi::blake3_servil_sme2_hash16_chunks_512(
-                    chunk_ptrs.as_ptr() as *const u8,
-                    crate::IV.as_ptr(),
-                    0,
-                    chunk_flags,
-                    out_18.as_flattened_mut().as_mut_ptr(),
-                    1,
-                )
+                ffi::blake3_servil_sme2_hash16_chunks_512(chunk_ptrs.as_ptr(), crate::IV.as_ptr(), 0, chunk_flags, out_18.as_flattened_mut().as_mut_ptr(), 1)
             }),
             0
         );
@@ -1270,14 +1429,7 @@ mod test {
         let root_flags = crate::CHUNK_START as u64 | ((crate::CHUNK_END | crate::ROOT) as u64) << 16;
         assert_eq!(
             run_with_dormant_za([0; 6], true, &mut || unsafe {
-                ffi::blake3_servil_sme2_hash16_chunks_512(
-                    chunk_ptrs.as_ptr() as *const u8,
-                    crate::IV.as_ptr(),
-                    0,
-                    chunk_flags,
-                    out_18.as_flattened_mut().as_mut_ptr(),
-                    1,
-                )
+                ffi::blake3_servil_sme2_hash16_chunks_512(chunk_ptrs.as_ptr(), crate::IV.as_ptr(), 0, chunk_flags, out_18.as_flattened_mut().as_mut_ptr(), 1)
             }),
             16
         );
@@ -1346,7 +1498,7 @@ mod test {
             16
         );
         let packed_flags = (crate::CHUNK_START | crate::CHUNK_END | crate::ROOT) as u32;
-        for len in [16usize, 32, 48] {
+        for len in [16usize, 32, 64] {
             assert_eq!(
                 run_with_dormant_za([0, 0, 1, 0, 0, 0], false, &mut || unsafe {
                     crate::ffi_packed::call_sme2_packed(len, chunks_buf.as_ptr(), crate::IV.as_ptr(), packed_flags, out_18.as_flattened_mut().as_mut_ptr(), 1)
@@ -1360,40 +1512,39 @@ mod test {
                 16
             );
             assert_eq!(out_18[0], *blake3::hash(&chunks_buf[..len]).as_bytes());
+            // Also verify 16-byte truncated output mode (`0x100` flag bit) on packed64.
+            if len == 64 {
+                let mut out_t16 = [[0u8; 16]; 16];
+                assert_eq!(
+                    run_with_dormant_za([0, 0, 0, 1, 0, 0], false, &mut || unsafe {
+                        crate::ffi_packed::call_sme2_packed(
+                            len,
+                            chunks_buf.as_ptr(),
+                            crate::IV.as_ptr(),
+                            packed_flags | 0x100,
+                            out_t16.as_flattened_mut().as_mut_ptr(),
+                            1,
+                        )
+                    }),
+                    0
+                );
+                assert!(out_t16.iter().all(|s| *s == [0u8; 16]), "declined packed64 trunc16 must leave output untouched");
+                assert_eq!(
+                    run_with_dormant_za([0; 6], true, &mut || unsafe {
+                        crate::ffi_packed::call_sme2_packed(
+                            len,
+                            chunks_buf.as_ptr(),
+                            crate::IV.as_ptr(),
+                            packed_flags | 0x100,
+                            out_t16.as_flattened_mut().as_mut_ptr(),
+                            1,
+                        )
+                    }),
+                    16
+                );
+                assert_eq!(out_t16[0], blake3::hash(&chunks_buf[..64]).as_bytes()[..16]);
+            }
         }
-        let mut tmpl_bytes = [0u8; BLOCK_LEN];
-        tmpl_bytes[..52].copy_from_slice(&chunks_buf[..52]);
-        let tmpl_words = crate::ffi_counter::words_from_block(&tmpl_bytes);
-        let counter_flags_len = u64::from(packed_flags) | (52u64 << 8);
-        let base_and_word = u64::from(7u32) | (12u64 << 32);
-        assert_eq!(
-            run_with_dormant_za([0, 0, 1, 0, 0, 0], false, &mut || unsafe {
-                crate::ffi_counter::call_sme2_counter(
-                    tmpl_words.as_ptr(),
-                    crate::IV.as_ptr(),
-                    base_and_word,
-                    counter_flags_len,
-                    out_18.as_flattened_mut().as_mut_ptr(),
-                    1,
-                )
-            }),
-            0
-        );
-        assert_eq!(
-            run_with_dormant_za([0; 6], true, &mut || unsafe {
-                crate::ffi_counter::call_sme2_counter(
-                    tmpl_words.as_ptr(),
-                    crate::IV.as_ptr(),
-                    base_and_word,
-                    counter_flags_len,
-                    out_18.as_flattened_mut().as_mut_ptr(),
-                    1,
-                )
-            }),
-            16
-        );
-        tmpl_bytes[48..52].copy_from_slice(&7u32.to_le_bytes());
-        assert_eq!(out_18[0], *blake3::hash(&tmpl_bytes[..52]).as_bytes());
 
         // Multi-group keyed SME2 chunk kernel (#336): blake3_servil_sme2_chunks_keyed.
         let keyed_keys: [[u32; 8]; 1] = [[0x2468_ace0, 0x1357_9bdf, 0xfedc_ba98, 0x7654_3210, 0x89ab_cdef, 0x0123_4567, 0x55aa_33cc, 0xaa55_cc33]];

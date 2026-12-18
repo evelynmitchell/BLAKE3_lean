@@ -11,10 +11,11 @@ blake3_servil_output16:
     push rbp
 .cfi_def_cfa_offset 16
 .cfi_offset rbp, -16
+    push r15
+.cfi_def_cfa_offset 24
+.cfi_offset r15, -24
     mov rbp, rsp
 .cfi_def_cfa_register rbp
-    push r15
-.cfi_offset r15, -24
     and rsp, -64
     sub rsp, 384
     mov r15, rsi
@@ -575,11 +576,13 @@ blake3_servil_output16:
     vshufi32x4 zmm4, zmm1, zmm0, 221
     vmovdqu32 ZMMWORD PTR [r15 + 448], zmm4
     vzeroupper
-    lea rsp, [rbp - 8]
+    mov rsp, rbp
+.cfi_def_cfa_register rsp
     pop r15
+.cfi_def_cfa_offset 16
 .cfi_restore r15
     pop rbp
-.cfi_def_cfa rsp, 8
+.cfi_def_cfa_offset 8
 .cfi_restore rbp
     ret
 .cfi_endproc

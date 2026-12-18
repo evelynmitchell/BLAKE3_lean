@@ -36,6 +36,7 @@ second run waits for the first, and a run ends what an earlier run that
 was killed outright left running (its build, its model).
 """
 
+from dataclasses import dataclass
 import fcntl
 import os
 import re
@@ -50,59 +51,154 @@ SOURCE = os.path.join("threads", "src", "pipeline.rs")
 # Git ignores them, and a build with --locked needs them.
 LOCK_FILES = ("Cargo.lock", os.path.join("threads", "Cargo.lock"))
 
-# (name, the text to find once, what replaces it)
+@dataclass(frozen=True)
+class Failure:
+    """Typed classification of a model failure (`kind` separates scheduler
+    deadlocks from raw panic payloads, Pipeline stops, allocator aborts, and
+    unexplained signals so arbitrary panic text cannot spoof a deadlock)."""
+
+    kind: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class Expect:
+    """Admissible failure kind (and optional anchored regex on `detail`)."""
+
+    kind: str
+    pattern: str | None = None
+
+
+# Anchored regex matching Shuttle's exact labelled digest-comparison assertion
+# failure lines alone (rejecting bare unlabelled `assert_eq!` failures such as
+# batch-shape checks as well as unrelated `assert_eq!` messages).
+DIGEST_MISMATCH_RE = (
+    r"^assertion `left == right` failed: "
+    r"(?:message \d+'s digest|batch \d+'s digest \d+|tail message digest|"
+    r"second Plain message digest|reused-slot distinct-key override digest)$"
+)
+BATCH_DIGEST_MISMATCH_RE = r"^assertion `left == right` failed: batch \d+'s digest \d+$"
+STORAGE_UAF_RE = r"^PipeStorage used after release$"
+# Match Rust panic headers including empty thread names, apostrophes, and
+# multiline thread names, separating the thread name from the panic location.
+PANIC_HEADER_RE = re.compile(r"^thread '.*'(?: \(\d+\))? panicked at (.+)$")
+PANIC_CONTINUATION_RE = re.compile(r"^.*'(?: \(\d+\))? panicked at (.+)$")
+# Match Shuttle's runtime source path (either `shuttle/src/runtime/` or a
+# versioned crate `shuttle-<major>.<minor>.<patch>.../src/runtime/`), rejecting
+# unrelated crates like `shuttle-adapter/src/runtime/`.
+SHUTTLE_LOC_RE = re.compile(r"(?:^|[/\\])shuttle(?:-\d+\.\d+\.\d+[^/\\\s]*)?[/\\]src[/\\]runtime[/\\]")
+SHUTTLE_DEADLOCK_RE = re.compile(r"^deadlock! blocked tasks:\s*\[(.*)\]$")
+
+EXPECT_DEADLOCK = (Expect("deadlock"),)
+EXPECT_DIGEST_MISMATCH = (Expect("panic", DIGEST_MISMATCH_RE),)
+EXPECT_STORAGE_UAF = (Expect("panic", STORAGE_UAF_RE),)
+
+# (name, the text to find once, what replaces it, admissible Expect entries)
 FAULTS = [
     (
         "a group is published done before its members are hashed",
-        "        unsafe { task.run_members(tree, platform) };\n",
-        "        group.completed_epoch.swap(epoch, Ordering::SeqCst);\n        unsafe { task.run_members(tree, platform) };\n",
+        "        unsafe { task.run_members(&tree) };\n",
+        "        self.slot.get().group_completed[group_idx].swap(epoch, Ordering::SeqCst);\n        unsafe { task.run_members(&tree) };\n",
+        EXPECT_DIGEST_MISMATCH,
     ),
     (
         "a finished task wakes no one",
-        "    publish();\n    storage.waker.notify_after_seqcst();\n",
+        "    publish();\n    waker.notify_after_seqcst();\n",
         "    publish();\n",
+        EXPECT_DEADLOCK,
     ),
     (
         "a room piece is published done before it is hashed",
-        "        unsafe { *pnode.out.0.get() = value };",
-        "        pnode.done.swap(true, Ordering::SeqCst);\n        unsafe { *pnode.out.0.get() = value };",
-
+        "        let slot = unsafe { *pnode.slot.get() } as usize;",
+        "        pnode.done.swap(true, Ordering::SeqCst);\n        let slot = unsafe { *pnode.slot.get() } as usize;",
+        (Expect("panic", r"^a chaining value that was never set$"), Expect("panic", DIGEST_MISMATCH_RE)),
     ),
     (
         "a room piece gives its room back before it has read it",
-        "        let ptr = unsafe { rooms.room_ptr(room_idx as usize).add(offset) };",
-        "        self.storage.rooms.release_n(room_idx, 1);\n        let ptr = unsafe { rooms.room_ptr(room_idx as usize).add(offset) };",
-
+        "        let ptr = unsafe { rooms.room_ptr(room_idx as usize).add(offset) };\n        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };\n        let tree = self.tree_for_worker(slot, custom, use_sme2);\n        let value = if index == 0 {\n            RoomValue::First(blake3_servil_core::__private::tree_subtree_halves(&tree, ROOM_LEVEL, index, bytes))\n        } else if len == ROOM_LEN {\n            RoomValue::Whole(tree.subtree_cv(ROOM_LEVEL, index, bytes))\n        } else {\n            RoomValue::Last(tree.last_cv(index << ROOM_LEVEL, bytes))\n        };\n        // Sound: this piece's output is its worker's alone until `done`.\n        unsafe { *pnode.out.0.get() = value };\n        self.rooms.release_n(room_idx, 1);",
+        "        self.rooms.release_n(room_idx, 1);\n        let ptr = unsafe { rooms.room_ptr(room_idx as usize).add(offset) };\n        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };\n        let tree = self.tree_for_worker(slot, custom, use_sme2);\n        let value = if index == 0 {\n            RoomValue::First(blake3_servil_core::__private::tree_subtree_halves(&tree, ROOM_LEVEL, index, bytes))\n        } else if len == ROOM_LEN {\n            RoomValue::Whole(tree.subtree_cv(ROOM_LEVEL, index, bytes))\n        } else {\n            RoomValue::Last(tree.last_cv(index << ROOM_LEVEL, bytes))\n        };\n        unsafe { *pnode.out.0.get() = value };",
+        EXPECT_DIGEST_MISMATCH,
     ),
     (
         "a message's pieces are published done before the last is hashed",
-        "        if self.tasks_left[slot].fetch_sub(1, Ordering::AcqRel) == 1 {\n            // Sound: this is the slot's last task",
-        "        if self.tasks_left[slot].fetch_sub(1, Ordering::AcqRel) != 0 {\n            // Sound: this is the slot's last task",
+        "                if unsafe { (*tasks_left_ptr).fetch_sub(1, Ordering::AcqRel) } == 1 {",
+        "                if unsafe { (*tasks_left_ptr).fetch_sub(1, Ordering::AcqRel) } != 0 {",
+        (Expect("panic", r"^the last piece supplied its value$"), Expect("panic", DIGEST_MISMATCH_RE)),
     ),
     (
-        "a storage goes back on the free list while a Room still holds it",
-        "        if st.holders.fetch_sub(n, Ordering::AcqRel) == n {",
-        "        if st.holders.fetch_sub(n, Ordering::AcqRel) >= n {",
+        "a storage is freed while a Room still holds it",
+        "        if unsafe { (*st).holders.fetch_sub(n, Ordering::AcqRel) } == n {",
+        "        if unsafe { (*st).holders.fetch_sub(n, Ordering::AcqRel) } >= n {",
+        EXPECT_STORAGE_UAF,
     ),
     (
         "a Room's drop gives back one credit more than it has",
         "        let unused = ROOM_CREDITS - (self.commits as usize);",
         "        let unused = ROOM_CREDITS - (self.commits as usize) + (self.commits != 0) as usize;",
+        EXPECT_DIGEST_MISMATCH,
     ),
     (
         "a Room's drop wakes no one",
-        "        } else if prev == unused {\n            // Even if Pipeline::drop races right after our `fetch_sub` and\n            // recycles `&'static PipeStorage`, waking a WakerSlot is benign.\n            self.storage.waker.notify_after_seqcst();\n        }",
+        "        } else if prev == unused {\n            // Even if `Pipeline::drop` raced right after `fetch_sub` and freed\n            // `PipeStorage`, `waker` lives in `&'static PipeSlot` and waking it\n            // is benign.\n            waker.notify_after_seqcst();\n        }",
         "        }",
+        EXPECT_DEADLOCK,
     ),
     (
         "a loan's event comes before the loan is marked complete",
-        "            if desc.loan_epoch != 0 {\n                self.storage.loan_completed[slot].0.store(desc.loan_epoch, Ordering::Release);\n            }\n            finished(storage, || {\n                self.slot_done[slot].swap(true, Ordering::SeqCst);\n            });",
-        "            finished(storage, || {\n                self.slot_done[slot].swap(true, Ordering::SeqCst);\n            });\n            if desc.loan_epoch != 0 {\n                self.storage.loan_completed[slot].0.store(desc.loan_epoch, Ordering::Release);\n            }",
+        "                    let (waker, done_ptr, loan_mark) = unsafe { &*st }.finish_multi_slot(slot, custom);\n                    if let Some((loan_completed, epoch)) = loan_mark {\n                        loan_completed.store(epoch, Ordering::Release);\n                    }\n                    finished(waker, || {\n                        // Sound: `done_ptr` points to `slot_done[slot]` inside `*st`,\n                        // live until this `SeqCst` swap completes.\n                        unsafe { (*done_ptr).swap(true, Ordering::SeqCst) };\n                    });",
+        "                    let (waker, done_ptr, loan_mark) = unsafe { &*st }.finish_multi_slot(slot, custom);\n                    finished(waker, || {\n                        unsafe { (*done_ptr).swap(true, Ordering::SeqCst) };\n                    });\n                    if let Some((loan_completed, epoch)) = loan_mark {\n                        loan_completed.store(epoch, Ordering::Release);\n                    }",
+        (Expect("stop", r"^a Pipeline Lent guard was dropped before its message finished hashing"),),
     ),
     (
         "a batch's tasks are published done before the last has hashed",
-        "            if self.tasks_left[slot].fetch_sub(1, Ordering::AcqRel) == 1 {\n                finished(storage, || {",
-        "            if self.tasks_left[slot].fetch_sub(1, Ordering::AcqRel) != 0 {\n                finished(storage, || {",
+        "                let tasks_left_ptr = unsafe { &*st }.run_multi_piece(slot, piece as usize, custom, use_sme2);",
+        "                let tasks_left_ptr = unsafe { &*st }.run_multi_piece(slot, piece as usize, custom, use_sme2);\n                let is_batch = matches!(unsafe { (*(&*st).multi[slot].get()).kind }, MultiKind::Batch { .. });\n                if is_batch && unsafe { (&*(&*st).multi[slot].get()).pieces } >= 2 {\n                    if unsafe { (*tasks_left_ptr).fetch_sub(1, Ordering::AcqRel) } == 2 {\n                        let (waker, done_ptr, _) = unsafe { &*st }.finish_multi_slot(slot, custom);\n                        finished(waker, || { unsafe { (*done_ptr).swap(true, Ordering::SeqCst) }; });\n                    }\n                    return;\n                }",
+        (Expect("panic", BATCH_DIGEST_MISMATCH_RE),),
+    ),
+    (
+        "a storage retirement is omitted when its last holder drops",
+        "            crate::pipeline_sync::retire_storage!(st);",
+        "            let _ = st;",
+        (Expect("panic", r"^assertion `left == right` failed: all allocated PipeStorages retired before run end$"),),
+    ),
+    (
+        "a worker reads PipeSlot from storage after publishing completion",
+        "                let (waker, completed, epoch) = unsafe { &*st }.run_group(group as usize, custom_slot, use_sme2);\n                finished(waker, || {\n                    completed.swap(epoch, Ordering::SeqCst);\n                });",
+        "                let (_, completed, epoch) = unsafe { &*st }.run_group(group as usize, custom_slot, use_sme2);\n                completed.swap(epoch, Ordering::SeqCst);\n                unsafe { &*st }.slot.get().waker.notify_after_seqcst();",
+        EXPECT_STORAGE_UAF,
+    ),
+    (
+        "a worker loads a storage atomic after publishing completion",
+        "                let (waker, done_ptr) = unsafe { &*st }.run_room_piece(pnode as usize, custom, use_sme2);\n                finished(waker, || {\n                    // Sound: `done_ptr` points to `pieces[pnode].done` inside `*st`,\n                    // live until this `SeqCst` swap completes.\n                    unsafe { (*done_ptr).swap(true, Ordering::SeqCst) };\n                });",
+        "                let (waker, done_ptr) = unsafe { &*st }.run_room_piece(pnode as usize, custom, use_sme2);\n                finished(waker, || {\n                    unsafe { (*done_ptr).swap(true, Ordering::SeqCst) };\n                    let _ = unsafe { (*done_ptr).load(Ordering::Acquire) };\n                });",
+        EXPECT_STORAGE_UAF,
+    ),
+    (
+        "Room::drop reads storage after releasing its credits",
+        "        let (waker, ref_ptr) = {\n            let st = self.storage();\n            (&st.slot.get().waker, core::ptr::addr_of!(st.rooms.refs[self.index as usize]))\n        };\n        // Sound: `ref_ptr` points to `rooms.refs[self.index]` inside `*self.storage`,\n        // which stays live until this `SeqCst` subtraction completes.\n        let prev = unsafe { (*ref_ptr).fetch_sub(unused, Ordering::SeqCst) };",
+        "        let ref_ptr = core::ptr::addr_of!(self.storage().rooms.refs[self.index as usize]);\n        let prev = unsafe { (*ref_ptr).fetch_sub(unused, Ordering::SeqCst) };\n        let waker = &self.storage().slot.get().waker;",
+        EXPECT_STORAGE_UAF,
+    ),
+    (
+        "a reused PipeSlot drops its saved group epoch",
+        "push(FreeSlot { slot, next_group_epoch,",
+        "push(FreeSlot { slot, next_group_epoch: 1,",
+        (Expect("panic", r"^saved next_group_epoch must exceed completed group epoch$"),),
+    ),
+    (
+        "a reused PipeSlot drops its saved loan epoch",
+        "next_loan_epoch });",
+        "next_loan_epoch: 1 });",
+        (
+            Expect("panic", r"^reused PipeSlot must advance loan_completed epoch: prev=\d+ (?:next|got)=\d+$"),
+            Expect("panic", r"^saved next_loan_epoch must exceed completed loan epoch$"),
+        ),
+    ),
+    (
+        "a non-last multi-piece worker reads storage after tasks_left decrement",
+        "                    });\n                }\n            }\n        }\n    }",
+        "                    });\n                } else {\n                    let _ = unsafe { (*tasks_left_ptr).load(Ordering::Acquire) };\n                }\n            }\n        }\n    }",
+        EXPECT_STORAGE_UAF,
     ),
 ]
 
@@ -232,32 +328,80 @@ def model_passes(copy, timeout=None):
     return run.returncode == 0, stdout + stderr
 
 
-def how_it_failed(said):
-    """Where and how a run of the model failed, for the reader of this
-    script's lines: the scenario it was in (the model names each as it
-    begins) and the failure's kind. The verdict is the model's exit
-    alone; this says whether the fault was caught for the reason its
-    name gives."""
+def _is_nonempty_deadlock_payload(payload):
+    m = SHUTTLE_DEADLOCK_RE.match(payload)
+    if not m:
+        return False
+    inner = m.group(1).strip()
+    return bool(inner) and any(ch not in " \t]" for ch in inner)
+
+
+def _find_first_panic(lines):
+    """Return `(location, payload_line)` for the first Rust panic in `lines`,
+    including empty or multiline thread names, stopping on line `i` when
+    `PANIC_HEADER_RE` matches there (so a later assertion line containing
+    `' panicked at ` can never override the first panic), and never crossing
+    a second `thread '` header."""
+    for i, line in enumerate(lines):
+        if not line.startswith("thread '"):
+            continue
+        m0 = PANIC_HEADER_RE.match(line)
+        if m0:
+            payload = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            return m0.group(1), payload
+        for j in range(i + 1, len(lines)):
+            if lines[j].startswith("thread '"):
+                return "", ""
+            mc = PANIC_CONTINUATION_RE.match(lines[j])
+            if mc:
+                payload = lines[j + 1].strip() if j + 1 < len(lines) else ""
+                return mc.group(1), payload
+        return "", ""
+    return None, None
+
+
+def how_it_failed_parts(said):
+    """Where and how a run of the model failed: `(scenario, Failure(kind, detail))`
+    where `scenario` is the last model scenario begun and `Failure.kind`
+    separates Shuttle scheduler deadlocks (`"deadlock"`) from raw panic
+    payloads (`"panic"`), Pipeline stops (`"stop"`), and unexplained signals
+    (`"signal"`)."""
     scenarios = [line.split(": ", 1)[1].strip() for line in said.splitlines() if line.startswith("shuttle_pipeline: ")]
     lines = said.splitlines()
-    at = [n for n, line in enumerate(lines) if "panicked at" in line]
+    panic_loc, payload = _find_first_panic(lines)
     stops = [line.strip() for line in lines if line.startswith("blake3-servil: ")]
-    # The C library's allocator, stopping a process whose memory it finds
-    # broken (a storage freed twice, or given out while held).
-    allocator = [line.strip() for line in lines if re.match(r"(free|malloc|realloc|munmap_chunk|double free|corrupted)\b.*(\(\)|:)", line.strip())]
-    if "deadlock!" in said:
-        how = "a deadlock"
-    elif at and at[0] + 1 < len(lines):
-        how = lines[at[0] + 1].strip()[:100]
+    if panic_loc is not None:
+        if SHUTTLE_LOC_RE.search(panic_loc) and _is_nonempty_deadlock_payload(payload):
+            failure = Failure("deadlock", "a deadlock")
+        else:
+            failure = Failure("panic", payload)
     elif stops:
-        how = "the Pipeline stopped the process: " + stops[-1][len("blake3-servil: "):][:100]
-    elif allocator:
-        how = "the allocator stopped the process: " + allocator[0][:100]
+        failure = Failure("stop", stops[-1][len("blake3-servil: "):])
     else:
         # Cargo's line for a test process that a signal ended.
         signalled = re.search(r"\(signal: [^)]*\)", said)
-        how = "the process ended with no word of the model's" + (f" {signalled[0]}" if signalled else "")
-    return f"in {scenarios[-1] if scenarios else 'no scenario'}: {how}"
+        failure = Failure("signal", "the process ended with no word of the model's" + (f" {signalled[0]}" if signalled else ""))
+    return (scenarios[-1] if scenarios else "no scenario"), failure
+
+
+def matches_expected(failure, expected):
+    for exp in expected:
+        if failure.kind != exp.kind:
+            continue
+        if exp.pattern is None or re.search(exp.pattern, failure.detail):
+            return True
+    return False
+
+
+def format_failure(failure):
+    if failure.kind == "stop":
+        return f"the Pipeline stopped the process: {failure.detail}"
+    return failure.detail
+
+
+def how_it_failed(said):
+    scenario, failure = how_it_failed_parts(said)
+    return f"in {scenario}: {format_failure(failure)[:140]}"
 
 
 def tree_files():
@@ -401,9 +545,11 @@ def controls(copy):
         sys.exit(f"pipeline_model_controls: {SOURCE} must be a regular file, not a symbolic link")
     with open(source, "rb") as f:
         original = f.read().decode()
-    for name, find, _ in FAULTS:
+    for name, find, _, expected in FAULTS:
         if original.count(find) != 1:
             sys.exit(f"pipeline_model_controls: the place of the fault '{name}' is not there once: update this script")
+        if not expected:
+            sys.exit(f"pipeline_model_controls: fault '{name}' declares no admissible failure class")
     passes, said = model_passes(copy)
     if not passes:
         sys.exit(f"pipeline_model_controls: the model fails on the Pipeline as it is:\n{said[-6000:]}")
@@ -411,7 +557,8 @@ def controls(copy):
     shutil.rmtree(os.path.join(home(), "logs"), ignore_errors=True)
     os.makedirs(os.path.join(home(), "logs"))
     missed = []
-    for name, find, replace in FAULTS:
+    unattributed = []
+    for name, find, replace, expected in FAULTS:
         if os.path.islink(source):
             sys.exit(f"pipeline_model_controls: {SOURCE} became a symbolic link before fault '{name}'")
         with open(source, "wb") as f:
@@ -421,11 +568,24 @@ def controls(copy):
         # reading of it.
         with open(os.path.join(home(), "logs", f"{len(os.listdir(os.path.join(home(), 'logs'))):02}.log"), "w") as f:
             f.write(f"{name}\n\n{said}")
-        print(f"MISSED  {name}" if passes else f"caught  {name} ({how_it_failed(said)})", flush=True)
         if passes:
+            print(f"MISSED  {name}", flush=True)
             missed.append(name)
-    if missed:
-        sys.exit(f"pipeline_model_controls: the model passes {len(missed)} planted faults")
+            continue
+        scenario, failure = how_it_failed_parts(said)
+        reason = f"in {scenario}: {format_failure(failure)}"
+        if matches_expected(failure, expected):
+            print(f"caught  {name} ({reason})", flush=True)
+        else:
+            print(f"NO VERDICT  {name} (unrelated failure: {reason})", flush=True)
+            unattributed.append(name)
+    if missed or unattributed:
+        parts = []
+        if missed:
+            parts.append(f"passes {len(missed)} planted faults")
+        if unattributed:
+            parts.append(f"no verdict on {len(unattributed)} planted faults (unrelated failure)")
+        sys.exit(f"pipeline_model_controls: {'; '.join(parts)}")
     print(f"pipeline_model_controls: the model fails for each of {len(FAULTS)} planted faults")
 
 

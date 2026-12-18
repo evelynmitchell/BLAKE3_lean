@@ -42,7 +42,7 @@ use std::{
 };
 
 // WALKED
-// Pipeline::new Pipeline::with_owners Pipeline::with_batches Pipeline::with_owners_and_batches Pipeline::message Pipeline::message_with Pipeline::room Pipeline::commit Pipeline::end Pipeline::abort Pipeline::owned
+// Pipeline::new Pipeline::message Pipeline::message_with Pipeline::room Pipeline::commit Pipeline::end Pipeline::abort Pipeline::owned
 // Pipeline::lent Pipeline::batch Pipeline::next_event Pipeline::ready Pipeline::Drop Room::len Room::bytes_mut Room::as_mut_ptr Room::Drop Lent::Drop
 // Pipeline::Send Room::Send
 // NOT_WALKED
@@ -130,7 +130,7 @@ struct Walk<'a> {
 }
 impl<'a> Walk<'a> {
     fn new(mode: Mode<'static>, limits: Limits, data: &'a [u8]) -> Self {
-        Self { p: Pipeline::with_owners(mode, limits), mode, limits, open: vec![], rooms: vec![], owed: VecDeque::new(), data, next: 0, ready: false }
+        Self { p: Pipeline::new(mode, limits), mode, limits, open: vec![], rooms: vec![], owed: VecDeque::new(), data, next: 0, ready: false }
     }
     fn choices(&self) -> Vec<Step> {
         use Step::*;
@@ -253,7 +253,7 @@ impl<'a> Walk<'a> {
                         Owed::Hash(data.to_vec(), Some(guard), false)
                     }
                     Step::Batch(_) => {
-                        let mut batch = Batch::new(73, 3);
+                        let mut batch = OwnedBatch::new(73, 3);
                         let mut expected = vec![];
                         for j in 0..3 {
                             let b = &self.data[tag % 251 + j..][..73];
@@ -292,7 +292,7 @@ async fn without_owners(mode: Mode<'static>, limits: Limits, data: &[u8]) {
     assert_eq!(*hash.as_bytes(), official(mode, &data[..1025]));
     drop(guard);
     {
-        let mut pb = Pipeline::<usize, (), blake3_servil::throughput::Packed<32>>::with_batches(mode, Limits { messages: 1, rooms: 0 });
+        let mut pb = Pipeline::<usize, (), blake3_servil::throughput::Packed<32>>::new(mode, Limits { messages: 1, rooms: 0 });
         let mb = pb.message(0, None).await;
         let mut packed = blake3_servil::throughput::Packed::<32>::new(4);
         for (i, item) in packed.iter_mut().enumerate() {
@@ -369,7 +369,7 @@ fn a_pipeline_and_its_tokens_move_to_another_thread_mid_message() {
     blake3_servil::initialize_multithreaded(Some(3.try_into().unwrap()));
     let data: Vec<u8> = (0..ROOM_LEN + 37).map(|j| (j % 251) as u8).collect();
     let mode = MODES[1];
-    let mut p = Pipeline::<usize, Vec<u8>>::with_owners(mode, Limits { messages: 2, rooms: 2 });
+    let mut p = Pipeline::<usize, Vec<u8>>::new(mode, Limits { messages: 2, rooms: 2 });
     let (mut m, mut first, mut second) = block_on(async { (p.message(9, None).await, p.room().await, p.room().await) });
     first.bytes_mut().copy_from_slice(&data[..ROOM_LEN]);
     p.commit(&mut m, &mut first, ROOM_LEN);
@@ -388,7 +388,7 @@ fn a_pipeline_and_its_tokens_move_to_another_thread_mid_message() {
 fn keyed_pipeline_with_owners_and_batches_mixes_owned_and_packed() {
     blake3_servil::initialize_multithreaded(Some(3.try_into().unwrap()));
     let mode = MODES[1];
-    let mut p = Pipeline::<usize, Vec<u8>, blake3_servil::throughput::Packed<32>>::with_owners_and_batches(mode, Limits { messages: 4, rooms: 0 });
+    let mut p = Pipeline::<usize, Vec<u8>, blake3_servil::throughput::Packed<32>>::new(mode, Limits { messages: 4, rooms: 0 });
     let owned_msg: Vec<u8> = (0..3000).map(|i| ((i * 19 + 5) & 0xff) as u8).collect();
     let mut packed = blake3_servil::throughput::Packed::<32>::new(1030);
     for i in 0..1030 {

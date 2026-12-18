@@ -35,10 +35,10 @@ pub unsafe fn hash_many<const N: usize>(
     );
     // Sound: caller verified SSSE3+SSE4.1 support; `inputs` holds valid `N`-byte pointers and `out` is checked below to hold `inputs.len() * OUT_LEN` bytes.
     unsafe {
-        // The Rust hash_many implementations do bounds checking on the `out`
-        // array, but the assembly implementations don't. Even though this is
-        // an unsafe function, assert the bounds without multiplying `inputs.len()`.
+        // Check `out` capacity before calling assembly without multiplying
+        // `inputs.len()`.
         assert!(inputs.len() <= out.len() / OUT_LEN);
+        crate::ran_kernel_width(ffi::blake3_servil_hash_many_sse41 as *const (), inputs.len());
         ffi::blake3_servil_hash_many_sse41(
             inputs.as_ptr() as *const *const u8,
             inputs.len(),
@@ -55,7 +55,7 @@ pub unsafe fn hash_many<const N: usize>(
 }
 
 pub mod ffi {
-    unsafe extern "C" {
+    unsafe extern "sysv64" {
         pub fn blake3_servil_compress_in_place_sse41(cv: *mut u32, block: *const u8, block_len: u8, counter: u64, flags: u8);
         pub fn blake3_servil_compress_xof_sse41(cv: *const u32, block: *const u8, block_len: u8, counter: u64, flags: u8, out: *mut u8);
         pub fn blake3_servil_hash_many_sse41(

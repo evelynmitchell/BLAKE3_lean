@@ -12,9 +12,7 @@
 //! public operation of the types walked here, and `tools/api.py --check`
 //! (tools/check-builds.sh) refuses an operation that is in neither: a
 //! new method or trait implementation joins the walk, or says why not.
-#![cfg(feature = "std")]
 use blake3_servil_core::{Mode, convenience::Hasher, initialize, throughput::*};
-use std::io::{Read, Seek, SeekFrom, Write};
 
 struct SplitMix64(u64);
 
@@ -37,10 +35,10 @@ impl SplitMix64 {
 }
 
 // WALKED
-// Hasher::new Hasher::update Hasher::update_with Hasher::update_reader Hasher::finalize Hasher::finalize_xof
-// Hasher::Clone Hasher::Debug Hasher::Write
+// Hasher::new Hasher::update Hasher::finalize Hasher::finalize_xof
+// Hasher::Clone Hasher::Debug
 // throughput::update_each throughput::finalize_each
-// OutputReader::fill OutputReader::position OutputReader::set_position OutputReader::Clone OutputReader::Read OutputReader::Seek OutputReader::Debug
+// OutputReader::fill OutputReader::position OutputReader::set_position OutputReader::Clone OutputReader::Debug
 // NOT_WALKED
 // END
 
@@ -82,10 +80,6 @@ impl Model {
 enum Step {
     Update,
     With,
-    Reader,
-    Write,
-    WriteAll,
-    Flush,
     Clone,
     CloneFrom,
     Turn,
@@ -98,7 +92,7 @@ enum Step {
     New,
 }
 use Step::*;
-const STEPS: [Step; 16] = [Update, With, Reader, Write, WriteAll, Flush, Clone, CloneFrom, Turn, TurnSome, TurnOne, TurnNone, Finish, Debug, Xof, New];
+const STEPS: [Step; 12] = [Update, With, Clone, CloneFrom, Turn, TurnSome, TurnOne, TurnNone, Finish, Debug, Xof, New];
 
 struct Walk {
     h: Vec<Hasher>,
@@ -123,14 +117,8 @@ impl Walk {
                 self.h[i].update(bytes);
             }
             With => {
-                self.h[i].update_with(bytes, 16384, &TreeHasher::subtree_halves);
+                blake3_servil_core::__private::hasher_update_with(&mut self.h[i], bytes, 16384, &blake3_servil_core::__private::tree_subtree_halves);
             }
-            Reader => {
-                self.h[i].update_reader(bytes).unwrap();
-            }
-            Write => assert_eq!(self.h[i].write(bytes).unwrap(), bytes.len()),
-            WriteAll => self.h[i].write_all(bytes).unwrap(),
-            Flush => self.h[i].flush().unwrap(),
             Clone | CloneFrom => {
                 if matches!(op, Clone) {
                     self.h[j] = self.h[i].clone();
@@ -197,7 +185,7 @@ impl Walk {
                 self.h[i] = self.m[i].fresh((i % 2 == 0).then_some(bytes.len() as u64), i % 3 == 0);
             }
         }
-        if matches!(op, Update | With | Reader | Write | WriteAll) {
+        if matches!(op, Update | With) {
             self.m[i].bytes.extend_from_slice(bytes);
         }
         self.check();
@@ -323,7 +311,7 @@ fn a_hasher_alone_in_its_slice_keeps_its_message() {
     }
 }
 #[test]
-fn reader_copies_seek_and_read_independently_to_the_end() {
+fn reader_copies_fill_and_position_independently_to_the_end() {
     initialize();
     let mut h = Hasher::new(mode(2), None);
     h.update(b"reader");
@@ -335,31 +323,15 @@ fn reader_copies_seek_and_read_independently_to_the_end() {
         assert_eq!(a.position(), b.position());
         let n = 95.min(u64::MAX - pos) as usize;
         let (mut x, mut y) = ([0; 95], [0; 95]);
-        assert_eq!(a.read(&mut x).unwrap(), n);
+        a.fill(&mut x[..n]);
         b.fill(&mut y[..n]);
         assert_eq!(x, y);
         assert_eq!(a.position(), b.position());
         let (mut c, mut d) = (a.clone(), b.clone());
-        assert_eq!(c.seek(SeekFrom::Current(-1)).unwrap(), d.seek(SeekFrom::Current(-1)).unwrap());
-        c.fill(&mut x[..1]);
-        d.fill(&mut y[..1]);
-        assert_eq!(x, y);
-        assert_eq!(a.position(), b.position());
-        assert!(c.seek(SeekFrom::End(0)).is_err());
-        assert_eq!(c.seek(SeekFrom::Start(0)).unwrap(), 0);
-        // A target before the start is refused, and one past the end
-        // stops at the end, as official BLAKE3's reader does.
-        assert!(c.seek(SeekFrom::Current(-1)).is_err() && d.seek(SeekFrom::Start(0)).is_ok() && d.seek(SeekFrom::Current(-1)).is_err());
-        assert_eq!(c.position(), 0, "a refused seek moves nothing");
-        c.set_position(u64::MAX - 3);
-        d.set_position(u64::MAX - 3);
-        assert_eq!(c.seek(SeekFrom::Current(i64::MAX)).unwrap(), u64::MAX);
-        assert_eq!(d.seek(SeekFrom::Current(i64::MAX)).unwrap(), u64::MAX);
-        // A seek to a place that is not the start, counted from the
-        // start (an auditor's fault, a seek that took every such place
-        // for the start, passed: the only one here had been the start).
         let to = pos / 2 + 7;
-        assert_eq!((c.seek(SeekFrom::Start(to)).unwrap(), d.seek(SeekFrom::Start(to)).unwrap()), (to, to));
+        c.set_position(to);
+        d.set_position(to);
+        assert_eq!(c.position(), d.position());
         c.fill(&mut x[..9]);
         d.fill(&mut y[..9]);
         assert_eq!(x[..9], y[..9]);

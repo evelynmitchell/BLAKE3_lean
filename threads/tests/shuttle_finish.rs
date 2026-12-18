@@ -114,6 +114,10 @@ fn write_trace(pieces: usize) {
     }
 }
 
+#[path = "../src/aligned.rs"]
+#[allow(dead_code)]
+mod aligned;
+
 #[path = "../src/finish.rs"]
 #[allow(dead_code)]
 mod finish;

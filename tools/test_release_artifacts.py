@@ -7,6 +7,7 @@ import gzip
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -63,12 +64,13 @@ class Repository(unittest.TestCase):
         self.write("README.md", "the readme\n")
         self.write("sub/Cargo.toml", '[package]\nname = "sub-crate"\nversion = "0.3.0+dev"\nreadme = "../README.md"\n')
         self.write("sub/src/lib.rs", "pub fn sub() {}\n")
+        self.write("b3sum/Cargo.toml", '[package]\nname = "b3sums"\nversion = "0.3.0+dev"\n')
         os.symlink("../LICENSE", os.path.join(self.repo, "sub/LICENSE"))
         self.git("add", ".")
         self.git("commit", "-qm", "the code")
         self.code = self.git("rev-parse", "HEAD")
         self.version = "0.3.0+" + self.code
-        for manifest in ("Cargo.toml", "sub/Cargo.toml"):
+        for manifest in ("Cargo.toml", "sub/Cargo.toml", "b3sum/Cargo.toml"):
             self.write(manifest, self.read(manifest).replace("0.3.0+dev", self.version))
         self.git("commit", "-qam", "Version " + self.version)
         self.commit = self.git("rev-parse", "HEAD")
@@ -773,7 +775,7 @@ class CommandLine(Repository):
 
     def test_a_tag_that_is_no_releases_stops_saying_so(self):
         code, _ = self.run_main("v0.3.0", "some-file")
-        self.assertEqual(code, "release_artifacts: v0.3.0 is no release tag (vX.Y.Z+<the code commit's 40 hex digits>)")
+        self.assertEqual(code, "release_artifacts: v0.3.0 is no release tag (vX.Y.Z+blake3-<64 hex> or vX.Y.Z+<the code commit's 40 hex digits>)")
 
     def test_the_token_goes_to_githubs_api_and_nowhere_else(self):
         """The address was searched for the API's name: a path or a longer
@@ -821,32 +823,28 @@ class CommandLine(Repository):
     def test_a_tag_with_a_zero_before_a_digit_is_no_release_tag(self):
         tag = "v01.0.0+" + "a" * 40
         code, _ = self.run_main(tag, "some-file")
-        self.assertEqual(code, f"release_artifacts: {tag} is no release tag (vX.Y.Z+<the code commit's 40 hex digits>)")
+        self.assertEqual(code, f"release_artifacts: {tag} is no release tag (vX.Y.Z+blake3-<64 hex> or vX.Y.Z+<the code commit's 40 hex digits>)")
 
     def test_a_tag_whose_version_is_in_another_scripts_digits_is_no_release_tag(self):
         tag = "v\u0660.\u0663.\u0660+" + "a" * 40
         code, _ = self.run_main(tag, "some-file")
-        self.assertEqual(code, f"release_artifacts: {tag} is no release tag (vX.Y.Z+<the code commit's 40 hex digits>)")
+        self.assertEqual(code, f"release_artifacts: {tag} is no release tag (vX.Y.Z+blake3-<64 hex> or vX.Y.Z+<the code commit's 40 hex digits>)")
 
 
 class Image(unittest.TestCase):
-    """The container a release binary is built in is named once, by its
-    digest: the image line of tools/b3sum-release.toolchain. Every command
-    that runs the build, in the pages and in the workflows, reads it from
-    there, so the command a user copies starts from the bytes CI starts
-    from."""
+    """The container image used by CI is named once, by its digest: the image
+    line of tools/release.toolchain. Every command that runs it reads it from
+    there."""
 
     def test_the_image_is_named_once_and_every_command_reads_it(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with open(os.path.join(root, "tools", "b3sum-release.toolchain")) as file:
+        with open(os.path.join(root, "tools", "release.toolchain")) as file:
             images = [line.split(" ", 1)[1].strip() for line in file if line.startswith("image ")]
         self.assertEqual(len(images), 1)
         self.assertRegex(images[0], r"^ubuntu:[0-9.]+@sha256:[0-9a-f]{64}$")
         tag = images[0].split("@")[0]
-        reads = "\"$(sed -n 's/^image //p' tools/b3sum-release.toolchain)\" sh tools/b3sum-release-container.sh"
         tracked = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, text=True, check=True).stdout.split("\0")
-        named, commands, other = [], 0, []
-        # Where commands are written: pages, workflows, scripts.
+        named = []
         for name in tracked:
             if not name.endswith((".md", ".yml", ".sh", ".toolchain")):
                 continue
@@ -854,12 +852,249 @@ class Image(unittest.TestCase):
                 lines = file.read().splitlines()
             if any(tag in line for line in lines):
                 named.append(name)
-            runs = [line for line in lines if "docker run" in line and "b3sum-release-container.sh" in line]
-            commands += len(runs)
-            other += [f"{name}: {line.strip()}" for line in runs if reads not in line]
-        self.assertEqual(named, ["tools/b3sum-release.toolchain"])
-        self.assertEqual(other, [])
-        self.assertEqual(commands, 5, "two pages, the script's own header, two workflows")
+        self.assertEqual(named, ["tools/release.toolchain"])
+
+
+class PostSplitRelease(unittest.TestCase):
+    """End-to-end checks on a post-split library-only release (no b3sum/Cargo.toml):
+    published(), directory(), and named-builder rebuilt_problems()."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.repo = scratch.name
+        for cmd in (
+            ["init", "-q", "--initial-branch=main"],
+            ["config", "user.name", "A Test"],
+            ["config", "user.email", "test@example.invalid"],
+            ["config", "commit.gpgsign", "false"],
+            ["config", "core.hooksPath", os.path.join(self.repo, "no-hooks")],
+        ):
+            subprocess.run(["git", "-C", self.repo, *cmd], check=True, capture_output=True)
+        for rel, name in (("version/Cargo.toml", "blake3-servil-version"), ("Cargo.toml", "blake3-servil-core"), ("threads/Cargo.toml", "blake3-servil")):
+            full = os.path.join(self.repo, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w") as f:
+                f.write(f'[package]\nname = "{name}"\nversion = "0.12.0+dev"\n')
+        subprocess.run(["git", "-C", self.repo, "add", "."], check=True, capture_output=True)
+        subprocess.run(["git", "-C", self.repo, "commit", "-qm", "code"], check=True, capture_output=True)
+        self.code = subprocess.check_output(["git", "-C", self.repo, "rev-parse", "HEAD"], text=True).strip()
+        self.version = "0.12.0+" + self.code
+        for rel in ("version/Cargo.toml", "Cargo.toml", "threads/Cargo.toml"):
+            full = os.path.join(self.repo, rel)
+            with open(full) as f:
+                text = f.read().replace("0.12.0+dev", self.version)
+            with open(full, "w") as f:
+                f.write(text)
+        subprocess.run(["git", "-C", self.repo, "commit", "-qam", "Version " + self.version], check=True, capture_output=True)
+        self.commit = subprocess.check_output(["git", "-C", self.repo, "rev-parse", "HEAD"], text=True).strip()
+        self.tag = "v" + self.version
+        subprocess.run(["git", "-C", self.repo, "tag", self.tag], check=True, capture_output=True)
+        self.release = ra.Release(self.tag, self.repo)
+
+    def _crate_bytes(self, crate, folder):
+        manifest = os.path.join(folder, "Cargo.toml") if folder else "Cargo.toml"
+        data = self.release.file(manifest)
+        prefix = f"{crate}-{self.version}"
+        return tar_gz({
+            f"{prefix}/.cargo_vcs_info.json": json.dumps({"git": {"sha1": self.commit}, "path_in_vcs": folder}).encode(),
+            f"{prefix}/Cargo.toml.orig": data,
+            f"{prefix}/Cargo.toml": b"[package]\n",
+        })
+
+    def test_published_and_rebuilt_builders_work_for_library_only_release(self):
+        self.assertFalse(self.release.has_b3sum())
+        self.assertEqual(self.release.crate_dirs(), ("version", "", "threads"))
+        crates = {
+            f"blake3-servil-version-{self.version}.crate": self._crate_bytes("blake3-servil-version", "version"),
+            f"blake3-servil-core-{self.version}.crate": self._crate_bytes("blake3-servil-core", ""),
+            f"blake3-servil-{self.version}.crate": self._crate_bytes("blake3-servil", "threads"),
+        }
+        self.assertEqual(sorted(ra.expected(self.release)), sorted(crates))
+        self.assertEqual(ra.expected_program_digests(self.release), [])
+
+        # published() fetches ONLY the 3 library crates and never calls release.crate("b3sum").
+        fetched = []
+
+        def fake_fetch(url):
+            fetched.append(url)
+            if "/releases/tags/" in url:
+                return json.dumps({"assets": []}).encode()
+            for name, raw in crates.items():
+                if url.endswith("/" + name) or url.endswith(name.replace("+", "%2B")):
+                    return raw
+            raise not_found(url)
+
+        builders = ["crates-X64=x86_64-unknown-linux-gnu", "crates-ARM64=aarch64-unknown-linux-gnu"]
+        with tempfile.TemporaryDirectory() as rebuilt:
+            for b in ("crates-X64", "crates-ARM64"):
+                os.makedirs(os.path.join(rebuilt, b))
+                for name, raw in crates.items():
+                    with open(os.path.join(rebuilt, b, name), "wb") as f:
+                        f.write(raw)
+            with patch.object(ra, "fetch", fake_fetch):
+                bad = ra.check(ra.published(self.release), self.release, out=io.StringIO(), rebuilt=rebuilt, builders=builders)
+            self.assertEqual(bad, 0)
+            # Assert exact network fetches: 3 library crate tarballs + 1 GitHub release listing.
+            self.assertEqual(len(fetched), 4, fetched)
+            self.assertEqual(sum("/crates/" in u for u in fetched), 3, fetched)
+            self.assertFalse(any("b3sum" in u for u in fetched), fetched)
+            # Unexpected b3sum binary inside a post-split builder folder must fail.
+            with open(os.path.join(rebuilt, "crates-X64", f"b3sum-{self.tag}-x86_64-unknown-linux-gnu"), "wb") as f:
+                f.write(b"stray")
+            problems = ra.rebuilt_problems(next(iter(crates)), next(iter(crates.values())), rebuilt, named=builders, release=self.release)
+            self.assertTrue(any("unexpected file" in p for p in problems), problems)
+
+
+class DigestBoundTags(Repository):
+    """Digest-bound `vX.Y.Z+blake3-<64 hex>` tags and git-bolt header checks."""
+
+    def _raw_commit_with_bolt(self, tree_oid="1" * 40, parent_oid="2" * 40, tree_b3="a" * 64, parent_b3="b" * 64):
+        return (
+            f"tree {tree_oid}\n"
+            f"parent {parent_oid}\n"
+            "author A Test <test@example.invalid> 1700000000 +0000\n"
+            "committer A Test <test@example.invalid> 1700000000 +0000\n"
+            f"bolt-tree blake3 {tree_oid} {tree_b3}\n"
+            f"bolt-parent blake3 {parent_b3}\n"
+            "\n"
+            "Version 0.3.0\n"
+        )
+
+    def test_bolt_headers_reject_missing_forged_body_or_tree_mismatch(self):
+        self.assertIsNone(ra.bolt_headers_problems(self._raw_commit_with_bolt()))
+        # Missing headers (plain commit).
+        plain = "tree " + "1" * 40 + "\nparent " + "2" * 40 + "\n\nVersion 0.3.0\n"
+        self.assertIn("expected 1 bolt-tree", ra.bolt_headers_problems(plain))
+        # Forged bolt headers placed inside the commit message body (LF and CRLF).
+        for sep in ("\n\n", "\r\n\r\n"):
+            forged = f"tree {'1' * 40}\r\nparent {'2' * 40}{sep}bolt-tree blake3 {'1' * 40} {'a' * 64}\r\nbolt-parent blake3 {'b' * 64}\r\n"
+            self.assertIn("expected 1 bolt-tree", ra.bolt_headers_problems(forged))
+        # Missing tree header, duplicate tree header, or bolt-tree before disagreeing tree.
+        no_tree = f"parent {'2' * 40}\nbolt-tree blake3 {'1' * 40} {'a' * 64}\nbolt-parent blake3 {'b' * 64}\n\nMsg\n"
+        self.assertIn("expected 1 tree", ra.bolt_headers_problems(no_tree))
+        reordered = f"bolt-tree blake3 {'9' * 40} {'a' * 64}\ntree {'1' * 40}\nparent {'2' * 40}\nbolt-parent blake3 {'b' * 64}\n\nMsg\n"
+        self.assertIn("disagrees with commit tree", ra.bolt_headers_problems(reordered))
+        dup_tree = f"tree {'1' * 40}\nbolt-tree blake3 {'1' * 40} {'a' * 64}\ntree {'9' * 40}\nparent {'2' * 40}\nbolt-parent blake3 {'b' * 64}\n\nMsg\n"
+        self.assertIn("expected 1 tree", ra.bolt_headers_problems(dup_tree))
+
+    def test_digest_bound_tag_accepted_when_headers_and_id_match_and_rejected_otherwise(self):
+        bid = "c" * 64
+        bound_tag = f"v0.3.0+blake3-{bid}"
+        self.git("tag", bound_tag, self.commit)
+        tree_oid = self.git("rev-parse", f"{self.commit}^{{tree}}")
+        raw_ok = self._raw_commit_with_bolt(tree_oid=tree_oid, parent_oid=self.code)
+        real_git = ra.Release.git
+
+        def fake_git(rel_self, *args):
+            if args[:2] == ("cat-file", "-p"):
+                return raw_ok
+            return real_git(rel_self, *args)
+
+        with patch.object(ra.Release, "git", fake_git), patch.object(ra, "bolt_commit_id", return_value=bid):
+            rel = ra.Release(bound_tag, self.repo)
+            self.assertEqual(rel.version, self.version)
+            self.assertEqual(rel.digest_bound, bid)
+            self.assertEqual(rel.commit, self.commit)
+            self.assertEqual(rel.code, self.code)
+        legacy_rel = ra.Release(self.tag, self.repo)
+        self.assertEqual(legacy_rel.code, self.code)
+
+        # Absent git-bolt MUST fail closed (never silently accept an unverified digest).
+        with patch.object(ra.Release, "git", fake_git), patch.object(ra.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(ra.NotARelease, "git-bolt is not on PATH"):
+                ra.Release(bound_tag, self.repo)
+
+        # OSError launching git-bolt and non-UTF-8 subprocess output translate cleanly to NotARelease.
+        with patch.object(ra.shutil, "which", return_value="/bin/git-bolt"), \
+             patch.object(ra.subprocess, "run", side_effect=OSError("exec format error")):
+            with self.assertRaisesRegex(ra.NotARelease, "failed to run git-bolt check"):
+                ra.bolt_commit_id(self.repo, self.commit)
+        with patch.object(ra.shutil, "which", return_value="/bin/git-bolt"), \
+             patch.object(ra.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"", b"\xff\xfe bad bytes")):
+            with self.assertRaisesRegex(ra.NotARelease, "git-bolt check failed"):
+                ra.bolt_commit_id(self.repo, self.commit)
+        with patch.object(ra.shutil, "which", return_value="/bin/git-bolt"), \
+             patch.object(ra.subprocess, "run", side_effect=[
+                 subprocess.CompletedProcess([], 0, b"OK\n", b""),
+                 subprocess.CompletedProcess([], 0, b"\xff\xfe\n", b""),
+             ]):
+            with self.assertRaisesRegex(ra.NotARelease, "unexpected git-bolt id output"):
+                ra.bolt_commit_id(self.repo, self.commit)
+
+        # Wrong 64-hex digest in tag must be rejected.
+        wrong_tag = f"v0.3.0+blake3-{'d' * 64}"
+        self.git("tag", wrong_tag, self.commit)
+        with patch.object(ra.Release, "git", fake_git), patch.object(ra, "bolt_commit_id", return_value=bid):
+            with self.assertRaisesRegex(ra.NotARelease, "expects git-bolt BLAKE3"):
+                ra.Release(wrong_tag, self.repo)
+
+        # Wrong semver in tag must be rejected.
+        wrong_ver = f"v0.3.1+blake3-{bid}"
+        self.git("tag", wrong_ver, self.commit)
+        with patch.object(ra.Release, "git", fake_git), patch.object(ra, "bolt_commit_id", return_value=bid):
+            with self.assertRaisesRegex(ra.NotARelease, "expects Cargo.toml version 0.3.1"):
+                ra.Release(wrong_ver, self.repo)
+
+        # Invalid Cargo.toml (bad UTF-8 or non-string version) raises NotARelease, not an unhandled error.
+        for bad_bytes in (b"\xff\xfe", b"[package]\nversion = 123\n"):
+            with patch.object(ra.Release, "git", fake_git), patch.object(ra, "bolt_commit_id", return_value=bid), \
+                 patch.object(ra.Release, "file", return_value=bad_bytes):
+                with self.assertRaises(ra.NotARelease):
+                    ra.Release(bound_tag, self.repo)
+
+        # Plain commit (missing bolt headers) must fail closed.
+        with patch.object(ra, "bolt_commit_id", return_value=bid):
+            with self.assertRaisesRegex(ra.NotARelease, "invalid git-bolt headers"):
+                ra.Release(bound_tag, self.repo)
+
+
+class ReleaseArtifactsWorkflow(unittest.TestCase):
+    """Guard `.github/workflows/release-artifacts.yml` against digest-bound tag regressions."""
+
+    def test_workflow_accepts_digest_bound_and_legacy_tags_and_installs_git_bolt(self):
+        wf_path = os.path.join(ra.ROOT, ".github", "workflows", "release-artifacts.yml")
+        with open(wf_path, encoding="utf-8") as f:
+            text = f.read()
+
+        # Extract the exact pre-fetch bash regex from verify-tag and verify anchors
+        # using search() (matching bash `=~` substring semantics, not fullmatch()).
+        m = re.search(r'\[\[\s*!\s*"\$TAG"\s*=~\s*(\S+)\s*\]\]', text)
+        self.assertIsNotNone(m, "missing TAG regex guard in release-artifacts.yml")
+        raw_pat = m.group(1)
+        self.assertTrue(raw_pat.startswith("^") and raw_pat.endswith("$"), f"TAG regex must be anchored: {raw_pat!r}")
+        pat = re.compile(raw_pat)
+
+        # Must accept both digest-bound (+blake3-<64 hex>) and legacy (+<40 hex>) release tags.
+        self.assertIsNotNone(pat.search(f"v0.14.0+blake3-{'a' * 64}"))
+        self.assertIsNotNone(pat.search(f"v0.12.0+{'b' * 40}"))
+
+        # Must reject malformed or refspec-injecting tags before `git fetch`.
+        for bad in (
+            "v0.14.0",
+            "v0.14.0+blake3-short",
+            f"v0.14.0+blake3-{'A' * 64}",
+            f"v01.14.0+blake3-{'a' * 64}",
+            f"v0.14.0+{'b' * 40}:refs/heads/evil",
+            f"v0.14.0+blake3-{'a' * 64}:refs/heads/evil",
+            f"v0.14.0+blake3-{'a' * 64} extra",
+        ):
+            self.assertIsNone(pat.search(bad), f"workflow regex must reject {bad!r}")
+
+        # Must derive `code` from `ra.Release(...).code`, never naive `code="${TAG#*+}"`.
+        self.assertNotIn('code="${TAG#*+}"', text)
+        self.assertIn("print(rel.code)", text)
+
+        # Both verify-tag and clean run tools/release_artifacts.py and must install a SHA-256-pinned git-bolt.
+        self.assertRegex(text, r"GIT_BOLT_SHA256:\s*[0-9a-f]{64}")
+        verify_block = text.split("\n  verify-tag:\n", 1)[1].split("\n  build:\n", 1)[0]
+        clean_block = text.split("\n  clean:\n", 1)[1].split("\n  close-milestone:\n", 1)[0]
+        for job_name, block in (("verify-tag", verify_block), ("clean", clean_block)):
+            chk_idx = block.find("sha256sum -c -")
+            run_idx = block.find("release_artifacts")
+            self.assertNotEqual(chk_idx, -1, f"{job_name} missing sha256sum check for git-bolt")
+            self.assertLess(chk_idx, run_idx, f"{job_name} must verify git-bolt before running release_artifacts")
+        self.assertNotRegex(text.lower(), r"\btrusted\b")
 
 
 if __name__ == "__main__":

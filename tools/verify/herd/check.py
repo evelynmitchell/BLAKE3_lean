@@ -4,7 +4,7 @@
     python3 tools/verify/herd/check.py
 
 Each handshake that must not lose a wake (park.rs's park_unless against
-source.rs's publish, lanes.rs's SME2 thread against the same publish,
+lanes.rs's Source's publish, its SME2 thread against the same publish,
 waker.rs's register against notify_after_seqcst, and
 finish.rs's wait against finished), and finish.rs's outputs made visible
 by the count, is a litmus test here with its real orderings and fences,

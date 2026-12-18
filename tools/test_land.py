@@ -11,23 +11,25 @@ import land
 
 class Gates(unittest.TestCase):
     def test_documents_alone_need_no_gate(self):
-        self.assertEqual(land.required(["AGENTS.md", "docs/core-api.md"]), ())
+        self.assertEqual(land.required(["CONTRIBUTING.md", "docs/core-api.md"]), ())
 
     def test_code_needs_every_gate_and_proof_inputs_the_proofs(self):
-        base = ("CI", "check-builds", "mutants x86_64", "mutants arm64", "tests aarch64", "tests arm64")
-        shipped_non_perf = base + ("review",)
+        base = ("CI", "check-builds", "causal", "tests aarch64", "tests arm64")
         shipped_perf = base + ("cells", "review")
         self.assertEqual(land.required(["src/lib.rs", "README.md"]), shipped_perf)
         for path in ("threads/src/pipeline.rs", "build.rs", "Cargo.toml", "threads/Cargo.toml", "version/src/lib.rs"):
             self.assertEqual(land.required([path]), shipped_perf, path)
-        for path in ("Cargo.lock", "threads/Cargo.lock"):
-            self.assertEqual(land.required([path]), base + ("cells",), f"perf lockfile only: {path}")
-        for path in ("b3sum/src/main.rs", "b3sum/Cargo.toml", "capi/b3.h", "capi/src/lib.rs"):
-            self.assertEqual(land.required([path]), shipped_non_perf, f"shipped but not benchmarked lib: {path}")
-        for path in ("tools/land.py", "tools/runner/runner.py", "tools/mutants/known-arm64.txt", ".github/workflows/ci.yml", "tests/lifecycle.rs", "b3sum/tests/cli_tests.rs"):
+        self.assertEqual(land.required(["Cargo.lock"]), base + ("cells",), "perf lockfile only: Cargo.lock")
+        for path in ("tools/land.py", "tools/runner/runner.py", ".github/workflows/ci.yml", "tests/lifecycle.rs"):
             self.assertEqual(land.required([path]), base, f"not shipped code: {path}")
         self.assertEqual(land.required(["c/blake3_neon_hybrid_aarch64.S"]), shipped_perf + ("long proofs",))
-        for path in ("tools/verify/canon.py", "tools/gen_neon_hybrid.py", "c2sp/BLAKE3/Blake3.lean"):
+        # Non-assembly files under c/ (e.g. headers) stay cells-gated even if their name contains a token.
+        self.assertEqual(land.required(["c/blake3_sse_header.h"]), shipped_perf + ("long proofs",))
+        # Non-macOS/arm64 `.S` assembly (x86-64, RISC-V, Cortex-M) cannot be observed by
+        # Apple M6 `cells`, so it requires review + long proofs without demanding cells.
+        for path in ("c/blake3_scalar_riscv64.S", "c/blake3_scalar_thumbv8m.S", "c/blake3_packed_x86-64_unix.S"):
+            self.assertEqual(land.required([path]), base + ("review", "long proofs"), path)
+        for path in ("tools/verify/canon.py", "tools/gen_neon_hybrid.py", "tools/gen_packed_x86.py", "tools/gen_riscv_scalar.py", "c2sp/BLAKE3/Blake3.lean"):
             self.assertEqual(land.required([path]), base + ("long proofs",), path)
 
     def test_the_newest_status_of_a_gate_stands(self):
@@ -38,6 +40,8 @@ class Gates(unittest.TestCase):
         run = lambda *c: [{"conclusion": x} for x in c]
         self.assertNotIn("CI", land.verdicts([], []), "no job has run: the gate is missing")
         self.assertEqual(land.verdicts([], run("success", "success"))["CI"][0], "success")
+        self.assertEqual(land.verdicts([], run("success", "skipped"))["CI"], ("success", "1 of 2 jobs green (1 skipped)"))
+        self.assertEqual(land.verdicts([], run("skipped", "skipped"))["CI"][0], "failure")
         self.assertEqual(land.verdicts([], run("success", "failure"))["CI"][0], "failure")
         self.assertEqual(land.verdicts([], run("success", None))["CI"][0], "pending")
         self.assertEqual(land.verdicts([], run("success", "cancelled"))["CI"][0], "failure")
@@ -141,12 +145,13 @@ class Subjects(unittest.TestCase):
 class Landable(unittest.TestCase):
     def test_the_status_text_fits_github_for_every_set_of_gates(self):
         base = "0123456789abcdef"
-        for paths in (["AGENTS.md"], ["tools/land.py"], ["b3sum/src/main.rs"], ["src/lib.rs"], ["c/x.S"]):
+        for paths in (["CONTRIBUTING.md"], ["tools/land.py"], ["capi/src/lib.rs"], ["src/lib.rs"], ["c/x.S"]):
             text = land.landable(base, list(land.required(paths)))
             self.assertLessEqual(len(text), 140, paths)
             self.assertTrue(text.startswith("every gate green on top of 0123456789ab: "))
         self.assertIn("check-builds", land.landable(base, ["CI", "check-builds", "cells"]), "the gates by name while they fit")
-        self.assertTrue(land.landable(base, list(land.required(["c/x.S"]))).endswith(": 9 gates"))
+        self.assertEqual(len(land.required(["c/x.S"])), 8)
+        self.assertTrue(land.landable(base, [f"long-gate-name-{i}" for i in range(10)]).endswith(": 10 gates"))
         self.assertTrue(land.landable(base, []).endswith("*.md only"))
 
 

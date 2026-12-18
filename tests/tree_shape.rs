@@ -372,7 +372,6 @@ fn every_wrong_shape_is_refused() {
     refused(root, "a root whose left child does not begin the message", || tree.root_hash(&p23, &end, len));
     refused(root, "a root with a gap before its right child", || tree.root_hash(&p01, &end, len));
     refused(root, "a root whose right child is not the next subtree", || tree.root_hash(&p01, &c[3].into(), len));
-    refused(root, "an extended output of the same wrong root", || tree.root_output(&p23, &end, len));
     refused(unset, "a root from a slot never set", || tree.root_hash(&Cv::unset(), &end, len));
     // A left child that begins later, with the last subtree where a first chunk's sibling would begin.
     let second = tree.last_cv(1, &msg[CHUNK_LEN..CHUNK_LEN + 9]);
@@ -381,7 +380,6 @@ fn every_wrong_shape_is_refused() {
     refused("not siblings", "a parent over a whole message's value", || tree.last_parent_cv(&c[0], &whole_message));
     // A loop that stops a piece early: three chunks of a longer message, the third called its last.
     refused("hold 3072 bytes, and the message 8292", "a root that leaves out the message's end", || tree.root_hash(&p01, &c[2].into(), len));
-    refused("hold 3072 bytes, and the message 8292", "an extended output that leaves it out", || tree.root_output(&p01, &c[2].into(), len));
 
     // The same calls with the right values are taken.
     let mut out = [Cv::unset(); 4];
@@ -392,9 +390,6 @@ fn every_wrong_shape_is_refused() {
     let all = tree.parent_cv(&p0123, &p4567);
     assert_eq!(tree.root_hash(&all, &end, len).as_bytes(), &official(&msg[..8 * CHUNK_LEN + 100], false));
     assert_eq!(tree.root_hash(&p01, &p23.into(), 4 * CHUNK_LEN as u64).as_bytes(), &official(&msg[..4 * CHUNK_LEN], false));
-    let mut xof = [0u8; 64];
-    tree.root_output(&p01, &p23.into(), 4 * CHUNK_LEN as u64).fill(&mut xof);
-    assert_eq!(xof[..32], official(&msg[..4 * CHUNK_LEN], false));
     // A long layer: its parents carry their places, so the next layer is taken too.
     tree.parent_cvs(&many, &mut parents);
     assert_eq!((parents[19].level(), parents[19].index()), (1, 19));

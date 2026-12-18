@@ -30,49 +30,187 @@ TOOLS = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(TOOLS, "pipeline_model_controls.py")
 
 # Run in the copy's threads/ as `cargo test ... --test shuttle_pipeline`.
-CARGO = """#!/bin/sh
-echo "$(pwd) $CARGO_TARGET_DIR" >> "$CONTROLS_RAN_IN"
-passes() { echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"; exit 0; }
-compiles() {
-    if [ "${CARGO_TERM_COLOR:-}" = always ]; then
-        printf '\033[1;32m   Compiling\033[0m blake3-servil v0.0.0 (%s)\n' "$(pwd)" >&2
-    else
-        echo "   Compiling blake3-servil v0.0.0 ($(pwd))" >&2
-    fi
-}
-if cmp -s src/pipeline.rs "$CONTROLS_ORIGINAL"; then
-    compiles
-    echo "running 1 test"
-    [ "${CONTROLS_AS_IT_IS:-0}" = 0 ] && passes
-    exit "$CONTROLS_AS_IT_IS"
-fi
-# Cargo takes the fault's source for unchanged: the build before it runs.
-[ "$CONTROLS_FAULT" = stale ] || compiles
-[ "$CONTROLS_FAULT" = runs-no-test ] && { echo "running 0 tests"; exit 0; }
-echo "running 1 test"
-case "$CONTROLS_FAULT" in
-caught|stale) exit 101 ;;
-missed) passes ;;
-allocator)
-    echo "shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests" >&2
-    echo "free(): invalid pointer" >&2
-    echo "error: test failed (signal: 6, SIGABRT: process abort signal)" >&2
-    exit 101
-    ;;
-saves)
-    # Someone saves the tree's source while a fault's model runs.
-    echo "// saved during the run" >> "$CONTROLS_TREE/threads/src/pipeline.rs"
-    exit 101
-    ;;
-never-ends)
-    # The model is a child of Cargo's, as the test binary is.
-    sleep 600 &
-    echo $! > "$CONTROLS_RUNNING.part"
-    mv "$CONTROLS_RUNNING.part" "$CONTROLS_RUNNING"
-    wait
-    ;;
-esac
-exit 2
+# Invoked via a `/bin/sh` wrapper quoting `$CONTROLS_PYTHON` so paths with
+# spaces in `sys.executable` work cleanly.
+CARGO_PY = r"""import importlib.util, os, subprocess, sys
+
+with open(os.environ["CONTROLS_RAN_IN"], "a") as f:
+    f.write(f"{os.getcwd()} {os.environ['CARGO_TARGET_DIR']}\n")
+
+def compiles():
+    if os.environ.get("CARGO_TERM_COLOR") == "always":
+        sys.stderr.write(f"\033[1;32m   Compiling\033[0m blake3-servil v0.0.0 ({os.getcwd()})\n")
+    else:
+        sys.stderr.write(f"   Compiling blake3-servil v0.0.0 ({os.getcwd()})\n")
+    sys.stderr.flush()
+
+def passes():
+    print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out", flush=True)
+    sys.exit(0)
+
+with open("src/pipeline.rs", "rb") as f:
+    cur = f.read()
+with open(os.environ["CONTROLS_ORIGINAL"], "rb") as f:
+    orig = f.read()
+
+if cur == orig:
+    compiles()
+    print("running 1 test", flush=True)
+    rc = int(os.environ.get("CONTROLS_AS_IT_IS", "0"))
+    if rc == 0:
+        passes()
+    sys.exit(rc)
+
+mode = os.environ["CONTROLS_FAULT"]
+if mode != "stale":
+    compiles()
+if mode == "runs-no-test":
+    print("running 0 tests", flush=True)
+    sys.exit(0)
+
+print("running 1 test", flush=True)
+
+def emit_expected_failure():
+    # Emit realistic captured Shuttle transcripts by fault name rather than
+    # echoing regex patterns from FAULTS.
+    samples = {
+        "a group is published done before its members are hashed": (
+            "shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests\n"
+            "thread 'test' panicked at threads/tests/shuttle_pipeline.rs:10:9:\n"
+            "assertion `left == right` failed: message 3's digest\n"
+        ),
+        "a finished task wakes no one": (
+            "shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests\n"
+            "thread 'test' (4242) panicked at shuttle/src/runtime/execution.rs:1:1:\n"
+            "deadlock! blocked tasks: [main-thread (task main-thread(0))]\n"
+        ),
+        "a room piece is published done before it is hashed": (
+            "shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests\n"
+            "thread 'test' panicked at threads/src/pipeline.rs:1:1:\n"
+            "a chaining value that was never set\n"
+        ),
+        "a room piece gives its room back before it has read it": (
+            "shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests\n"
+            "thread 'test' panicked at threads/tests/shuttle_pipeline.rs:10:9:\n"
+            "assertion `left == right` failed: message 6's digest\n"
+        ),
+        "a message's pieces are published done before the last is hashed": (
+            "shuttle_pipeline: owned_messages_complete_and_wake_the_caller\n"
+            "thread 'test' panicked at threads/src/pipeline.rs:1:1:\n"
+            "the last piece supplied its value\n"
+        ),
+        "a storage is freed while a Room still holds it": (
+            "shuttle_pipeline: a_room_outlives_its_pipeline\n"
+            "thread 'test' panicked at threads/tests/model/storages.rs:1:1:\n"
+            "PipeStorage used after release\n"
+        ),
+        "a Room's drop gives back one credit more than it has": (
+            "shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests\n"
+            "thread 'test' panicked at threads/tests/shuttle_pipeline.rs:10:9:\n"
+            "assertion `left == right` failed: message 1's digest\n"
+        ),
+        "a Room's drop wakes no one": (
+            "shuttle_pipeline: a_wait_for_a_room_ends_when_another_thread_drops_one\n"
+            "thread 'test' panicked at shuttle/src/runtime/execution.rs:1:1:\n"
+            "deadlock! blocked tasks: [main-thread (task main-thread(0))]\n"
+        ),
+        "a loan's event comes before the loan is marked complete": (
+            "shuttle_pipeline: a_pipeline_after_another_reuses_its_slot_and_frees_storage_soundly\n"
+            "blake3-servil: a Pipeline Lent guard was dropped before its message finished hashing\n"
+        ),
+        "a batch's tasks are published done before the last has hashed": (
+            "shuttle_pipeline: batches_are_whole_when_their_events_come\n"
+            "thread 'test' panicked at threads/tests/shuttle_pipeline.rs:10:9:\n"
+            "assertion `left == right` failed: batch 1's digest 1024\n"
+        ),
+        "a storage retirement is omitted when its last holder drops": (
+            "shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests\n"
+            "thread 'test' panicked at threads/tests/shuttle_pipeline.rs:10:9:\n"
+            "assertion `left == right` failed: all allocated PipeStorages retired before run end\n"
+        ),
+        "a worker reads PipeSlot from storage after publishing completion": (
+            "shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests\n"
+            "thread 'test' panicked at threads/tests/model/storages.rs:1:1:\n"
+            "PipeStorage used after release\n"
+        ),
+        "a worker loads a storage atomic after publishing completion": (
+            "shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests\n"
+            "thread 'test' panicked at threads/tests/model/storages.rs:1:1:\n"
+            "PipeStorage used after release\n"
+        ),
+        "Room::drop reads storage after releasing its credits": (
+            "shuttle_pipeline: a_room_outlives_its_pipeline\n"
+            "thread 'test' panicked at threads/tests/model/storages.rs:1:1:\n"
+            "PipeStorage used after release\n"
+        ),
+        "a reused PipeSlot drops its saved group epoch": (
+            "shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests\n"
+            "thread 'test' panicked at threads/tests/model/storages.rs:1:1:\n"
+            "saved next_group_epoch must exceed completed group epoch\n"
+        ),
+        "a reused PipeSlot drops its saved loan epoch": (
+            "shuttle_pipeline: a_pipeline_after_another_reuses_its_slot_and_frees_storage_soundly\n"
+            "thread 'test' panicked at threads/src/pipeline.rs:3937:9:\n"
+            "reused PipeSlot must advance loan_completed epoch: prev=1 got=1\n"
+        ),
+        "a non-last multi-piece worker reads storage after tasks_left decrement": (
+            "shuttle_pipeline: owned_messages_complete_and_wake_the_caller\n"
+            "thread 'test' panicked at threads/tests/model/storages.rs:1:1:\n"
+            "PipeStorage used after release\n"
+        ),
+    }
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("pmc", os.environ["CONTROLS_SCRIPT"])
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    orig_text = orig.decode()
+    cur_text = cur.decode()
+    for name, find, replace, _expected in mod.FAULTS:
+        if orig_text.replace(find, replace) == cur_text:
+            sys.stderr.write(samples[name])
+            sys.stderr.flush()
+            return
+    sys.stderr.write("thread 'unknown' panicked at line 1:\nunknown fault\n")
+    sys.stderr.flush()
+
+if mode == "caught":
+    emit_expected_failure()
+    sys.exit(101)
+elif mode == "stale":
+    emit_expected_failure()
+    sys.exit(101)
+elif mode == "missed":
+    passes()
+elif mode == "allocator":
+    sys.stderr.write("shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests\n")
+    sys.stderr.write("free(): invalid pointer\n")
+    sys.stderr.write("error: test failed (signal: 6, SIGABRT: process abort signal)\n")
+    sys.stderr.flush()
+    sys.exit(101)
+elif mode == "deadlock":
+    print("test batches_are_whole_when_their_events_come ... FAILED", flush=True)
+    sys.stderr.write("thread 'batches_are_whole_when_their_events_come' panicked at shuttle/src/runtime/execution.rs:1:1:\ndeadlock! blocked tasks: [main-thread (task main-thread(0))]\n")
+    sys.stderr.flush()
+    sys.exit(101)
+elif mode == "signal":
+    sys.stderr.write("shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests\n")
+    sys.stderr.write("error: test failed (signal: 9, SIGKILL: kill)\n")
+    sys.stderr.flush()
+    sys.exit(101)
+elif mode == "saves":
+    with open(os.path.join(os.environ["CONTROLS_TREE"], "threads", "src", "pipeline.rs"), "a") as f:
+        f.write("// saved during the run\n")
+    emit_expected_failure()
+    sys.exit(101)
+elif mode == "never-ends":
+    child = subprocess.Popen(["sleep", "600"])
+    part = os.environ["CONTROLS_RUNNING"] + ".part"
+    with open(part, "w") as f:
+        f.write(str(child.pid) + "\n")
+    os.replace(part, os.environ["CONTROLS_RUNNING"])
+    child.wait()
+    sys.exit(101)
+sys.exit(2)
 """
 
 
@@ -131,7 +269,7 @@ class Controls(unittest.TestCase):
         shutil.copy(SCRIPT, self.script)
         self.source = os.path.join(self.root, "threads", "src", "pipeline.rs")
         # A source that holds each fault's place once, as the Pipeline's does.
-        self.original = "".join(f"// The place of fault {i}.\n{find}\n" for i, (_, find, _) in enumerate(faults()))
+        self.original = "".join(f"// The place of fault {i}.\n{find}\n" for i, (_, find, _, _) in enumerate(faults()))
         self.write("threads/src/pipeline.rs", self.original)
         self.write(".gitignore", "target\nCargo.lock\n")
         self.write("Cargo.lock", "# the core's lock\n")
@@ -140,9 +278,12 @@ class Controls(unittest.TestCase):
         self.as_it_was = os.path.join(self.base, "as-it-was.rs")
         with open(self.as_it_was, "w", newline="") as f:
             f.write(self.original)
+        self.fake_cargo = os.path.join(self.base, "bin", "fake_cargo.py")
+        with open(self.fake_cargo, "w") as f:
+            f.write(CARGO_PY)
         cargo = os.path.join(self.base, "bin", "cargo")
         with open(cargo, "w") as f:
-            f.write(CARGO)
+            f.write('#!/bin/sh\nexec "$CONTROLS_PYTHON" "$CONTROLS_FAKE_CARGO" "$@"\n')
         os.chmod(cargo, 0o755)
         self.running = os.path.join(self.base, "running")
         self.ran_in = os.path.join(self.base, "ran-in")
@@ -154,7 +295,7 @@ class Controls(unittest.TestCase):
             f.write(text)
 
     def env(self, fault, **more):
-        env = {**os.environ, "PATH": os.path.join(self.base, "bin") + os.pathsep + os.environ["PATH"], "CONTROLS_ORIGINAL": self.as_it_was, "CONTROLS_FAULT": fault, "CONTROLS_RUNNING": self.running, "CONTROLS_RAN_IN": self.ran_in, "CONTROLS_TREE": self.root}
+        env = {**os.environ, "PATH": os.path.join(self.base, "bin") + os.pathsep + os.environ["PATH"], "CONTROLS_ORIGINAL": self.as_it_was, "CONTROLS_SCRIPT": self.script, "CONTROLS_PYTHON": sys.executable, "CONTROLS_FAKE_CARGO": self.fake_cargo, "CONTROLS_FAULT": fault, "CONTROLS_RUNNING": self.running, "CONTROLS_RAN_IN": self.ran_in, "CONTROLS_TREE": self.root}
         # The tree's own build directory, unless the test names another.
         env.pop("CARGO_TARGET_DIR", None)
         return {**env, **more}
@@ -228,16 +369,22 @@ class Controls(unittest.TestCase):
         self.assertNotIn("MISSED  ", run.stdout)
         self.assert_untouched()
 
-    def test_each_faults_run_is_kept_whole_and_the_allocators_stop_is_named(self):
+    def test_each_faults_run_is_kept_whole_and_allocator_abort_without_panic_is_no_verdict(self):
+        # All five storage-lifetime faults trip `PipeStorage used after release`
+        # directly; an uncorroborated allocator abort (no model panic/stop) is
+        # classified as `signal` and reports NO VERDICT for every fault (#592).
         run = self.run_script("allocator")
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        lines = [line for line in run.stdout.splitlines() if line.startswith("caught  ")]
-        self.assertEqual(len(lines), len(faults()))
-        for (name, _, _), line in zip(faults(), lines):
-            self.assertEqual(line, f"caught  {name} (in messages_through_rooms_complete_with_their_own_digests: the allocator stopped the process: free(): invalid pointer)")
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.count("caught  "), 0, run.stdout)
+        self.assertEqual(run.stdout.count("NO VERDICT  "), len(faults()), run.stdout)
+        self.assertIn(f"no verdict on {len(faults())} planted faults (unrelated failure)", run.stderr)
+        self.assertIn(
+            "NO VERDICT  a finished task wakes no one (unrelated failure: in messages_through_rooms_complete_with_their_own_digests: the process ended with no word of the model's (signal: 6, SIGABRT: process abort signal))",
+            run.stdout,
+        )
         logs = os.path.join(os.path.dirname(self.copy), "logs")
         self.assertEqual(sorted(os.listdir(logs)), [f"{n:02}.log" for n in range(len(faults()))])
-        for n, (name, _, _) in enumerate(faults()):
+        for n, (name, _, _, _) in enumerate(faults()):
             with open(os.path.join(logs, f"{n:02}.log")) as f:
                 said = f.read()
             self.assertTrue(said.startswith(name + "\n"), said[:200])
@@ -264,7 +411,7 @@ class Controls(unittest.TestCase):
         self.assert_untouched()
 
     def test_a_fault_whose_place_is_gone_stops_the_run_before_any_build(self):
-        _, find, _ = faults()[3]
+        _, find, _, _ = faults()[3]
         self.write("threads/src/pipeline.rs", self.original.replace(find, "// rewritten\n"))
         self.before = files_under(self.root)
         run = self.run_script("caught")
@@ -477,6 +624,204 @@ class Controls(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("takes no argument", run.stderr)
         self.assertFalse(os.path.exists(self.ran_in))
+
+    def test_unrelated_deadlock_or_unexplained_signal_is_no_verdict(self):
+        # Deadlock only matches the two wake-omission faults (asserted by explicit
+        # name); every other fault (including the batch premature-publication
+        # control) is NO VERDICT.
+        expected_deadlock_faults = {
+            "a finished task wakes no one",
+            "a Room's drop wakes no one",
+        }
+        run = self.run_script("deadlock")
+        self.assertNotEqual(run.returncode, 0)
+        caught_dl = {
+            line[len("caught  "):].split(" (", 1)[0]
+            for line in run.stdout.splitlines()
+            if line.startswith("caught  ")
+        }
+        other = len(faults()) - len(expected_deadlock_faults)
+        self.assertEqual(caught_dl, expected_deadlock_faults, run.stdout)
+        self.assertEqual(run.stdout.count("NO VERDICT  "), other, run.stdout)
+        self.assertIn("NO VERDICT  a batch's tasks are published done before the last has hashed (unrelated failure:", run.stdout)
+        self.assertIn(f"no verdict on {other} planted faults (unrelated failure)", run.stderr)
+        self.assert_untouched()
+
+        # An unexplained signal (no panic / allocator / model word) is NO VERDICT for every fault.
+        sig_run = self.run_script("signal")
+        self.assertNotEqual(sig_run.returncode, 0)
+        self.assertEqual(sig_run.stdout.count("caught  "), 0, sig_run.stdout)
+        self.assertEqual(sig_run.stdout.count("NO VERDICT  "), len(faults()), sig_run.stdout)
+        self.assertIn(f"no verdict on {len(faults())} planted faults (unrelated failure)", sig_run.stderr)
+        self.assert_untouched()
+
+        # Direct captured-transcript attribution checks:
+        # (a) Scenario name mentioning `deadlock!`, raw `panic!("a deadlock")`,
+        #     `panic!("deadlock! in fixture setup")`, or an earlier panic on a
+        #     thread whose name contains an apostrophe must NOT be misclassified
+        #     as a Shuttle scheduler deadlock.
+        # (b) Unrelated I/O panic or wrong-event-variant panic mentioning `digest`
+        #     must NOT satisfy any digest-comparison fault.
+        controls = script(self.script)
+        for spoof_dl in (
+            "shuttle_pipeline: deadlock!_recovery\nerror: test failed (signal: 9, SIGKILL: kill)\n",
+            "shuttle_pipeline: thread foo panicked: deadlock!\nerror: test failed (signal: 9, SIGKILL: kill)\n",
+            "shuttle_pipeline: s\nthread 'test' panicked at src/foo.rs:1:1:\nfailed to open deadlock! fixture: NotFound\n",
+            "shuttle_pipeline: s\nthread 'test' panicked at tests/fixture.rs:1:1:\ndeadlock! in fixture setup\n",
+            "shuttle_pipeline: s\nthread 'test' panicked at tests/fixture.rs:1:1:\na deadlock\n",
+            # An unrelated first panic (including a thread name with an
+            # apostrophe) followed by Shuttle's deadlock must report the first
+            # panic, NOT be credited as a wake-omission deadlock.
+            (
+                "shuttle_pipeline: s\n"
+                "thread 'worker's helper' (3) panicked at src/foo.rs:1:1:\n"
+                "unrelated first failure\n"
+                "thread 'main' (1) panicked at shuttle/src/runtime/execution.rs:1:1:\n"
+                "deadlock! blocked tasks: [main-thread (task main-thread(0))]\n"
+            ),
+            # Non-Shuttle panic emitting a forged `deadlock! blocked tasks: [...]`
+            # payload, or malformed unclosed bracket from Shuttle, must NOT count.
+            "shuttle_pipeline: s\nthread 'test' panicked at threads/tests/fixture.rs:3:9:\ndeadlock! blocked tasks: [forged]\n",
+            "shuttle_pipeline: s\nthread 'test' panicked at shuttle-0.8.1/src/runtime/execution.rs:203:17:\ndeadlock! blocked tasks:[\n",
+            # Empty or multiline thread name on the first panic must NOT be skipped
+            # in favor of a later Shuttle deadlock.
+            (
+                "shuttle_pipeline: s\n"
+                "thread '' panicked at src/foo.rs:1:1:\n"
+                "first panic on empty-named thread\n"
+                "thread 'main' panicked at shuttle-0.8.1/src/runtime/execution.rs:203:17:\n"
+                "deadlock! blocked tasks: [main-thread]\n"
+            ),
+            (
+                "shuttle_pipeline: s\n"
+                "thread 'line1\nline2' panicked at src/foo.rs:1:1:\n"
+                "first panic on multiline-named thread\n"
+                "thread 'main' panicked at shuttle-0.8.1/src/runtime/execution.rs:203:17:\n"
+                "deadlock! blocked tasks: [main-thread]\n"
+            ),
+        ):
+            _, fail_dl = controls.how_it_failed_parts(spoof_dl)
+            self.assertNotEqual(fail_dl.kind, "deadlock", spoof_dl)
+            for name, _, _, expected in controls.FAULTS:
+                self.assertFalse(controls.matches_expected(fail_dl, expected), f"{name} matched spoofed deadlock {spoof_dl!r}")
+
+        # Positive Shuttle registry path (`shuttle-0.8.1/src/...`) with well-formed
+        # blocked-task list MUST classify as a scheduler deadlock.
+        _, real_dl = controls.how_it_failed_parts(
+            "shuttle_pipeline: s\n"
+            "thread 'main' (1) panicked at /cargo/registry/src/shuttle-0.8.1/src/runtime/execution.rs:203:17:\n"
+            "deadlock! blocked tasks: [main-thread (task main-thread(0))]\n"
+        )
+        self.assertEqual(real_dl.kind, "deadlock")
+
+        # Ordinary log message (`free slots: 0`) + SIGKILL, or allocator line
+        # without an abort/segfault signal, must NOT classify as an allocator abort.
+        for bogus_alloc in (
+            "shuttle_pipeline: s\nfree slots: 0\nerror: test failed (signal: 9, SIGKILL: kill)\n",
+            "shuttle_pipeline: s\nfree(): invalid pointer\nerror: test failed (signal: 9, SIGKILL: kill)\n",
+        ):
+            _, fail_a = controls.how_it_failed_parts(bogus_alloc)
+            self.assertNotEqual(fail_a.kind, "allocator", bogus_alloc)
+            for name, _, _, expected in controls.FAULTS:
+                self.assertFalse(controls.matches_expected(fail_a, expected), f"{name} matched bogus allocator {bogus_alloc!r}")
+
+        for unrelated_msg in (
+            "failed to read digest fixture: NotFound",
+            "expected Hashed digest event, got Aborted",
+            "assertion `left == right` failed",
+            "assertion `left == right` failed: expected a digest event, got Aborted",
+            "assertion `left == right` failed: failed to read digest fixture",
+            "expected PipeStorage used after release panic, got a successful access",
+        ):
+            transcript = (
+                "shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests\n"
+                f"thread 'test' panicked at threads/tests/shuttle_pipeline.rs:676:9:\n{unrelated_msg}\n"
+            )
+            _, fail_u = controls.how_it_failed_parts(transcript)
+            for name, _, _, expected in controls.FAULTS:
+                self.assertFalse(controls.matches_expected(fail_u, expected), f"{name} matched unrelated panic {unrelated_msg!r}")
+
+        # Positive check: real `tail message digest` failure satisfies digest faults
+        # (and not the batch-only fault).
+        group_fault_expected = next(exp for n, _, _, exp in controls.FAULTS if "group is published" in n)
+        batch_fault_expected = next(exp for n, _, _, exp in controls.FAULTS if "batch's tasks" in n)
+        _, fail_tail = controls.how_it_failed_parts(
+            "shuttle_pipeline: tail_messages_reap_with_their_own_digests\n"
+            "thread 'test' panicked at threads/tests/shuttle_pipeline.rs:918:13:\n"
+            "assertion `left == right` failed: tail message digest\n"
+        )
+        self.assertTrue(controls.matches_expected(fail_tail, group_fault_expected))
+        self.assertFalse(controls.matches_expected(fail_tail, batch_fault_expected))
+
+        # Single-message digest mismatch must NOT satisfy the batch-completion fault.
+        _, fail_msg = controls.how_it_failed_parts(
+            "shuttle_pipeline: messages_through_rooms_complete_with_their_own_digests\n"
+            "thread 'test' panicked at threads/tests/shuttle_pipeline.rs:673:17:\n"
+            "assertion `left == right` failed: message 3's digest\n"
+        )
+        self.assertFalse(controls.matches_expected(fail_msg, batch_fault_expected))
+
+        # Tighter deadlock & first-panic checks (#591, #592): reject non-runtime
+        # Shuttle paths, empty/`[]]` task lists, fake panic paths inside single-
+        # or multi-line thread names, truncated headers, and ensure a later line
+        # containing `' panicked at ` never overrides a complete first panic.
+        for fake_deadlock in (
+            "thread 't' panicked at /example/toy-shuttle-model/src/foo.rs:2:2:\ndeadlock! blocked tasks: [main (task 0)]\n",
+            "thread 't' panicked at /home/u/.cargo/registry/src/index/shuttle-0.8.1/src/sync/mutex.rs:42:5:\n"
+            "deadlock! blocked tasks: [main (task 0)]\n",
+            "thread 't' panicked at /home/u/support/shuttle-adapter/src/runtime/mod.rs:42:5:\n"
+            "deadlock! blocked tasks: [main (task 0)]\n",
+            "thread 'panicked at /shuttle-0.8.1/src/runtime/execution.rs:1' panicked at src/fixture.rs:9:1:\n"
+            "deadlock! blocked tasks: [main (task 0)]\n",
+            "thread 'a\nb' panicked at /x/shuttle-0.8.1/src/runtime/execution.rs:1:1:' panicked at tests/shuttle_pipeline.rs:9:1:\n"
+            "deadlock! blocked tasks: [main (task 0)]\n",
+            "thread 'truncated\nthread 'real' panicked at /shuttle-0.8.1/src/runtime/execution.rs:203:17:\n"
+            "deadlock! blocked tasks: [main (task 0)]\n",
+            "thread 't' panicked at /shuttle-0.8.1/src/runtime/execution.rs:203:17:\ndeadlock! blocked tasks: [ ]\n",
+            "thread 't' panicked at /shuttle-0.8.1/src/runtime/execution.rs:203:17:\ndeadlock! blocked tasks: []]\n",
+            "thread 't' panicked at threads/tests/model/storages.rs:1:1:\n"
+            "PipeStorage used after release\n"
+            "noise 'w' panicked at /x/shuttle-0.8.1/src/runtime/execution.rs:137:25:\n"
+            "deadlock! blocked tasks: [main (task 0)]\n",
+        ):
+            _, f_bad = controls.how_it_failed_parts(fake_deadlock)
+            self.assertNotEqual(f_bad.kind, "deadlock", fake_deadlock)
+
+        # A later assertion detail containing `' panicked at ` must NOT override
+        # the first panic's real location/payload (#592).
+        _, f_first = controls.how_it_failed_parts(
+            "shuttle_pipeline: batches_are_whole_when_their_events_come\n"
+            "thread 't' panicked at threads/tests/shuttle_pipeline.rs:673:17:\n"
+            "assertion `left == right` failed: batch 0's digest 1\n"
+            "  left: `'a' panicked at b`\n"
+            " right: 2\n"
+        )
+        self.assertEqual(f_first.kind, "panic")
+        self.assertEqual(f_first.detail, "assertion `left == right` failed: batch 0's digest 1")
+
+        # Real Shuttle deadlocks (including task names containing brackets such
+        # as `worker[0]`) and genuine multiline thread names (>8 lines) must parse.
+        for real_dl in (
+            "thread 't' panicked at /home/u/.cargo/registry/src/index/shuttle-0.8.1/src/runtime/execution.rs:203:17:\n"
+            "deadlock! blocked tasks: [main (task 0), worker (task 1)]\n",
+            "thread 't' panicked at /home/u/.cargo/registry/src/index/shuttle-0.8.1/src/runtime/execution.rs:203:17:\n"
+            "deadlock! blocked tasks: [main-thread (task main-thread(0)), worker[0] (task worker[0](1))]\n",
+            "thread 'line1\n2\n3\n4\n5\n6\n7\n8\n9\n10' (7) panicked at /cargo/shuttle-0.8.1/src/runtime/execution.rs:203:17:\n"
+            "deadlock! blocked tasks: [main (task 0)]\n",
+        ):
+            _, f_real = controls.how_it_failed_parts(real_dl)
+            self.assertEqual(f_real.kind, "deadlock", real_dl)
+
+        # Allocator messages without a model panic/stop always classify as `signal`.
+        for alloc_only in (
+            "free(): invalid pointer\n"
+            "error: test failed, to rerun pass `--lib`\n\n"
+            "Caused by:\n"
+            "  process didn't exit successfully: `model` (signal: 6, SIGABRT: process abort signal)\n",
+            "free(): invalid pointer\nAborted (core dumped)\n",
+        ):
+            _, f_sig = controls.how_it_failed_parts(alloc_only)
+            self.assertEqual(f_sig.kind, "signal", alloc_only)
 
 
 if __name__ == "__main__":

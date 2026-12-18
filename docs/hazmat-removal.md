@@ -8,32 +8,41 @@ values, or raw compression calls.
   carry `Cv` and `LastCv`: each whole value carries its level and index,
   and the right edge carries its position and length. The joins check
   these places. A root checks the submitted message length separately.
-- `TreeHasher::subtree_halves` gives two checked whole values. The
-  Hasher's `update_with` takes a
-  borrowed callback for large subtrees. The Hasher checks both places
+- The threads crate uses two internal hooks in `__private`:
+  `tree_subtree_halves` gives two checked whole values, and
+  `hasher_update_with` takes a borrowed callback for large subtrees. The Hasher checks both places
   before its stack takes their bytes. The threads crate uses these calls
   for its own multithreaded updates.
 - The Pipeline hashes a room or loan on the kernels its worker was
   given. Whole rooms and slice pieces share the checked fold. Its short
   groups build typed lanes for equal whole-block messages and use the
   same kernel call as a batch. The rest hash one at a time. A group
-  carries its Pipeline's prepared mode by reference.
+  resolves its Pipeline's or submission's prepared mode into a local
+  `TreeHasher`.
 
 ## Choosing workers and kernels
 
-`thread_support` is the small, hidden interface for the worker scheduler.
-It supplies CPU detection, each core's kernels, the accelerator turn,
-and batch and thread-storage setup. Only core can construct a platform
-value, after it asks the CPU. It gives no access to compression or to a
-mode's key words and flags.
+`Platform` and every `TreeHasher::*_on` platform-bypass method have been
+retired (`#460`). `Platform` stays `pub(crate)` inside `blake3-servil-core`:
+no external crate can name, construct, or pass a `Platform` value, and
+`blake3-servil`'s workers call the same checked public `TreeHasher`
+methods (`hash`, `hash_many`, `subtree_cv`, `last_cv`)
+as any other caller, selecting `tree.on_this_core()` for ordinary workers.
 
-The scheduler uses the accelerator turn to choose a pool's SME2 prefix
-and to keep a Pipeline job on the kernels it was assigned. `TreeHasher`'s
-worker calls use that kernel choice without taking a second turn, while
-keeping the tree checks and all input checks. Normal callers use the documented methods; a
-caller that already distributes its own work can use `on_this_core`.
+`thread_support` is limited to non-hashing worker scheduling and storage
+setup:
 
-The remaining question is whether the scheduler can leave more of the
-accelerator choice inside core without slowing down the pool or the
-Pipeline on Apple. Compare that separately. On other CPUs there is no
-shared accelerator to acquire.
+- `Sme2Turn` (opaque, best-effort advisory RAII turn with `acquire`,
+  `is_sme2`, and `simd_degree`, zero thread-local state) and `has_sme2`;
+- `prepare_collection_thread` and `prepare_sme2_scratch` (pre-warming
+  thread-local buffers before worker threads park);
+- `assert_slots` (validating batch shape at `Pipeline::batch` entry) and
+  `fail_stop` (shared abort diagnostic).
+
+`TreeHasher::subtree_cv_under(&turn, ...)` (borrowing the pool caller's
+already-held `Sme2Turn` across its prefix pieces while honoring
+`on_this_core()`), `TreeHasher::try_hash_group` (no `Platform` parameter;
+takes an SME2 turn only around accepted whole-block kernel calls),
+`Prepared`'s checked slot accessors, and `Part::from_checked_slots`
+(`#458`) remain the narrow typed bridges. None of these exposes
+compression, keys, flags, raw CVs, or `Platform` values.

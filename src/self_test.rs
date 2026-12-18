@@ -1,44 +1,38 @@
-//! The startup self-test: before a process first hashes, one pass over
-//! inputs chosen so that each goes through a different kernel and code
-//! path on this machine, every result compared with the reference
-//! implementation's (checked in below, verified by a unit test). A
-//! miscompiled kernel, a faulty vector or matrix unit, or a broken build
-//! then stops the program with a message naming the path, instead of
-//! producing wrong digests. Its purpose is the build and the machine
-//! (a miscompilation, a faulty unit, a binary on a CPU it was not built
-//! for, tampering that breaks the digests); what the code computes is the
-//! tests' and the proofs' to establish. So each kernel runs once, on a
-//! small input. On AArch64 it takes 0.1 to 0.2 ms, once (Apple M4 Max:
-//! 93 µs warm, 140-200 µs in a fresh process; the VM, October 25:
-//! 160-280 µs): most of it is running the assembly kernels, 500 KB of
-//! unrolled code, whose
-//! first fetch dominates the fresh-process cost (Zooko chose this budget
-//! over a smaller one that leaves kernels out, September 26, 2026).
-//! The l kernels (l2-l9, for batches of short messages of unequal
-//! lengths) are the exception: their seven cases cost every process on an
-//! AmpereOne VM 0.11 to 0.17 ms, b3sum of a small file 8% slower, for
-//! kernels few programs call (Zooko, November 12, 2026). The proofs and
-//! test_hash_last_lanes_against_hash cover them.
-//! Elsewhere a common table of eight cases (plus platform-specific
-//! wide/output/partial/packed/counter checks on AVX-512/AVX2) reaches every
-//! x86 kernel: about 28 µs in a fresh process on an i7-12700K's performance
-//! core, 16 µs warm (47 on an efficiency core), from 109 and 90 (210) with
-//! the AArch64 list.
+//! Minimal "outside-the-box" startup self-test (#375): before a process first
+//! hashes, one tiny Ferguson-chained pass of six cases (~5.5 KiB total input,
+//! shared identically across x86-64 and AArch64) verifies every active
+//! hardware ISA execution unit and the Rust glue around it against reference
+//! values from official BLAKE3 1.8.7 (checked by `self_test_matches_official_blake3`).
 //!
-//! As Niels Ferguson suggested, the cases chain: each writes the first 32
-//! bytes of its output over the start of the next case's input (and keys
-//! the keyed case), so a fault anywhere changes every value after it; and
-//! they use unusual alignments, lengths, and padding, where platform,
-//! compiler, and hardware faults hide from ordinary tests. The first case
-//! that differs names the failing path: the cases before it agreed.
+//! What this guards against (failures outside what Z3 machine-code proofs, CI,
+//! and Causal Testing already establish):
+//! - a hardware execution-unit fault, microcode erratum, or broken CPU feature
+//!   detection (scalar ALU, active vector unit [NEON+SHA-3 / SSE4.1 / AVX2 /
+//!   AVX-512], and on SME2 hosts the streaming matrix unit where `rdsvl`
+//!   reports 64 bytes, i.e. 16 `u32` lanes);
+//! - an OS / hypervisor / VM / emulator vector or ZA state-save bug (which
+//!   this pass may observe, though it does not force a context switch);
+//! - a wrong compilation target causing silent misexecution (`LZCNT`/`BMI1` ->
+//!   `BSR`/`BSF` on pre-Haswell x86, caught by `compiled_features_present()`);
+//! - a Rust/LLVM miscompilation, Rust↔`global_asm!` ABI mismatch, corrupted
+//!   `.rodata` IV/constants, or link-time tampering that does not also disable
+//!   this check.
 //!
-//! `initialize()`, which every program calls before any other call, runs
-//! it through `ensure`, in every build (std or not); other threads calling
-//! it wait (parked under `std`, spinning without `std`, once per process,
-//! for 0.1 to 0.2 ms). The cases call
-//! the entry points' bodies from the undetected platform
-//! (`hash_serial_from` and its like), just past Platform::detect(), which
-//! panics until `initialize` has recorded the platform. It allocates nothing: its buffers (about 44 KiB) live on the
+//! Individual unrolled static `global_asm!` lane-count variants (`k2..k10`,
+//! `q2..q9`, `p2..p9`, `packed`, `counter`, `chain`, `output`, `partial`,
+//! `avx512_32`) are formally proved by Z3 and verified by unit tests rather
+//! than faulted into `.text` on every process start (#375).
+//!
+//! As Niels Ferguson suggested, the six cases chain: each writes the first 32
+//! bytes of its output over the start of the next case's input (and keys the
+//! keyed case), so any fault in those 32 bytes changes every subsequent value,
+//! while faults in later bytes of a multi-output case are caught directly by
+//! that case's fold; unusual alignments and lengths catch alignment/padding
+//! faults.
+//!
+//! `initialize()` runs it once per process through `std::sync::Once` and
+//! allocates nothing: its case buffers (~6 KiB total, excluding the `Hasher`
+//! and kernel call frames; tested inside a 128 KiB thread stack) live on the
 //! calling thread's stack while it runs.
 
 use crate::platform::Platform;
@@ -54,22 +48,10 @@ pub(crate) enum Case {
     /// blocks, zero between messages, the batch's base `offset` bytes past
     /// an allocation's start.
     Many { offset: usize, len: usize, count: usize },
-    /// The chaining values of `chunks` whole chunks at counter 1, keyed by
-    /// the previous case's output: on SME2, one call of the kernel with
-    /// integer lanes beside the matrix unit (18 chunks a group), which
-    /// hash() reaches only from 256 KiB; elsewhere the platform's chunk
-    /// kernels, with the same values. Only the AArch64 list has one.
-    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-    ChunkValues { chunks: usize },
     /// keyed_hash() of `len` bytes, keyed by the previous case's output.
     Keyed { len: usize },
     /// derive_key() over `len` bytes.
     Derive { len: usize },
-    /// A Hasher fed `len` bytes in pieces of `piece` bytes.
-    // AArch64's cases alone feed a Hasher in pieces; elsewhere the
-    // extended-output case runs the Hasher.
-    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-    Incremental { len: usize, piece: usize },
     /// `out` bytes of extended output from hashing `len` bytes, read
     /// from output position `skip`.
     Xof { len: usize, skip: u64, out: usize },
@@ -79,114 +61,35 @@ use Case::*;
 
 const KIB: usize = 1024;
 
-/// The cases, each with the path it is there for, assembly first (on
-/// Apple M4 and later; other machines take their own paths through the
-/// same entry points). Every assembly entry of the AArch64 kernels but
-/// the l kernels runs:
-/// the hybrids' k1-k10, q1-q9, p2-p9, c1, x1, x4 and x8, and SME2's chunk, message,
-/// parent, counter-per-group, and integer-lane kernels
-/// (test_self_test_runs_every_kernel checks it). The hybrids' k kernels hash whole chunks at
-/// rising counters, so only whole inputs reach them; batches of one-chunk
-/// messages, all at counter 0, take the parent plans (p).
-#[cfg(target_arch = "aarch64")]
+/// Unified six-case startup table shared across x86-64 and AArch64 (#375):
+/// exercises scalar ALU, `.rodata` IV, active SIMD vector unit (NEON+SHA-3 /
+/// SSE4.1 / AVX2 / AVX-512), SME2 streaming matrix unit where `rdsvl` reports
+/// 64 bytes / 16 `u32` lanes (on SME2 hosts via the 17×64 B batch), tree
+/// parent folding, batch dispatch + tail, `Keyed`/`DeriveKey` domain
+/// separation, and `Hasher` + XOF seek/fill.
 pub(crate) const CASES: &[(Case, &str)] = &[
-    (Hash { offset: 0, len: 0 }, "the empty input"),
-    (Hash { offset: 1, len: 63 }, "one partial block, unaligned"),
-    (Hash { offset: 3, len: 65 }, "a block and a byte, unaligned"),
-    (Hash { offset: 5, len: KIB }, "one whole chunk, unaligned"),
-    (Hash { offset: 0, len: KIB + 300 }, "a chunk and a partial one: q1"),
-    (Hash { offset: 7, len: 2 * KIB }, "two chunks, unaligned: k2"),
-    (Derive { len: 3 * KIB - 1 }, "key derivation, two chunks and a partial one: q2"),
-    (Hash { offset: 0, len: 3 * KIB + 100 }, "three chunks and a partial one: q3"),
-    (Hash { offset: 1, len: 4 * KIB + 65 }, "four chunks and a partial one, unaligned: q4"),
-    (Hash { offset: 0, len: 5 * KIB + 1000 }, "five chunks and a partial one: q5"),
-    (Hash { offset: 3, len: 6 * KIB + 129 }, "six chunks and a partial one, unaligned: q6"),
-    (Hash { offset: 0, len: 8 * KIB - 1 }, "seven chunks and a partial one: q7"),
-    (Hash { offset: 5, len: 8 * KIB + 200 }, "eight chunks and a partial one, unaligned: q8"),
-    (Hash { offset: 0, len: 10 * KIB }, "ten chunks: k10"),
-    (Hash { offset: 1, len: 16 * KIB - 1 }, "fifteen chunks and a partial one, unaligned: k6 and q9"),
-    (Hash { offset: 2, len: 3 * KIB }, "three chunks, unaligned: k3 (on SME2 also the remainder below)"),
-    (Hash { offset: 0, len: 4 * KIB }, "four chunks: k4"),
-    (Hash { offset: 3, len: 5 * KIB }, "five chunks, unaligned: k5"),
-    (Hash { offset: 0, len: 7 * KIB }, "seven chunks: k7"),
-    (Hash { offset: 1, len: 8 * KIB }, "eight chunks, unaligned: k8"),
-    (Hash { offset: 0, len: 9 * KIB }, "nine chunks: k9"),
-    (Many { offset: 0, len: KIB, count: 10 }, "ten one-chunk messages: the SME2 message kernel"),
-    (Hash { offset: 0, len: 16 * KIB }, "one SME2 group of sixteen chunks"),
-    (Hash { offset: 7, len: 19 * KIB + 5 }, "an SME2 group, a remainder on NEON, unaligned: k3"),
-    (Hash { offset: 0, len: 32 * KIB }, "two SME2 groups: the SME2 parent kernel"),
-    (ChunkValues { chunks: 18 }, "keyed chaining values: the SME2 kernel with integer lanes"),
-    (ChunkValues { chunks: 16 }, "keyed chaining values from a group's counter: the SME2 chunk kernel at a counter per group"),
-    (Many { offset: 1, len: 64, count: 2 }, "a pair of 64-byte messages: the parent plans"),
-    (Many { offset: 0, len: 64, count: 11 }, "eleven 64-byte messages: a padded SME2 group"),
-    (Many { offset: 3, len: 64, count: 21 }, "an SME2 group and five more in a padded group"),
-    (Many { offset: 0, len: 1, count: 12 }, "one-byte messages, each in a block of padding"),
-    (Many { offset: 7, len: 100, count: 13 }, "messages of 100 bytes: partial blocks in slots"),
-    (Many { offset: 0, len: 256, count: 3 }, "three 256-byte messages on the parent plans"),
-    (Many { offset: 1, len: 128, count: 9 }, "nine two-block messages: p9"),
-    (Many { offset: 1, len: 255, count: 17 }, "an SME2 group of 255-byte messages and one more"),
-    (Many { offset: 5, len: 2000, count: 3 }, "two-chunk messages side by side on NEON"),
-    (Many { offset: 0, len: 1100, count: 7 }, "two-chunk messages side by side on SME2"),
-    (Keyed { len: 2 * KIB + 1 }, "keyed hashing"),
-    (Incremental { len: 5 * KIB + 7, piece: 700 }, "a Hasher fed in uneven pieces"),
-    (Incremental { len: 2 * KIB, piece: 63 }, "a Hasher fed less than a block at a time"),
-    (Xof { len: 100, skip: 37, out: 300 }, "extended output of several blocks, from an unaligned position"),
-    (Xof { len: 1500, skip: 64, out: 1600 }, "extended output of twenty-five blocks: SME2's sixteen, then x8 and x1"),
-    (Many { offset: 0, len: 128, count: 6 }, "six two-block messages: pn6"),
-    (Many { offset: 0, len: 128, count: 7 }, "seven two-block messages: p7"),
-];
-
-/// The cases elsewhere (x86-64 and portable builds), each kernel
-/// and each of the Rust paths around them once, on a small input: x86's
-/// assembly has one-block, extended-output, and many-input kernels
-/// (compress_in_place, compress_xof, hash_many, and on AVX-512 xof_many),
-/// which these reach on every x86 platform (AVX2: all 3 of its entries,
-/// counted with gdb in October 2026), with the generated passes of whole
-/// chunks and a partial one (ffi_partial: four, eight, and sixteen lanes), the tree,
-/// the Hasher, a batch and its tail, and the three modes. The logic around
-/// the kernels is the tests' and the proofs' to establish; this checks the
-/// build and the machine running it.
-#[cfg(not(target_arch = "aarch64"))]
-pub(crate) const CASES: &[(Case, &str)] = &[
-    (Hash { offset: 1, len: 65 }, "a block and a byte, unaligned: the one-block kernel"),
-    (Keyed { len: KIB + 65 }, "keyed, a chunk and a block and a byte: the paired-chunk path (AVX2, AVX-512) or chunk-plus-tail (SSE4.1)"),
-    (Hash { offset: 3, len: 4 * KIB + 65 }, "four chunks and a block, unaligned: the chunk kernel over chunks, their parents, the tree"),
-    (Hash { offset: 0, len: 3 * KIB + 100 }, "three chunks and a partial one: the four-lane pass with a partial chunk"),
-    (
-        Hash { offset: 5, len: 5 * KIB + 321 },
-        "five chunks and a partial one of six blocks, unaligned (the fewest the eight-lane pass takes): the eight-lane pass with a partial chunk",
-    ),
-    (Many { offset: 1, len: 64, count: 17 }, "seventeen 64-byte messages: the batch kernel, full groups and a tail"),
-    (Derive { len: 64 }, "key derivation over a block holding all of the previous output"),
-    (
-        Xof { len: 100, skip: 37, out: 1100 },
-        "seventeen blocks and more of extended output, from an unaligned position, through a Hasher: the extended-output kernels",
-    ),
+    (Hash { offset: 1, len: 65 }, "a block and a byte, unaligned: scalar path and IV"),
+    (Hash { offset: 3, len: 4 * KIB + 65 }, "four chunks and a block, unaligned: active vector unit and tree fold"),
+    (Many { offset: 1, len: 64, count: 17 }, "seventeen 64-byte messages, unaligned: batch dispatch, vector/SME2 unit and tail"),
+    (Keyed { len: 100 }, "keyed hashing: domain flags and key loading"),
+    (Derive { len: 64 }, "key derivation: context hashing and material flags"),
+    (Xof { len: 100, skip: 37, out: 300 }, "extended output from an unaligned position"),
 ];
 
 /// The largest input any case reads, offset included.
-#[cfg(target_arch = "aarch64")]
-pub(crate) const INPUT_LEN: usize = 32 * KIB + 8;
-#[cfg(not(target_arch = "aarch64"))]
-pub(crate) const INPUT_LEN: usize = 5 * KIB + 512;
+pub(crate) const INPUT_LEN: usize = 4 * KIB + 128;
 
-/// The most output any case writes (an extended output's).
-pub(crate) const OUTPUT_LEN: usize = 1600;
+/// The most output any case writes (`17 × 32 B` for `Many`, `300 B` for `Xof`).
+pub(crate) const OUTPUT_LEN: usize = 17 * crate::OUT_LEN;
 
-/// The largest batch a Many case lays out, offset included (AArch64: ten
-/// one-chunk messages; elsewhere seventeen of 64 bytes).
-#[cfg(target_arch = "aarch64")]
-const BATCH_LEN: usize = 10 * KIB;
-#[cfg(not(target_arch = "aarch64"))]
+/// The largest batch a Many case lays out, offset included (`17 × 64 + 1`).
 const BATCH_LEN: usize = 17 * 64 + 1;
 
 /// The most messages a Many case holds.
-#[cfg(target_arch = "aarch64")]
-const BATCH_COUNT: usize = 21;
-#[cfg(not(target_arch = "aarch64"))]
 const BATCH_COUNT: usize = 17;
 
 /// Fill `input` with the starting bytes: little-endian words i * 0x9E3779B97F4A7C15.
+#[cold]
 pub(crate) fn fill(input: &mut [u8]) {
     for (i, word) in input.chunks_mut(8).enumerate() {
         let bytes = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes();
@@ -199,6 +102,7 @@ pub(crate) const CONTEXT: &str = "blake3-servil self-test";
 
 /// A case's outputs as one 64-bit word: FNV-1a over their bytes. It needs
 /// no hash of its own; a wrong output changes it but for a 2^-64 chance.
+#[cold]
 pub(crate) fn fold(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
 }
@@ -208,12 +112,10 @@ pub(crate) fn fold(bytes: &[u8]) -> u64 {
 /// its input (of every message, in a batch), as much as it reads, and are
 /// the key a keyed case takes; so every output depends on every earlier
 /// one. `outputs` hashes one case into its buffer and returns how many
-/// bytes it wrote; `check` sees each case's fold as it comes. Returns the
-/// final chaining seed for the platform-specific checks that follow.
-// Kept out of line so its `INPUT_LEN` buffer (32 KiB on AArch64) is popped off
-// the stack before `run` invokes the platform-specific self-tests (#509).
+/// bytes it wrote; `check` sees each case's fold as it comes.
+#[cold]
 #[inline(never)]
-pub(crate) fn chain(mut outputs: impl FnMut(Case, &[u8], &[u8; 32], &mut [u8]) -> usize, mut check: impl FnMut(usize, u64)) -> [u8; 32] {
+pub(crate) fn chain(mut outputs: impl FnMut(Case, &[u8], &[u8; 32], &mut [u8]) -> usize, mut check: impl FnMut(usize, u64)) {
     let mut input = [0u8; INPUT_LEN];
     fill(&mut input);
     let mut out = [0u8; OUTPUT_LEN];
@@ -222,8 +124,7 @@ pub(crate) fn chain(mut outputs: impl FnMut(Case, &[u8], &[u8; 32], &mut [u8]) -
         let (start, len, count) = match case {
             Hash { offset, len } => (offset, len, 1),
             Many { len, count, .. } => (0, len, count),
-            ChunkValues { chunks } => (0, chunks * crate::CHUNK_LEN, 1),
-            Keyed { len } | Derive { len } | Incremental { len, .. } | Xof { len, .. } => (0, len, 1),
+            Keyed { len } | Derive { len } | Xof { len, .. } => (0, len, 1),
         };
         let n = len.min(32);
         for message in 0..count {
@@ -234,120 +135,70 @@ pub(crate) fn chain(mut outputs: impl FnMut(Case, &[u8], &[u8; 32], &mut [u8]) -
         check(index, fold(output));
         previous.copy_from_slice(&output[..32]);
     }
-    previous
 }
 
 /// Each case's fold, from official BLAKE3 1.8.7 (the unit test
 /// `self_test_matches_official_blake3` checks them, and prints this table
 /// when it differs).
-#[cfg(target_arch = "aarch64")]
-const EXPECTED: [u64; 44] = [
-    0x90e4e563714f7c48,
-    0x80003c83df0cf1a6,
-    0xf4ffcff9e99d31ba,
-    0xb4bb0ea2c72a1ab1,
-    0xa7903018757d10ab,
-    0xc9d2c00ed1c20580,
-    0xed99f187435619b2,
-    0xf0bb0553f78db276,
-    0xaf5ff9ff4790a2fb,
-    0xab47f312598807b6,
-    0xa20d5c093d025c29,
-    0xddefca2f181fba05,
-    0xb50d992295f65767,
-    0x03f7aba2333521ce,
-    0xcf1b84d7e1e8f634,
-    0x3ed268cc757c3ad5,
-    0xfb8a29ffb491beb7,
-    0x6d86aff7642ffaaf,
-    0x5a02620092be4471,
-    0xefc04b50144043d0,
-    0x2c6d2745a22caa46,
-    0xce56bd0962c822c2,
-    0x2ec64bd6f51ba6ff,
-    0x442eaa2a0db562ae,
-    0x2c5f4d952b6bcfde,
-    0x1f69235edf56b6ba,
-    0x478371756c405e64,
-    0xc870366158dbb83d,
-    0x4dc41e003b5dd2c2,
-    0x005533a47661dc59,
-    0x197a243f90b14025,
-    0x64478380cced1fca,
-    0xe908cf50ea1fd8cd,
-    0x9b9871fc28adae08,
-    0x516640462b6e73dc,
-    0x6ea50293e266aaf8,
-    0xbd0882b3b5d35fe7,
-    0x4bfd08492dfa496a,
-    0x7b0a14d718f0ed3c,
-    0x86659376d6731ca2,
-    0xeb7d3b584a6ab00f,
-    0x4ec390a6848cb5f5,
-    0xdb33ad7dfec2aa99,
-    0x2b19320bb05ac58a,
-];
-
-#[cfg(not(target_arch = "aarch64"))]
-const EXPECTED: [u64; 8] = [
-    0x64e806087be9bc85,
-    0x7d406241656b8c26,
-    0xe80762bc37755db3,
-    0xdf7d1f1dcd33ceb4,
-    0x47bc1a41d7c475f5,
-    0x9e68560dd612af97,
-    0xe1a4c5967b2225ff,
-    0xdb630ec123f1460e,
-];
+const EXPECTED: [u64; 6] = [0x64e806087be9bc85, 0xf457a07b621c80bd, 0xfbcd1940ee3fef65, 0x87d8b40e9f0d1f2a, 0xbfb199958d9d891c, 0x4046600f843ad985];
 
 /// A case's outputs from this build, into `out`, through the entry points'
-/// bodies from `platform`; returns their length.
-pub(crate) fn outputs(platform: Platform, case: Case, input: &[u8], previous: &[u8; 32], out: &mut [u8]) -> usize {
+/// bodies from `platform`; returns `(written_len, sme2_verified)` where
+/// `sme2_verified` is `true` only when a full 16-lane SME2 kernel actually
+/// executed and was accepted by the live SVL/TPIDR2 guard.
+#[cold]
+pub(crate) fn outputs(platform: Platform, case: Case, input: &[u8], previous: &[u8; 32], out: &mut [u8]) -> (usize, bool) {
     let words = |key: &[u8; 32]| crate::platform::words_from_le_bytes_32(key);
     let mut digest = |hash: crate::Hash| {
         out[..32].copy_from_slice(hash.as_bytes());
-        32
+        (32, false)
     };
     match case {
         Hash { offset, len } => digest(crate::hash_serial_from(platform, &input[offset..][..len], crate::IV, 0, false)),
         Many { offset, len, count } => many(platform, &input[..len * count], offset, len, &mut out[..count * crate::OUT_LEN]),
-        ChunkValues { chunks } => chunk_values(platform, &input[..chunks * crate::CHUNK_LEN], previous, out),
         Keyed { len } => digest(crate::hash_serial_from(platform, &input[..len], &words(previous), crate::KEYED_HASH, false)),
         Derive { len } => {
             let context = crate::hash_serial_from(platform, CONTEXT.as_bytes(), crate::IV, crate::DERIVE_KEY_CONTEXT, false);
             digest(crate::hash_serial_from(platform, &input[..len], &words(context.as_bytes()), crate::DERIVE_KEY_MATERIAL, false))
         }
-        Incremental { len, piece } => digest(incremental(platform, &input[..len], piece)),
-        Xof { len, skip, out: n } => xof(platform, &input[..len], skip, &mut out[..n]),
+        Xof { len, skip, out: n } => (xof(platform, &input[..len], skip, &mut out[..n]), false),
     }
-}
-
-/// A Hasher on `platform` fed `input` in pieces of `piece` bytes (out of
-/// line, as `xof` and `many`: their buffers take the stack only in turn).
-#[inline(never)]
-fn incremental(platform: Platform, input: &[u8], piece: usize) -> crate::Hash {
-    let mut hasher = crate::Hasher::from_core(crate::HasherCore::new_from(crate::Domain::plain(), platform));
-    for part in input.chunks(piece) {
-        hasher.update(part);
-    }
-    hasher.finalize()
 }
 
 /// Extended output of `input` from position `skip`, into `out`.
+///
+/// On 64-bit targets this exercises `Hasher` (staging + `CvStack`) as well as
+/// `OutputReader`. On Arm Cortex-M (`target_arch = "arm"`), the single-chunk
+/// self-test case runs through `ChunkState` directly so `initialize()` avoids
+/// allocating `Hasher`/`CvStack` on the stack and lets `--gc-sections` drop
+/// `Hasher` in one-shot / `TreeHasher` binaries.
+#[cold]
 #[inline(never)]
 fn xof(platform: Platform, input: &[u8], skip: u64, out: &mut [u8]) -> usize {
-    let mut hasher = crate::Hasher::from_core(crate::HasherCore::new_from(crate::Domain::plain(), platform));
-    hasher.update(input);
-    let mut reader = hasher.finalize_xof();
+    #[cfg(target_arch = "arm")]
+    let mut reader = {
+        assert!(input.len() <= crate::CHUNK_LEN, "self-test XOF case fits in one chunk");
+        let mut chunk = crate::ChunkState::new(crate::IV, 0, 0, platform);
+        chunk.update(input);
+        crate::OutputReader::new(chunk.output())
+    };
+    #[cfg(not(target_arch = "arm"))]
+    let mut reader = {
+        let mut hasher = crate::incremental::Hasher::from_core(crate::incremental::HasherCore::new_from(crate::Domain::plain(), platform));
+        hasher.update(input);
+        hasher.finalize_xof()
+    };
     reader.set_position(skip);
     reader.fill(out);
     out.len()
 }
 
 /// hash_many() of `messages`, `len` bytes each, laid out in slots `offset`
-/// bytes into a buffer of its own; the digests in `out`.
+/// bytes into a buffer of its own; the digests in `out`. Returns
+/// `(out.len(), sme2_verified)`.
+#[cold]
 #[inline(never)]
-fn many(platform: Platform, messages: &[u8], offset: usize, len: usize, out: &mut [u8]) -> usize {
+fn many(platform: Platform, messages: &[u8], offset: usize, len: usize, out: &mut [u8]) -> (usize, bool) {
     let slot = crate::many::slot_len(len);
     let count = out.len() / crate::OUT_LEN;
     let mut buffer = [0u8; BATCH_LEN];
@@ -356,81 +207,55 @@ fn many(platform: Platform, messages: &[u8], offset: usize, len: usize, out: &mu
         message[..len].copy_from_slice(&bytes[..len]);
     }
     let mut digests = [[0u8; crate::OUT_LEN]; BATCH_COUNT];
-    crate::hash_many_serial_from(platform, batch, len, slot, crate::IV, 0, &mut digests[..count]);
+    #[cfg(target_arch = "aarch64")]
+    let sme2_verified = if matches!(platform, Platform::SME2) && len == crate::BLOCK_LEN && count >= 2 {
+        let turn = crate::platform::Sme2Turn::take(platform, true);
+        crate::many::hash_run(batch, crate::IV, 0, &mut digests[..count], turn.platform())
+    } else {
+        crate::hash_many_serial_from(platform, batch, len, slot, crate::IV, 0, &mut digests[..count]);
+        false
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let sme2_verified = {
+        crate::hash_many_serial_from(platform, batch, len, slot, crate::IV, 0, &mut digests[..count]);
+        false
+    };
     for (to, digest) in out.chunks_mut(crate::OUT_LEN).zip(&digests) {
         to.copy_from_slice(digest);
     }
-    out.len()
+    (out.len(), sme2_verified)
 }
 
-/// The chaining values of the whole chunks in `input`, at counter 1 on,
-/// keyed by `key` (see Case::ChunkValues), into `out`.
-fn chunk_values(platform: Platform, input: &[u8], key: &[u8; 32], out: &mut [u8]) -> usize {
-    let key = crate::platform::words_from_le_bytes_32(key);
-    let mut chunks = crate::stack_vec::StackVec::<&[u8; crate::CHUNK_LEN], 18>::new();
-    chunks.extend(input.chunks_exact(crate::CHUNK_LEN).map(|c| c.try_into().expect("whole chunks")));
-    let out = &mut out[..chunks.len() * crate::OUT_LEN];
-    #[cfg(blake3_sme2)]
-    if chunks.len() % crate::sme2::HYBRID_GROUP == 0 {
-        let turn = crate::platform::Sme2Turn::take(platform, true);
-        if matches!(turn.platform(), Platform::SME2) {
-            let flags = crate::KEYED_HASH as u32 | (crate::CHUNK_START as u32) << 8 | (crate::CHUNK_END as u32) << 16;
-            crate::ran_kernel(crate::sme2::ffi::blake3_servil_sme2x2_hash_chunks_512 as *const ());
-            // Sound: SME2 was detected, and the table holds 18 chunk pointers per group.
-            let lanes = unsafe {
-                crate::sme2::ffi::blake3_servil_sme2x2_hash_chunks_512(
-                    chunks.as_ptr() as *const *const u8,
-                    key.as_ptr(),
-                    1,
-                    flags,
-                    out.as_mut_ptr(),
-                    (chunks.len() / crate::sme2::HYBRID_GROUP) as u64,
-                )
-            };
-            assert_eq!(lanes, 16, "SME2 streaming vector length changed under us");
-            return out.len();
-        }
-    }
-    // A group of sixteen: on SME2 the kernel with a counter per group (as
-    // Hasher::update_each hashes held groups).
-    #[cfg(all(blake3_sme2, feature = "std"))]
-    if chunks.len() == crate::sme2::GROUP {
-        let turn = crate::platform::Sme2Turn::take(platform, true);
-        if matches!(turn.platform(), Platform::SME2) {
-            // Sound: SME2 was detected.
-            unsafe { crate::sme2::hash_groups_at(&chunks, &[1], &key, crate::KEYED_HASH, crate::CHUNK_START, crate::CHUNK_END, out) };
-            return out.len();
-        }
-    }
-    platform.hash_many(&chunks, &key, 1, crate::IncrementCounter::Yes, crate::KEYED_HASH, crate::CHUNK_START, crate::CHUNK_END, out);
-    out.len()
-}
-
-/// Run every case and stop on the first that differs from the reference;
-/// records the tested platform once on first initialization and returns how
-/// many cases ran (CASES and the selected platform's extra entries).
-fn run() -> usize {
+/// Run every startup self-test case and stop on the first that differs
+/// from the reference, returning `(verified_platform, checked)` without
+/// publishing. Separating verification from `platform.record()` guarantees
+/// verification completes before publication, and on AArch64 ensures
+/// `Platform::SME2` is published only if the SME2 matrix unit actually ran
+/// and matched (falling back to verified `Platform::NEON` if SME2 declined).
+#[cold]
+fn run_checks() -> (Platform, usize) {
     // A kernel's panic, as a test plants it: the guard in ensure_slow
     // stops the process for it.
     #[cfg(test)]
     if PLANTED_FAILURE.load(core::sync::atomic::Ordering::Relaxed) {
         panic!("a kernel's panic, planted by a test");
     }
-    #[cfg(all(test, feature = "std"))]
-    if HOLD_RUN.load(core::sync::atomic::Ordering::Relaxed) {
-        IN_RUN.store(true, core::sync::atomic::Ordering::Release);
-        while HOLD_RUN.load(core::sync::atomic::Ordering::Acquire) {
-            std::thread::yield_now();
-        }
-    }
     compiled_features_present();
     let platform = Platform::detect_unchecked();
     let mut checked = 0;
+    #[cfg(target_arch = "aarch64")]
+    let mut sme2_verified = false;
     #[cfg(test)]
     let mut index = 0;
-    let previous = chain(
+    chain(
         |case, input, previous, out| {
-            let written = outputs(platform, case, input, previous, out);
+            let (written, ran_sme2) = outputs(platform, case, input, previous, out);
+            #[cfg(target_arch = "aarch64")]
+            {
+                sme2_verified |= ran_sme2;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            let _ = ran_sme2;
             // A wrong digest a test plants in one case, as a CPU or build
             // that computes one would give.
             #[cfg(test)]
@@ -454,24 +279,21 @@ fn run() -> usize {
             }
         },
     );
-    #[cfg(all(blake3_avx512_ffi, target_os = "linux"))]
-    if crate::platform::wide_avx512() {
-        // Sound: the detected platform has the wide kernels' ISA, and
-        // hash_many dispatches to them (only then does startup check them). Their
-        // wrapper checks its bounds, and builds all arguments on the stack.
-        checked += unsafe { crate::avx512_32::self_test(&previous) };
+    #[cfg(target_arch = "aarch64")]
+    let platform = if matches!(platform, Platform::SME2) && !sme2_verified { Platform::NEON } else { platform };
+    #[cfg(test)]
+    if HOLD_RUN.load(core::sync::atomic::Ordering::Relaxed) {
+        IN_RUN.store(true, core::sync::atomic::Ordering::Release);
+        while HOLD_RUN.load(core::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
     }
-    #[cfg(all(feature = "std", any(all(blake3_avx512_ffi, target_os = "linux"), blake3_neon)))]
-    {
-        checked += crate::ffi_output::self_test(platform);
-    }
-    #[cfg(blake3_avx512_ffi)]
-    {
-        checked += crate::ffi_partial::self_test(platform);
-    }
-    checked += crate::ffi_packed::self_test(platform);
-    checked += crate::ffi_counter::self_test(platform);
-    let _ = previous;
+    (platform, checked)
+}
+
+/// Run every startup self-test case and publish the verified platform once.
+fn run() -> usize {
+    let (platform, checked) = run_checks();
     platform.record();
     checked
 }
@@ -486,7 +308,6 @@ fn run() -> usize {
 fn compiled_features_present() {
     #[cfg(target_arch = "x86_64")]
     {
-        #[cfg(target_arch = "x86_64")]
         use core::arch::x86_64::__cpuid_count;
         let cpuid = |leaf, sub| __cpuid_count(leaf, sub);
         let lacks = |feature: &str| -> ! {
@@ -494,10 +315,12 @@ fn compiled_features_present() {
                 "blake3-servil: this binary was compiled for CPUs with {feature}, which this CPU lacks, and here it would compute wrong digests; build it for this CPU"
             ))
         };
-        if cfg!(target_feature = "lzcnt") && cpuid(0x8000_0001, 0).ecx & (1 << 5) == 0 {
+        if cfg!(target_feature = "lzcnt")
+            && (!crate::platform::cpuid_has_leaf(cpuid(0x8000_0000, 0).eax, 0x8000_0001) || cpuid(0x8000_0001, 0).ecx & (1 << 5) == 0)
+        {
             lacks("LZCNT");
         }
-        if cfg!(target_feature = "bmi1") && cpuid(7, 0).ebx & (1 << 3) == 0 {
+        if cfg!(target_feature = "bmi1") && (!crate::platform::cpuid_has_leaf(cpuid(0, 0).eax, 7) || cpuid(7, 0).ebx & (1 << 3) == 0) {
             lacks("BMI1 (TZCNT)");
         }
     }
@@ -506,11 +329,9 @@ fn compiled_features_present() {
 /// Stop the process: this build or this CPU computes wrong digests, and
 /// nothing may hash on. No caller can catch it; a panic can be caught
 /// (catch_unwind, a thread's join, an FFI boundary), and the program
-/// would go on hashing wrong digests (Zooko, October 24). With std, the
-/// reason to stderr, then abort (SIGABRT). Without std, the CPU's trap
-/// instruction (an illegal-instruction fault, SIGILL where there are
-/// signals): stable Rust, no library. On an architecture with no trap
-/// named here, a panic, to the program's panic handler.
+/// would go on hashing wrong digests (Zooko, October 24). Writes a
+/// best-effort reason to fd 2 (guarded by `poll` and `alarm(1)` under
+/// default `SIGALRM` handling), then calls `std::process::abort` (SIGABRT).
 /// The stop for a CPU this crate does not support: the same as a failed
 /// self-test's, uncatchable, the reason first.
 #[cfg(target_arch = "x86_64")]
@@ -519,116 +340,200 @@ pub(crate) fn unsupported(why: core::fmt::Arguments) -> ! {
     stop(why)
 }
 
-/// Direct non-unwinding fail-stop for self-test mismatches in helper modules
-/// (`avx512_32`, `ffi_output`) so every startup mismatch terminates even in
-/// `no_std` non-unwinding builds.
+/// Best-effort diagnostic directly to fd 2, then `std::process::abort()` (`SIGABRT`).
+///
+/// Bypasses Rust's stderr mutex, allocates nothing, starts no threads, and
+/// mutates no shared descriptor flags:
+/// - Arming `alarm(1)` before `poll` and `write` — and disarming it via
+///   `alarm(0)` right before `abort()` — provides a best-effort process-wide
+///   watchdog against a stalled `FUSE_POLL`, a blocking stderr pipe filled by
+///   another writer after `poll`, or stalled storage (NFS/FUSE) when `SIGALRM`
+///   is default and unblocked, without leaving a pending 1 s timer to cut off
+///   a host's `SIGABRT` handler after `write` returns (if the host ignores,
+///   catches, masks, or reschedules `SIGALRM`, `abort` can still wait on fd 2;
+///   if `SIGALRM` fires during `poll`/`write`, termination is via `SIGALRM`).
+/// - `poll(&mut pfd, 1, 0)` with exact `(ready, pfd.revents) == (1, POLLOUT)`
+///   skips already-full pipes (avoiding deadlock with a caller waiting on
+///   this thread) and already-closed pipes. It reduces rather than
+///   unconditionally ruling out `SIGPIPE`: if the last pipe reader closes
+///   between `poll` and `write`, or fd 2 is a stream socket whose peer shut
+///   down only its read half, default unblocked `SIGPIPE` can still terminate
+///   the process during `write`.
+/// - Writing directly to fd 2 preserves regular-file offsets and `O_APPEND`
+///   without reopening `/proc/self/fd/2`, and works in chroots, sandboxes,
+///   after privilege drops, and at `EMFILE`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cold]
-pub(crate) fn fail(why: core::fmt::Arguments) -> ! {
-    stop(why)
+pub(crate) fn fail_stop_bytes(bytes: &[u8]) -> ! {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    const POLLOUT: i16 = 0x0004;
+    #[cfg(target_os = "macos")]
+    type Nfds = core::ffi::c_uint;
+    #[cfg(not(target_os = "macos"))]
+    type Nfds = core::ffi::c_ulong;
+    #[cfg_attr(all(target_os = "linux", target_env = "musl", target_feature = "crt-static"), link(name = "c", kind = "static", modifiers = "-bundle"))]
+    #[cfg_attr(not(all(target_os = "linux", target_env = "musl", target_feature = "crt-static")), link(name = "c"))]
+    unsafe extern "C" {
+        fn alarm(seconds: u32) -> u32;
+        fn poll(fds: *mut PollFd, nfds: Nfds, timeout: i32) -> i32;
+        fn write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
+        fn abort() -> !;
+    }
+    let mut pfd = PollFd { fd: 2, events: POLLOUT, revents: 0 };
+    // Sound: valid PollFd pointer and readable byte slice `bytes`; `abort` terminates the process.
+    unsafe {
+        let _ = alarm(1);
+        let ready = poll(&mut pfd, 1, 0);
+        if (ready, pfd.revents) == (1, POLLOUT) {
+            let _ = write(2, bytes.as_ptr().cast(), bytes.len());
+        }
+        let _ = alarm(0);
+        abort()
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "none"))]
+#[cold]
+fn arch_fail_stop() -> ! {
+    #[cfg(target_arch = "x86_64")]
+    // Sound: fail-stop loops over an architectural trap instruction so even an
+    // exception handler that advances PC retraps and can never fall through.
+    unsafe {
+        core::arch::asm!("2:", "ud2", "jmp 2b", options(noreturn, nomem, nostack));
+    }
+    #[cfg(target_arch = "aarch64")]
+    // Sound: fail-stop loops over an architectural trap instruction so even an
+    // exception handler that advances PC retraps and can never fall through.
+    unsafe {
+        core::arch::asm!("2:", "brk #1", "b 2b", options(noreturn, nomem, nostack));
+    }
+    #[cfg(target_arch = "riscv64")]
+    // Sound: fail-stop loops over an uncompressed 4-byte `ebreak`
+    // (`.option norvc` prevents compressing `ebreak` + `j` into 4 total bytes)
+    // so an exception handler advancing `mepc` by 2 or 4 retraps and never falls through.
+    unsafe {
+        core::arch::asm!(".option push", ".option norvc", "2:", "ebreak", "j 2b", ".option pop", options(noreturn, nomem, nostack));
+    }
+    #[cfg(target_arch = "arm")]
+    // Sound: fail-stop loops over an architectural undefined-instruction trap
+    // (`udf #0`) so even a fault handler advancing PC retraps and never falls through.
+    unsafe {
+        core::arch::asm!("2:", "udf #0", "b 2b", options(noreturn, nomem, nostack));
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[cold]
+pub(crate) fn fail_stop_bytes(bytes: &[u8]) -> ! {
+    use core::ffi::c_void;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+    // STATUS_STACK_BUFFER_OVERRUN: hard process termination with the Windows
+    // fail-fast-style exit code (uncatchable by Rust unwind/SEH handlers).
+    const EXIT_FAIL_FAST: u32 = 0xC000_0409;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+        fn WriteFile(h_file: *mut c_void, lp_buffer: *const c_void, n_bytes: u32, lp_written: *mut u32, lp_overlapped: *mut c_void) -> i32;
+        fn CreateThread(
+            lp_thread_attributes: *mut c_void,
+            dw_stack_size: usize,
+            lp_start_address: unsafe extern "system" fn(*mut c_void) -> u32,
+            lp_parameter: *mut c_void,
+            dw_creation_flags: u32,
+            lp_thread_id: *mut u32,
+        ) -> *mut c_void;
+        fn Sleep(dw_milliseconds: u32);
+        fn GetCurrentProcess() -> *mut c_void;
+        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+    }
+    /// Bounded 1-second fail-stop watchdog (Windows equivalent of Unix `alarm(1)`):
+    /// ensures a stalled or full `STD_ERROR_HANDLE` pipe can never block termination.
+    unsafe extern "system" fn fail_stop_watchdog(_: *mut c_void) -> u32 {
+        // Sound: sleeps 1 second then unconditionally terminates the current process.
+        unsafe {
+            Sleep(1000);
+            let _ = TerminateProcess(GetCurrentProcess(), EXIT_FAIL_FAST);
+        }
+        0
+    }
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    let mut written: u32 = 0;
+    // Sound: `bytes` is a valid readable slice of at least `len` bytes, `written`
+    // is live writable stack storage, `fail_stop_watchdog` bounds any blocking
+    // `WriteFile` to 1 second (skipping `WriteFile` if watchdog creation fails),
+    // and `TerminateProcess` terminates this process.
+    unsafe {
+        let h = GetStdHandle(STD_ERROR_HANDLE);
+        if !h.is_null() && h != INVALID_HANDLE_VALUE {
+            let wd = CreateThread(core::ptr::null_mut(), 0, fail_stop_watchdog, core::ptr::null_mut(), 0, core::ptr::null_mut());
+            if !wd.is_null() {
+                let _ = WriteFile(h, bytes.as_ptr().cast(), len, &raw mut written, core::ptr::null_mut());
+            }
+        }
+        let _ = TerminateProcess(GetCurrentProcess(), EXIT_FAIL_FAST);
+    }
+    arch_fail_stop()
+}
+
+#[cfg(target_os = "none")]
+#[cold]
+pub(crate) fn fail_stop_bytes(_bytes: &[u8]) -> ! {
+    arch_fail_stop()
 }
 
 #[cold]
 fn stop(why: core::fmt::Arguments) -> ! {
-    #[cfg(all(feature = "std", unix))]
-    {
-        use core::fmt::Write as _;
+    use core::fmt::Write as _;
 
-        struct StackBuf {
-            bytes: [u8; 320],
-            len: usize,
-        }
-        impl core::fmt::Write for StackBuf {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                for &b in s.as_bytes() {
-                    if let Some(slot) = self.bytes.get_mut(self.len) {
-                        *slot = b;
-                        self.len += 1;
-                    }
+    struct StackBuf {
+        bytes: [u8; 320],
+        len: usize,
+    }
+    impl core::fmt::Write for StackBuf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for &b in s.as_bytes() {
+                if let Some(slot) = self.bytes.get_mut(self.len) {
+                    *slot = b;
+                    self.len += 1;
                 }
-                Ok(())
             }
+            Ok(())
         }
-        #[repr(C)]
-        struct PollFd {
-            fd: i32,
-            events: i16,
-            revents: i16,
-        }
-        const POLLOUT: i16 = 0x0004;
-        #[cfg(target_os = "macos")]
-        type Nfds = u32;
-        #[cfg(not(target_os = "macos"))]
-        type Nfds = usize;
-        unsafe extern "C" {
-            fn alarm(seconds: u32) -> u32;
-            fn poll(fds: *mut PollFd, nfds: Nfds, timeout: i32) -> i32;
-            fn write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
-        }
-        // Best-effort diagnostic directly to fd 2, bypassing Rust's stderr
-        // mutex, with zero heap allocation and zero threads. Requiring exact
-        // `pfd.revents == POLLOUT` skips already-full pipes and broken/closed
-        // pipes (avoiding SIGPIPE in C hosts and b3sum). Arming `alarm(1)`
-        // before `write` bounds the rare TOCTOU race where another writer
-        // fills a blocking stderr pipe after `poll` (under default SIGALRM).
-        let mut buf = StackBuf { bytes: [0; 320], len: 0 };
-        let _ = buf.write_fmt(why);
-        let _ = buf.write_str("\n");
-        let mut pfd = PollFd { fd: 2, events: POLLOUT, revents: 0 };
-        // Sound: valid PollFd pointer and initialized stack slice of length `buf.len <= 320 <= PIPE_BUF`.
-        unsafe {
-            let _ = poll(&mut pfd, 1, 0);
-            if pfd.revents == POLLOUT {
-                let _ = alarm(1);
-                let _ = write(2, buf.bytes.as_ptr().cast(), buf.len);
-            }
-        }
-        std::process::abort()
     }
-    #[cfg(all(feature = "std", not(unix)))]
-    {
-        let _ = why;
-        std::process::abort()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        let _ = why;
-        trap()
-    }
+    let mut buf = StackBuf { bytes: [0; 320], len: 0 };
+    let _ = buf.write_fmt(why);
+    let _ = buf.write_str("\n");
+    fail_stop_bytes(&buf.bytes[..buf.len])
 }
 
-/// The CPU's own stop: an instruction defined to fault.
-#[cfg(not(feature = "std"))]
-#[inline(always)]
-fn trap() -> ! {
-    // Sound: each instruction faults where it is executed; nothing after
-    // it runs.
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::arch::asm!("ud2", options(noreturn, nomem, nostack))
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!("udf #0", options(noreturn, nomem, nostack))
-    }
-}
+#[cfg(unix)]
+type InitAtomic = core::sync::atomic::AtomicU64;
+#[cfg(unix)]
+type InitVal = u64;
+#[cfg(not(unix))]
+type InitAtomic = core::sync::atomic::AtomicU8;
+#[cfg(not(unix))]
+type InitVal = u8;
 
-/// The self-test's progress in this process. A failed one stops the
-/// process (stop), so no state says so.
-#[cfg(not(feature = "std"))]
-const UNTESTED: u8 = 0;
-#[cfg(not(feature = "std"))]
-const RUNNING: u8 = 1;
-const PASSED: u8 = 2;
-static STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-
-#[cfg(feature = "std")]
-static INIT: std::sync::Once = std::sync::Once::new();
+/// Process-wide initialization state for `ensure_slow()`:
+/// `0` = uninitialized, `2` = initialized, `(1u64 << 32) | pid` (on Unix) or `1`
+/// (on non-Unix) = currently running in that process. Packing the owning Unix
+/// PID atomically into the running tag prevents a post-`fork()` child from
+/// deadlocking forever if `fork()` happened while another thread held the
+/// barrier; non-Unix targets (including 32-bit Cortex-M) stay on `AtomicU8`.
+static INIT_STATE: InitAtomic = InitAtomic::new(0);
 
 /// Test-only rendezvous hooks so a subprocess test can hold the real winner
 /// inside `run()` while real contending callers park in `INIT.call_once`.
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 static HOLD_RUN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 static IN_RUN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// A failure a test plants in the self-test's run (test builds only), as
@@ -642,12 +547,12 @@ static PLANTED_FAILURE: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 static PLANTED_WRONG_CASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 
 /// Run the self-test unless it has passed: once per process, the first
-/// caller running it and any other waiting. The `Acquire` load pairs with
-/// the `Release` store in `ensure_slow()` so fast-path callers observe the
-/// `DETECTED` platform published during `run()` on weak-memory CPUs.
+/// caller running it and any other waiting. `platform::is_initialized()`
+/// loads `DETECTED` with `Acquire`, pairing with `Platform::record`'s
+/// `Release` store at the end of `run()`.
 #[inline]
 pub(crate) fn ensure() {
-    if STATE.load(core::sync::atomic::Ordering::Acquire) != PASSED {
+    if !crate::platform::is_initialized() {
         ensure_slow();
     }
 }
@@ -663,40 +568,77 @@ impl Drop for Failed {
 #[cold]
 #[inline(never)]
 fn ensure_slow() {
-    #[cfg(feature = "std")]
-    {
-        // `std::sync::Once` allocates nothing on macOS or Linux (its waiter
-        // nodes live on contending threads' stacks) and parks waiters in the
-        // OS kernel rather than spinning. `run()` records the exact tested
-        // platform once inside this winning run so later `initialize()` calls
-        // on other threads never promote an untested backend or overwrite the
-        // verified process selection.
-        INIT.call_once(|| {
-            let failed = Failed;
-            run();
-            core::mem::forget(failed);
-            STATE.store(PASSED, core::sync::atomic::Ordering::Release);
-        });
+    use core::sync::atomic::Ordering::{Acquire, Release};
+
+    #[cfg(unix)]
+    #[cfg_attr(all(target_os = "linux", target_env = "musl", target_feature = "crt-static"), link(name = "c", kind = "static", modifiers = "-bundle"))]
+    #[cfg_attr(not(all(target_os = "linux", target_env = "musl", target_feature = "crt-static")), link(name = "c"))]
+    unsafe extern "C" {
+        fn getpid() -> core::ffi::c_int;
+        fn usleep(usec: u32) -> core::ffi::c_int;
     }
-    #[cfg(not(feature = "std"))]
-    {
-        use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-        if STATE.compare_exchange(UNTESTED, RUNNING, Relaxed, Relaxed).is_ok() {
-            let failed = Failed;
-            run();
-            core::mem::forget(failed);
-            STATE.store(PASSED, Release);
-            return;
+    #[cfg(target_os = "windows")]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn Sleep(dw_milliseconds: u32);
+    }
+
+    #[cfg(unix)]
+    // Sound: POSIX `getpid()` takes no arguments and cannot fail.
+    let running_tag: InitVal = (1u64 << 32) | u64::from(unsafe { getpid() }.cast_unsigned());
+    #[cfg(not(unix))]
+    let running_tag: InitVal = 1;
+
+    // Pure `no_std` once-barrier: allocates nothing, runs `run()` once per
+    // process (publishing the verified platform before storing state `2`), and
+    // holds any concurrent callers until verification completes. On Unix, if a
+    // `fork()` child observes a running tag owned by a different (parent) PID,
+    // it reclaims the barrier atomically so the child never deadlocks waiting
+    // on a parent thread that does not exist after `fork()`. On hosted OSes,
+    // contending waiters block briefly in the kernel (`usleep` on Unix,
+    // `Sleep(1)` on Windows — not `Sleep(0)`, which only yields to
+    // equal-or-higher-priority threads) so a higher-priority waiter cannot
+    // starve the initializer on a single CPU. On bare metal (`target_os = "none"`),
+    // callers must invoke `initialize()` before enabling preemptive scheduling
+    // of other hashing tasks.
+    let mut expected: InitVal = 0;
+    loop {
+        match INIT_STATE.compare_exchange(expected, running_tag, Acquire, Acquire) {
+            Ok(_) => {
+                let failed = Failed;
+                run();
+                core::mem::forget(failed);
+                INIT_STATE.store(2, Release);
+                return;
+            }
+            Err(2) => return,
+            Err(cur) if cur == running_tag => {
+                expected = 0;
+                #[cfg(unix)]
+                // Sound: POSIX `usleep(50)` takes a plain `u32` microsecond count
+                // and has no pointer or lifetime preconditions.
+                unsafe {
+                    let _ = usleep(50);
+                }
+                #[cfg(target_os = "windows")]
+                // Sound: Win32 `Sleep(1)` blocks for at least 1 ms so lower-priority
+                // threads can run, with no pointer or lifetime preconditions.
+                unsafe {
+                    Sleep(1);
+                }
+                #[cfg(not(any(unix, target_os = "windows")))]
+                core::hint::spin_loop();
+            }
+            Err(cur) => {
+                // Either `cur == 0` (reset) or a stale parent-PID running tag
+                // inherited across `fork()`: attempt to claim `cur -> running_tag`.
+                expected = cur;
+            }
         }
-        while STATE.load(Acquire) == RUNNING {
-            core::hint::spin_loop();
-        }
-        let state = STATE.load(Acquire);
-        assert!(state == PASSED, "the self-test's state is {state} after it ran");
     }
 }
 
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 mod test {
     use super::*;
 
@@ -707,7 +649,7 @@ mod test {
     /// call expands inside its `#[test]` body without adding non-test code.
     macro_rules! under_emulator {
         () => {{
-            std::env::var_os("BLAKE3_EMULATED").is_some() || {
+            std::env::var_os("BLAKE3_EMULATED").is_some_and(|v| !v.is_empty() && v != "0") || {
                 let var = if cfg!(target_arch = "x86_64") {
                     Some("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER")
                 } else if cfg!(target_arch = "aarch64") {
@@ -724,108 +666,98 @@ mod test {
             }
         }};
     }
+    #[cfg(unix)]
     pub(super) use under_emulator;
 
-    /// The startup run checks every case, on every platform (a run that
-    /// skipped them would pass by doing nothing).
+    /// The startup run checks only the minimal six-case table and exercises
+    /// each active hardware execution unit on this machine (#375).
     #[test]
     fn test_self_test_run_checks_every_case() {
+        crate::RAN.with(|r| r.set(0));
         crate::RAN_ENTRIES.with(|r| r.borrow_mut().clear());
+        crate::RAN_KERNEL_WIDTHS.with(|v| v.borrow_mut().clear());
         let checked = run();
-        let expected = CASES.len();
-        #[cfg(all(blake3_avx512_ffi, target_os = "linux"))]
-        let expected = if crate::platform::wide_avx512() {
-            for (name, entry) in crate::avx512_32::entries() {
-                assert!(crate::RAN_ENTRIES.with(|r| r.borrow().contains(&(entry as usize))), "startup left out {name}");
-            }
-            expected + crate::avx512_32::entries().len()
-        } else {
-            expected
-        };
-        #[cfg(all(blake3_avx512_ffi, target_os = "linux"))]
-        let expected = {
-            let width = crate::ffi_output::lanes(Platform::detect_unchecked());
-            let mut expected = expected;
-            if width == 16 {
-                let entry = crate::ffi_output::entry() as usize;
-                assert!(crate::RAN_ENTRIES.with(|r| r.borrow().contains(&entry)), "startup left out independent output16");
-                expected += 1;
-            }
-            if width == 8 || (width == 16 && crate::platform::avx2_detected()) {
-                let entry = crate::ffi_output::entry8() as usize;
-                assert!(crate::RAN_ENTRIES.with(|r| r.borrow().contains(&entry)), "startup left out independent output8");
-                expected += 1;
-            }
-            expected
-        };
-        #[cfg(all(blake3_avx512_ffi, target_arch = "x86_64"))]
-        let expected = if matches!(Platform::detect_unchecked(), Platform::AVX512 { .. }) {
-            for (name, entry) in crate::ffi_partial::entries_avx512() {
-                assert!(crate::RAN_ENTRIES.with(|r| r.borrow().contains(&(entry as usize))), "startup left out {name}");
-            }
-            for (name, entry) in crate::ffi_packed::entries_avx512() {
-                assert!(crate::RAN_ENTRIES.with(|r| r.borrow().contains(&(entry as usize))), "startup left out {name}");
-            }
-            for (name, entry) in crate::ffi_counter::entries_avx512() {
-                assert!(crate::RAN_ENTRIES.with(|r| r.borrow().contains(&(entry as usize))), "startup left out {name}");
-            }
-            assert_ne!(crate::ROUNDED_WIDTH.with(|w| w.get()) & 8, 0, "startup left out hash_many_avx512 8-lane loop");
-            expected + 2
-        } else {
-            expected
-        };
-        #[cfg(blake3_avx2_ffi)]
-        if matches!(Platform::detect_unchecked(), Platform::AVX2 { .. }) || {
-            #[cfg(all(blake3_avx512_ffi, target_arch = "x86_64"))]
-            {
-                matches!(Platform::detect_unchecked(), Platform::AVX512 { .. })
-            }
-            #[cfg(not(all(blake3_avx512_ffi, target_arch = "x86_64")))]
-            {
-                false
-            }
-        } {
-            for (name, entry) in crate::ffi_packed::entries_avx2() {
-                assert!(crate::RAN_ENTRIES.with(|r| r.borrow().contains(&(entry as usize))), "startup left out {name}");
-            }
-            for (name, entry) in crate::ffi_counter::entries_avx2() {
-                assert!(crate::RAN_ENTRIES.with(|r| r.borrow().contains(&(entry as usize))), "startup left out {name}");
+        assert_eq!(CASES.len(), 6, "startup self-test must stay at the minimal 6-case table (#375)");
+        assert_eq!(checked, 6, "startup self-test must run only the 6 minimal cases, not per-kernel passes (#375)");
+        assert!(
+            CASES.iter().any(|(c, _)| matches!(c, Many { count, .. } if *count >= 17)),
+            "startup self-test must include a >=17-message batch to cross 16-lane AVX-512/SME2 thresholds"
+        );
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(crate::RAN.with(|r| r.get()) & crate::Ran::TurnTaken as u32, 0, "unexpected SME2 turn contention in isolated self-test");
+            let ran = crate::RAN_ENTRIES.with(|r| r.borrow().clone());
+            // Exclude scalar integer entries (`c1`, `c1u`, `x1`) so only a real NEON
+            // vector kernel satisfies the vector-unit check (#375).
+            let neon_vec_entries: std::vec::Vec<usize> =
+                crate::neon_hybrid::entries().into_iter().filter(|(n, _)| !matches!(n.as_str(), "c1" | "c1u" | "x1")).map(|(_, p)| p as usize).collect();
+            assert!(ran.iter().any(|p| neon_vec_entries.contains(p)), "startup self-test must exercise a NEON vector kernel");
+            if crate::platform::sme2_detected() {
+                let sme2_entries: std::vec::Vec<usize> = crate::sme2::entries().into_iter().map(|(_, p)| p as usize).collect();
+                assert!(ran.iter().any(|p| sme2_entries.contains(p)), "startup self-test must exercise SME2 on SME2 hosts");
             }
         }
-        #[cfg(all(feature = "std", blake3_neon))]
-        let expected = {
-            let mut expected = expected;
-            for (name, entry) in crate::ffi_output::entries_neon() {
-                assert!(crate::RAN_ENTRIES.with(|r| r.borrow().contains(&(entry as usize))), "startup left out {name}");
-                expected += 1;
-            }
-            #[cfg(blake3_sme2)]
-            if matches!(Platform::detect_unchecked(), Platform::SME2) {
-                for (name, entry) in crate::ffi_output::entries_sme2() {
-                    assert!(crate::RAN_ENTRIES.with(|r| r.borrow().contains(&(entry as usize))), "startup left out {name}");
-                    expected += 1;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let widths = crate::RAN_KERNEL_WIDTHS.with(|v| v.borrow().clone());
+            match Platform::detect_unchecked() {
+                Platform::AVX512 => {
+                    let legacy = crate::avx512::ffi::blake3_servil_hash_many_avx512 as *const () as usize;
+                    let wide: std::vec::Vec<usize> = crate::avx512_32::entries().into_iter().map(|(_, p)| p as usize).collect();
+                    let packed: std::vec::Vec<usize> = crate::ffi_packed::entries_avx512().into_iter().map(|(_, p)| p as usize).collect();
+                    assert!(
+                        widths.iter().any(|&(entry, count)| (entry == legacy || wide.contains(&entry) || packed.contains(&entry)) && count >= 16),
+                        "startup self-test must reach the 16-lane AVX-512 FFI entry directly, saw {widths:?}"
+                    );
+                }
+                Platform::AVX2 => {
+                    let avx2 = crate::avx2::ffi::blake3_servil_hash_many_avx2 as *const () as usize;
+                    assert!(
+                        widths.iter().any(|&(entry, count)| entry == avx2 && count >= 8),
+                        "startup self-test must reach the 8-lane AVX2 FFI entry directly, saw {widths:?}"
+                    );
+                }
+                Platform::SSE41 => {
+                    let sse41 = crate::sse41::ffi::blake3_servil_hash_many_sse41 as *const () as usize;
+                    assert!(
+                        widths.iter().any(|&(entry, count)| entry == sse41 && count >= 4),
+                        "startup self-test must reach the 4-lane SSE4.1 FFI entry directly, saw {widths:?}"
+                    );
                 }
             }
-            expected
-        };
-        let expected = expected + 4;
-        assert_eq!(checked, expected);
+        }
     }
 
-    /// Contending threads calling `initialize()` while the winner is inside
-    /// `run()` park in `std::sync::Once` until the real winner finishes, then
-    /// all wake and observe `PASSED`. Run in a fresh subprocess so `INIT` is
-    /// uninitialized.
+    /// Contending threads calling `initialize()` while the winner has finished
+    /// kernel checks and is held just before `platform.record()` park in
+    /// `std::sync::Once` until publication completes, then all wake and observe
+    /// `is_initialized() == true`. Also proves `platform.record()` cannot move
+    /// ahead of kernel verification and that nonzero high family/width bits in
+    /// `DETECTED` never masquerade as initialized when the low byte is zero.
     #[test]
     fn test_a_waiting_thread_takes_the_verdict() {
-        use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        use core::sync::atomic::Ordering::{Acquire, Release};
+        assert!(!crate::platform::is_initialized_word(0x0000));
+        assert!(!crate::platform::is_initialized_word(0xff00));
+        assert!(crate::platform::is_initialized_word(0x0001));
+        assert!(crate::platform::is_initialized_word(0xff01));
         const CHILD: &str = "BLAKE3_SERVIL_TEST_WAITERS";
         if std::env::var_os(CHILD).is_some() {
+            // Seed a nonzero high-byte bit (matching e.g. an Arm family-cache
+            // write occurring before `platform.record()`) so the real
+            // `is_initialized()` fast path is tested against nonzero high bits
+            // with low byte zero, and verified to preserve high bits on record.
+            crate::platform::seed_high_bits_for_test(0x0200);
+            assert!(!crate::platform::is_initialized(), "high bits alone must not mark platform initialized");
             HOLD_RUN.store(true, Release);
             let winner = std::thread::spawn(crate::initialize);
             while !IN_RUN.load(Acquire) {
                 std::thread::yield_now();
             }
+            // Winner is held inside `run_checks()` before it returns to
+            // `ensure_slow()`: publication must NOT have happened yet, even
+            // with nonzero high bits in `DETECTED`.
+            assert!(!crate::platform::is_initialized(), "platform must not be published before startup checks finish");
             let started = std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
             let done = std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
             let waiters: std::vec::Vec<_> = (0..3)
@@ -850,7 +782,8 @@ mod test {
                 waiter.join().expect("waiter woke after verdict");
             }
             assert_eq!(done.load(Acquire), 3);
-            assert_eq!(STATE.load(Relaxed), PASSED);
+            assert!(crate::platform::is_initialized());
+            assert_ne!(crate::platform::high_bits_for_test() & 0x0200, 0, "platform.record() must preserve high-byte cache bits");
             std::process::exit(0);
         }
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -873,40 +806,6 @@ mod test {
         assert!(status.success(), "waiter subprocess failed: {status:?}");
     }
 
-    /// The self-test runs every assembly entry point this machine has but
-    /// the l kernels: the hybrids' (with SHA-3 or without), and SME2's with SME2. It runs again when another test held the SME2 turn.
-    #[test]
-    #[cfg(blake3_neon)]
-    fn test_self_test_runs_every_kernel() {
-        use crate::{RAN, RAN_ENTRIES, Ran};
-        let mut want: std::vec::Vec<(std::string::String, *const ())> = std::vec::Vec::new();
-        assert!(!crate::neon_hybrid::entries().is_empty(), "the hybrids' entries");
-        want.extend(crate::neon_hybrid::entries());
-        want.extend(crate::ffi_packed::entries_neon().into_iter().map(|(n, e)| (n.into(), e)));
-        want.extend(crate::ffi_counter::entries_neon().into_iter().map(|(n, e)| (n.into(), e)));
-        #[cfg(feature = "std")]
-        want.extend(crate::ffi_output::entries_neon().into_iter().map(|(n, e)| (n.into(), e)));
-        #[cfg(blake3_sme2)]
-        if crate::platform::sme2_detected() {
-            assert!(!crate::sme2::entries().is_empty(), "SME2's entries");
-            want.extend(crate::sme2::entries().into_iter().map(|(n, e)| (n.into(), e)));
-            want.extend(crate::ffi_packed::entries_sme2().into_iter().map(|(n, e)| (n.into(), e)));
-            want.extend(crate::ffi_counter::entries_sme2().into_iter().map(|(n, e)| (n.into(), e)));
-            #[cfg(feature = "std")]
-            want.extend(crate::ffi_output::entries_sme2().into_iter().map(|(n, e)| (n.into(), e)));
-        }
-        let ran = loop {
-            RAN.with(|r| r.set(0));
-            RAN_ENTRIES.with(|r| r.borrow_mut().clear());
-            run();
-            if RAN.with(|r| r.get()) & Ran::TurnTaken as u32 == 0 {
-                break RAN_ENTRIES.with(|r| r.borrow().clone());
-            }
-        };
-        let missing: std::vec::Vec<&str> = want.iter().filter(|(_, e)| !ran.contains(&(*e as usize))).map(|(n, _)| n.as_str()).collect();
-        assert!(missing.is_empty(), "the self-test leaves out {missing:?}");
-    }
-
     /// `outputs` as `chain` takes it: the bytes written into its buffer.
     fn into(mut outputs: impl FnMut(Case, &[u8], &[u8; 32]) -> std::vec::Vec<u8>) -> impl FnMut(Case, &[u8], &[u8; 32], &mut [u8]) -> usize {
         move |case, input, previous, out| {
@@ -924,96 +823,47 @@ mod test {
         match case {
             Hash { offset, len } => official::hash(Mode::Plain, &input[offset..][..len]).to_vec(),
             Many { len, count, .. } => (0..count).flat_map(|i| official::hash(Mode::Plain, &input[i * len..][..len])).collect(),
-            ChunkValues { chunks } => {
-                let key = crate::platform::words_from_le_bytes_32(previous);
-                let table: std::vec::Vec<&[u8; crate::CHUNK_LEN]> =
-                    input[..chunks * crate::CHUNK_LEN].chunks_exact(crate::CHUNK_LEN).map(|c| c.try_into().unwrap()).collect();
-                let mut out = std::vec![0u8; chunks * crate::OUT_LEN];
-                official::hash_many(&table, &key, 1, true, crate::KEYED_HASH, crate::CHUNK_START, crate::CHUNK_END, &mut out);
-                out
-            }
             Keyed { len } => official::hash(Mode::Keyed(previous), &input[..len]).to_vec(),
             Derive { len } => official::hash(Mode::DeriveKey(CONTEXT), &input[..len]).to_vec(),
-            Incremental { len, .. } => official::hash(Mode::Plain, &input[..len]).to_vec(),
             Xof { len, skip, out } => official::xof(Mode::Plain, &input[..len], skip as u64, out),
         }
     }
 
-    #[cfg(all(blake3_avx512_ffi, target_os = "linux"))]
-    /// The chain's outputs from this crate's own kernels (the production
-    /// self-test's), for the tests that need a correct chain to start from:
-    /// every process checks those kernels against EXPECTED at startup.
-    fn ours(case: Case, input: &[u8], previous: &[u8; 32], out: &mut [u8]) -> usize {
-        outputs(Platform::detect_unchecked(), case, input, previous, out)
-    }
-
-    #[cfg(all(blake3_avx512_ffi, target_os = "linux"))]
-    fn wide_reference(inputs: &[&[u8; 192]], key: &crate::CVWords, counter: u64, increment: crate::IncrementCounter, out: &mut [u8]) {
-        for (i, &input) in inputs.iter().enumerate() {
-            // hash_many's increment is not wrapping; exercise the
-            // explicitly wrapping raw ABI with individual calls.
-            let c = counter.wrapping_add(if increment.yes() { i as u64 } else { 0 });
-            // SSE4.1's kernel, which every AVX-512 CPU has (and the
-            // production self-test checks).
-            crate::platform::Platform::SSE41.hash_many(
-                &[input],
-                key,
-                c,
-                crate::IncrementCounter::No,
-                crate::KEYED_HASH,
-                crate::CHUNK_START,
-                crate::CHUNK_END,
-                &mut out[i * crate::OUT_LEN..][..crate::OUT_LEN],
-            );
-        }
-    }
-
-    /// The wide entries' constants come from the chain's seed and SSE4.1's
-    /// kernel, not the new assembly. A changed table is printed for review,
-    /// never accepted automatically.
+    /// On an SME2 host, if the SME2 kernel declines during startup (e.g., due
+    /// to an unexpected SVL or TPIDR2 state), public `initialize()` (`Once`)
+    /// must downgrade the verified platform to `Platform::NEON` and keep it
+    /// downgraded on subsequent `initialize()` calls. Runs in its own nextest
+    /// process on both native Arm and QEMU.
+    #[cfg(target_arch = "aarch64")]
     #[test]
-    #[cfg(all(blake3_avx512_ffi, target_os = "linux"))]
-    fn wide_self_test_matches_reference() {
-        let previous = chain(ours, |i, folded| assert_eq!(folded, EXPECTED[i], "shared chain changed"));
-        let mut folds = std::vec::Vec::new();
-        crate::avx512_32::self_test_chain(&previous, wide_reference, |_, folded| folds.push(folded));
-        let table: std::string::String = folds.iter().map(|f| std::format!("    0x{f:016x},\n")).collect();
-        assert!(folds == crate::avx512_32::SELF_TEST_EXPECTED, "wide EXPECTED differs from SSE4.1's; its table:\n{table}");
+    fn test_declined_sme2_startup_publishes_neon_not_sme2() {
+        use core::sync::atomic::Ordering::Relaxed;
+        if !crate::platform::sme2_detected() {
+            return;
+        }
+        crate::sme2::PLANTED_SME2_DECLINE.store(true, Relaxed);
+        crate::initialize();
+        assert_eq!(Platform::detect(), Platform::NEON, "declined SME2 startup must publish verified NEON");
+        assert!(!crate::__private::has_sme2(), "has_sme2() must be false after declined SME2 startup");
+        // Clearing the decline flag and calling `initialize()` again must NOT
+        // promote the already-published NEON selection back to SME2.
+        crate::sme2::PLANTED_SME2_DECLINE.store(false, Relaxed);
+        crate::initialize();
+        assert_eq!(Platform::detect(), Platform::NEON, "Once must not promote NEON back to SME2");
+        assert!(!crate::__private::has_sme2(), "has_sme2() must stay false after Once");
     }
 
-    /// Each new case detects corruption in its last output byte, not
-    /// merely the first CV used as the next seed, and stops before any
-    /// later case. Use the production checker with SSE4.1's callback.
+    /// On an SME2 host without a declined kernel, public `initialize()` (`Once`)
+    /// verifies and publishes `Platform::SME2`. Separate nextest test process.
+    #[cfg(target_arch = "aarch64")]
     #[test]
-    #[cfg(all(blake3_avx512_ffi, target_os = "linux"))]
-    fn wide_self_test_rejects_corruption() {
-        let previous = chain(ours, |i, folded| assert_eq!(folded, EXPECTED[i]));
-        for bad in 0..crate::avx512_32::SELF_TEST_EXPECTED.len() {
-            let mut calls = 0;
-            let mut failed_entry = None;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::avx512_32::self_test_chain(
-                    &previous,
-                    |inputs, key, counter, increment, out| {
-                        wide_reference(inputs, key, counter, increment, out);
-                        let index = calls;
-                        calls += 1;
-                        if index == bad {
-                            *out.last_mut().expect("a nonempty self-test output") ^= 1;
-                        }
-                    },
-                    |index, folded| {
-                        if let Err(entry) = crate::avx512_32::check_self_test_entry(index, folded) {
-                            failed_entry = Some(entry);
-                            panic!("wide self-test mismatch");
-                        }
-                    },
-                );
-            }));
-            assert!(result.is_err(), "corruption went unnoticed for case {bad}");
-            assert!(failed_entry.is_some(), "missing failing entry name for case {bad}");
-            assert_eq!(calls, bad + 1, "a case ran after the failed one");
+    fn test_accepted_sme2_startup_publishes_sme2() {
+        if !crate::platform::sme2_detected() {
+            return;
         }
+        crate::initialize();
+        assert_eq!(Platform::detect(), Platform::SME2, "accepted SME2 startup must publish SME2");
+        assert!(crate::__private::has_sme2(), "has_sme2() must be true after accepted SME2 startup");
     }
 
     /// EXPECTED is official BLAKE3's answer for every case. On a
@@ -1028,19 +878,17 @@ mod test {
     }
 }
 
-/// The self-test's stop, in every test build (std or not: the tests use
-/// std in every build); a child process.
+/// The self-test's stop, verified in a child process.
 #[cfg(all(test, unix))]
 mod stops {
     use super::*;
 
     /// A wrong digest in any one case stops the process, naming that case:
-    /// each of the startup chain's cases, one child process each (all at
+    /// each of the startup chain's six cases, one child process each (all at
     /// once), with that case's last output byte flipped (BLAKE3 #238's
     /// extra mutations: no test made a case's comparison fail, so the check
     /// `folded != EXPECTED[index]` could be `false` and the self-test pass
-    /// any digest). The wide kernels' own check has
-    /// wide_self_test_rejects_corruption.
+    /// any digest).
     #[test]
     fn test_a_wrong_digest_in_any_case_stops_the_process() {
         use core::sync::atomic::Ordering::Relaxed;
@@ -1066,19 +914,15 @@ mod stops {
         for (case, child) in children {
             let out = child.wait_with_output().unwrap();
             let stderr = std::string::String::from_utf8_lossy(&out.stderr);
-            let signal = if cfg!(feature = "std") { 6 } else { 4 };
-            assert_eq!(out.status.signal(), Some(signal), "case {case}: the child stops: {:?}\n{stderr}", out.status);
-            if cfg!(feature = "std") {
-                assert!(stderr.contains(&std::format!("self-test failed: case {case}, ")), "case {case}: it names the case: {stderr}");
-            }
+            assert_eq!(out.status.signal(), Some(6), "case {case}: the child stops: {:?}\n{stderr}", out.status);
+            assert!(stderr.contains(&std::format!("self-test failed: case {case}, ")), "case {case}: it names the case: {stderr}");
         }
     }
 
     /// A self-test that fails stops the process: no caller can catch it
-    /// and go on hashing wrong digests (with std an abort, SIGABRT; without
-    /// it the CPU's trap, SIGILL). Run in a child process of
-    /// this test binary, which plants a kernel's panic and calls the
-    /// self-test inside catch_unwind, as a careless caller might: the
+    /// and go on hashing wrong digests (aborts with SIGABRT). Run in a child
+    /// process of this test binary, which plants a kernel's panic and calls
+    /// the self-test inside catch_unwind, as a careless caller might: the
     /// child must die of SIGABRT, saying why. With the guard broken it
     /// would catch the panic and exit 0 (the mutation check had the guard
     /// OPEN: no test made the self-test fail).
@@ -1087,7 +931,7 @@ mod stops {
         use core::sync::atomic::Ordering::Relaxed;
         const CHILD: &str = "BLAKE3_SERVIL_TEST_PLANTED_FAILURE";
         if std::env::var_os(CHILD).is_some() {
-            STATE.store(0, Relaxed);
+            crate::platform::seed_high_bits_for_test(0);
             PLANTED_FAILURE.store(true, Relaxed);
             let _ = std::panic::catch_unwind(ensure_slow);
             std::process::exit(0);
@@ -1099,18 +943,13 @@ mod stops {
             .expect("the test binary runs again");
         use std::os::unix::process::ExitStatusExt as _;
         let stderr = std::string::String::from_utf8_lossy(&out.stderr);
-        if cfg!(feature = "std") {
-            assert_eq!(out.status.signal(), Some(6), "the child aborts (SIGABRT): {:?}\n{stderr}", out.status);
-            assert!(stderr.contains("startup self-test failed"), "it says why: {stderr}");
-        } else {
-            assert_eq!(out.status.signal(), Some(4), "the child traps (SIGILL): {:?}\n{stderr}", out.status);
-        }
+        assert_eq!(out.status.signal(), Some(6), "the child aborts (SIGABRT): {:?}\n{stderr}", out.status);
+        assert!(stderr.contains("startup self-test failed"), "it says why: {stderr}");
     }
 
     /// A failed self-test must still abort promptly even when stderr is a
     /// full, undrained blocking pipe (where `eprintln!` or a blocking write
     /// would deadlock instead of terminating).
-    #[cfg(feature = "std")]
     #[test]
     fn test_stop_does_not_block_on_full_stderr_pipe() {
         use std::os::unix::io::FromRawFd as _;
@@ -1164,7 +1003,6 @@ mod stops {
     /// A failed self-test must bypass Rust's stderr mutex even when a *different*
     /// thread holds `std::io::stderr().lock()` on a writable stderr pipe, printing
     /// its diagnostic and aborting promptly instead of deadlocking.
-    #[cfg(feature = "std")]
     #[test]
     fn test_stop_bypasses_stderr_lock_held_by_another_thread() {
         use std::os::unix::process::ExitStatusExt as _;
@@ -1211,89 +1049,9 @@ mod stops {
         assert!(stderr.contains("startup self-test failed"), "diagnostic missing on stderr: {stderr}");
     }
 
-    /// Mismatches in every wide AVX-512 case (`0`, `1`, `2`) and every
-    /// independent-output self-test pass (16-lane before 8-lane overwrite, and
-    /// the final pass) go directly to the non-unwinding fatal stop, even inside
-    /// `catch_unwind` and without `std`.
-    #[cfg(all(blake3_avx512_ffi, target_os = "linux"))]
-    #[test]
-    fn test_wide_and_output_self_test_mismatch_stops_the_process() {
-        use std::os::unix::process::ExitStatusExt as _;
-        const CHILD: &str = "BLAKE3_SERVIL_TEST_WIDE_FAIL";
-        if let Some(which) = std::env::var_os(CHILD) {
-            let which = which.to_str().unwrap();
-            let _ = std::panic::catch_unwind(|| match which {
-                "wide-0" | "wide-1" | "wide-2" => {
-                    let bad: usize = which.strip_prefix("wide-").unwrap().parse().unwrap();
-                    let platform = Platform::detect_unchecked();
-                    let previous = chain(|case, input, previous, out| outputs(platform, case, input, previous, out), |_, _| {});
-                    crate::avx512_32::PLANTED_WRONG_WIDE.store(bad, core::sync::atomic::Ordering::Relaxed);
-                    crate::avx512_32::self_test_chain(
-                        &previous,
-                        |inputs, key, counter, increment, out| {
-                            for (i, &input) in inputs.iter().enumerate() {
-                                let c = counter.wrapping_add(if increment.yes() { i as u64 } else { 0 });
-                                Platform::SSE41.hash_many(
-                                    &[input],
-                                    key,
-                                    c,
-                                    crate::IncrementCounter::No,
-                                    crate::KEYED_HASH,
-                                    crate::CHUNK_START,
-                                    crate::CHUNK_END,
-                                    &mut out[i * crate::OUT_LEN..][..crate::OUT_LEN],
-                                );
-                            }
-                        },
-                        crate::avx512_32::check_self_test,
-                    );
-                }
-                #[cfg(feature = "std")]
-                "output-16" => {
-                    crate::ffi_output::PLANTED_WRONG_OUTPUT.store(1, core::sync::atomic::Ordering::Relaxed);
-                    crate::ffi_output::self_test(Platform::detect_unchecked());
-                }
-                #[cfg(feature = "std")]
-                "output-final" => {
-                    crate::ffi_output::PLANTED_WRONG_OUTPUT.store(2, core::sync::atomic::Ordering::Relaxed);
-                    crate::ffi_output::self_test(Platform::detect_unchecked());
-                }
-                _ => unreachable!(),
-            });
-            std::process::exit(0);
-        }
-        #[cfg_attr(not(feature = "std"), allow(unused_mut))]
-        let mut cases: std::vec::Vec<(&str, &str)> = std::vec![("wide-0", "AVX-512 k32"), ("wide-1", "AVX-512 p32"), ("wide-2", "AVX-512 p16")];
-        #[cfg(feature = "std")]
-        {
-            let platform = Platform::detect_unchecked();
-            let width = crate::ffi_output::lanes(platform);
-            if width == 16 && crate::platform::avx2_detected() {
-                cases.push(("output-16", "independent counter-zero compressions"));
-            }
-            if width != 0 {
-                cases.push(("output-final", "independent counter-zero compressions"));
-            }
-        }
-        let signal = if cfg!(feature = "std") { 6 } else { 4 };
-        for (which, needle) in cases {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "self_test::stops::test_wide_and_output_self_test_mismatch_stops_the_process", "--nocapture", "--test-threads", "1"])
-                .env(CHILD, which)
-                .output()
-                .expect("spawn child");
-            let stderr = std::string::String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.signal(), Some(signal), "{which}: child must stop: {:?}\n{stderr}", out.status);
-            if cfg!(feature = "std") {
-                assert!(stderr.contains(needle), "{which}: stderr missing {needle:?}: {stderr}");
-            }
-        }
-    }
-
     /// On a broken stderr pipe (no reader) with default `SIGPIPE` disposition
     /// (as in C hosts and `b3sum`), `stop()` must skip writing and terminate
     /// with `SIGABRT` (6) rather than `SIGPIPE` (13).
-    #[cfg(feature = "std")]
     #[test]
     fn test_stop_aborts_on_broken_stderr_pipe_with_default_sigpipe() {
         use std::os::unix::io::FromRawFd as _;
@@ -1323,12 +1081,44 @@ mod stops {
         assert_eq!(out.status.signal(), Some(6), "broken stderr pipe must terminate by SIGABRT (6), not SIGPIPE (13): {:?}", out.status);
     }
 
+    /// `fail_stop_bytes` must disarm its `alarm(1)` watchdog (`alarm(0)`)
+    /// before invoking `abort()` on both writable and non-writable (closed)
+    /// stderr, so a process SIGABRT handler observes zero remaining real-time
+    /// alarm even when a host alarm was previously armed.
+    #[test]
+    fn test_stop_disarms_watchdog_alarm_before_abort() {
+        const CHILD: &str = "BLAKE3_SERVIL_TEST_ALARM_DISARM";
+        if let Ok(mode) = std::env::var(CHILD) {
+            extern "C" fn on_sigabrt(_sig: libc::c_int) {
+                let rem = unsafe { libc::alarm(0) };
+                let code = 100 + (rem.min(100) as libc::c_int);
+                unsafe { libc::_exit(code) };
+            }
+            unsafe {
+                if mode == "closed" {
+                    libc::close(libc::STDERR_FILENO);
+                }
+                libc::signal(libc::SIGABRT, on_sigabrt as *const () as usize);
+                libc::alarm(45);
+            }
+            fail_stop_bytes(b"blake3-servil: alarm disarm check\n");
+        }
+        for mode in ["writable", "closed"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "self_test::stops::test_stop_disarms_watchdog_alarm_before_abort", "--nocapture", "--test-threads", "1"])
+                .env(CHILD, mode)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .output()
+                .expect("spawn child");
+            assert_eq!(out.status.code(), Some(100), "{mode}: SIGABRT handler must observe 0s remaining alarm (exit 100): {:?}", out.status);
+        }
+    }
+
     /// Startup self-test must fit cleanly inside a 128 KiB thread stack in
-    /// optimized builds (`[profile.test]` and `--release`) on every platform,
-    /// including AArch64 SME2 `chunks_keyed` and 32 KiB `walk_on_stack` (#509).
+    /// optimized builds (`[profile.test]` and `--release`) on every platform (#509).
     /// Unoptimized (`opt-level = 0`) builds reserve larger temporary frames for
     /// `Hasher` (`finalize_xof`) and are outside the 128 KiB stack budget.
-    #[cfg(feature = "std")]
     #[test]
     fn test_self_test_fits_in_128kib_thread_stack() {
         let checked = std::thread::Builder::new()
@@ -1343,5 +1133,156 @@ mod stops {
             .join()
             .expect("startup self-test must not overflow a 128 KiB thread stack");
         assert!(checked >= CASES.len(), "self-test ran fewer than CASES.len() checks");
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_stops {
+    use super::*;
+
+    #[test]
+    fn test_windows_fail_stop_writes_stderr_and_terminates_nonzero() {
+        const CHILD: &str = "BLAKE3_WIN_STOP_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            PLANTED_WRONG_CASE.store(0, core::sync::atomic::Ordering::Relaxed);
+            run();
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "self_test::windows_stops::test_windows_fail_stop_writes_stderr_and_terminates_nonzero", "--nocapture", "--test-threads", "1"])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("spawn child");
+        assert_eq!(out.status.code(), Some(0xC000_0409u32 as i32), "expected Windows fail-fast exit code: {:?}", out.status);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("blake3-servil startup self-test failed"), "missing diagnostic on stderr: {stderr:?}");
+    }
+
+    #[test]
+    fn test_windows_fail_stop_with_null_and_invalid_stderr_terminates_cleanly() {
+        use core::ffi::c_void;
+        const CHILD: &str = "BLAKE3_WIN_STOP_DETACHED_CHILD";
+        const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+        const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+        if let Ok(mode) = std::env::var(CHILD) {
+            if mode == "invalid" {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
+                }
+                // Sound: test child clears its own standard error handle before fail-stop.
+                unsafe {
+                    let _ = SetStdHandle(STD_ERROR_HANDLE, INVALID_HANDLE_VALUE);
+                }
+            }
+            PLANTED_WRONG_CASE.store(0, core::sync::atomic::Ordering::Relaxed);
+            run();
+            std::process::exit(0);
+        }
+        for mode in ["null", "invalid"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "self_test::windows_stops::test_windows_fail_stop_with_null_and_invalid_stderr_terminates_cleanly",
+                    "--nocapture",
+                    "--test-threads",
+                    "1",
+                ])
+                .env(CHILD, mode)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .expect("spawn child");
+            assert_eq!(out.status.code(), Some(0xC000_0409u32 as i32), "{mode}: expected Windows fail-fast exit code: {:?}", out.status);
+        }
+    }
+
+    #[test]
+    fn test_windows_fail_stop_with_full_stderr_pipe_terminates_bounded() {
+        use core::ffi::c_void;
+        const CHILD: &str = "BLAKE3_WIN_STOP_FULL_PIPE_CHILD";
+        const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+        if std::env::var_os(CHILD).is_some() {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CreatePipe(h_read: *mut *mut c_void, h_write: *mut *mut c_void, lp_sec: *mut c_void, n_size: u32) -> i32;
+                fn WriteFile(h_file: *mut c_void, lp_buffer: *const c_void, n_bytes: u32, lp_written: *mut u32, lp_overlapped: *mut c_void) -> i32;
+                fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
+            }
+            let mut h_read: *mut c_void = core::ptr::null_mut();
+            let mut h_write: *mut c_void = core::ptr::null_mut();
+            // Sound: valid out-pointers for creating an anonymous test pipe of 4096 bytes.
+            assert_ne!(unsafe { CreatePipe(&raw mut h_read, &raw mut h_write, core::ptr::null_mut(), 4096) }, 0, "CreatePipe");
+            let filler = [b'X'; 4096];
+            let mut written: u32 = 0;
+            // Sound: fills the 4096-byte anonymous pipe so any subsequent `WriteFile` blocks.
+            assert_ne!(unsafe { WriteFile(h_write, filler.as_ptr().cast(), 4096, &raw mut written, core::ptr::null_mut()) }, 0, "fill pipe");
+            // Sound: redirects this test child's stderr to the full, undrained pipe write handle.
+            assert_ne!(unsafe { SetStdHandle(STD_ERROR_HANDLE, h_write) }, 0, "SetStdHandle");
+            PLANTED_WRONG_CASE.store(0, core::sync::atomic::Ordering::Relaxed);
+            run();
+            std::process::exit(0);
+        }
+        let start = std::time::Instant::now();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "self_test::windows_stops::test_windows_fail_stop_with_full_stderr_pipe_terminates_bounded",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .expect("spawn child");
+        assert_eq!(out.status.code(), Some(0xC000_0409u32 as i32), "expected Windows fail-fast exit code: {:?}", out.status);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "fail-stop hung on full stderr pipe: {:?}", start.elapsed());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_fork_init {
+    use super::*;
+
+    #[test]
+    fn test_initialize_does_not_deadlock_in_child_forked_during_init() {
+        // Under `cargo nextest` (required by `aaa_require_nextest`), each test runs
+        // in a fresh process where `INIT_STATE == 0`; using `libc::fork()` directly
+        // avoids `Command::new(current_exe())` so this also runs under QEMU user-mode.
+        assert!(!crate::platform::is_initialized(), "requires a fresh uninitialized test process");
+        HOLD_RUN.store(true, core::sync::atomic::Ordering::Release);
+        let t = std::thread::spawn(|| {
+            crate::initialize();
+        });
+        while !IN_RUN.load(core::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Sound: fork while thread `t` holds `INIT_STATE == running_tag(parent_pid)`.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // Sound: bound child to 5 seconds (allows QEMU/SDE startup) so an unfixed deadlock fails fast.
+            unsafe {
+                libc::alarm(5);
+            }
+            HOLD_RUN.store(false, core::sync::atomic::Ordering::Release);
+            crate::initialize();
+            let h = crate::convenience::hash(b"fork-ok");
+            // Sound: `_exit` terminates the forked test child without running parent destructors.
+            unsafe {
+                libc::_exit(if *h.as_bytes() == crate::test::official::hash(crate::Mode::Plain, b"fork-ok") { 0 } else { 2 });
+            }
+        }
+        HOLD_RUN.store(false, core::sync::atomic::Ordering::Release);
+        t.join().unwrap();
+        let mut status: libc::c_int = 0;
+        // Sound: waits for the child PID just returned by `fork()`.
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "forked child failed or deadlocked: status={status:#x}");
     }
 }

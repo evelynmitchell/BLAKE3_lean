@@ -20,13 +20,13 @@
 //! | 7      | k7            | p7             |
 //! | 8      | k8            | p8             |
 //! | 9      | k9            | p9             |
-//! | 10     | k10           | p7 + p3        |
-//! | 11     | k8 + k3       | p9 + p2        |
-//! | 12     | k9 + k3       | p9 + p3        |
-//! | 13     | k10 + k3      | p9 + p4        |
-//! | 14     | k10 + k4      | p9 + p5        |
-//! | 15     | k10 + k5      | p8 + p7        |
-//! | 16     | k10 + k6      | p8 + p8        |
+//! | 10     | k10           | pn10            |
+//! | 11     | k8 + k3       | p9 + p2         |
+//! | 12     | k9 + k3       | pn10 + p2       |
+//! | 13     | k10 + k3      | pn10 + p3       |
+//! | 14     | k10 + k4      | pn10 + p4       |
+//! | 15     | k10 + k5      | pn10 + p5       |
+//! | 16     | k10 + k6      | pn10 + p3 + p3  |
 //!
 //! Longer input lists are hashed sixteen at a time. k10 is the fastest
 //! kernel per chunk (two scalar chunks beside eight NEON ones: 0.21 ns/B
@@ -72,6 +72,9 @@ mod asm {
         /// and the address of the last block as a seventh argument: blocks
         /// 0..blocks-1 come from `input`, the last from `last`.
         pub fn blake3_servil_hybrid_c1(input: *const u8, blocks: u64, key: *const u32, counter: u64, packed_flags: u64, out: *mut u8, last: *const u8);
+        /// Unrolled seven-round scalar sibling of `c1` for hot call-after-call
+        /// `TreeHasher` paths.
+        pub fn blake3_servil_hybrid_c1u(input: *const u8, blocks: u64, key: *const u32, counter: u64, packed_flags: u64, out: *mut u8, last: *const u8);
         pub fn blake3_servil_hybrid_k1(inputs: *const *const u8, blocks: u64, key: *const u32, counter: u64, packed_flags: u64, out: *mut u8);
         pub fn blake3_servil_hybrid_k2(inputs: *const *const u8, blocks: u64, key: *const u32, counter: u64, packed_flags: u64, out: *mut u8);
         pub fn blake3_servil_hybrid_k3(inputs: *const *const u8, blocks: u64, key: *const u32, counter: u64, packed_flags: u64, out: *mut u8);
@@ -82,11 +85,10 @@ mod asm {
         pub fn blake3_servil_hybrid_k8(inputs: *const *const u8, blocks: u64, key: *const u32, counter: u64, packed_flags: u64, out: *mut u8);
         pub fn blake3_servil_hybrid_k9(inputs: *const *const u8, blocks: u64, key: *const u32, counter: u64, packed_flags: u64, out: *mut u8);
         pub fn blake3_servil_hybrid_k10(inputs: *const *const u8, blocks: u64, key: *const u32, counter: u64, packed_flags: u64, out: *mut u8);
-        /// q<n>: n whole chunks and a partial chunk, `n + 1` inputs. The
-        /// partial chunk is the last input, read as `blocks` whole blocks
+        /// q<n> (n = 2..=9): n whole chunks and a partial chunk, `n + 1` inputs.
+        /// The partial chunk is the last input, read as `blocks` whole blocks
         /// (zero-padded), its final block recording `last_len` bytes;
         /// `partial` is `blocks | last_len << 8`.
-        pub fn blake3_servil_hybrid_q1(inputs: *const *const u8, blocks: u64, key: *const u32, counter: u64, packed_flags: u64, out: *mut u8, partial: u64);
         pub fn blake3_servil_hybrid_q2(inputs: *const *const u8, blocks: u64, key: *const u32, counter: u64, packed_flags: u64, out: *mut u8, partial: u64);
         pub fn blake3_servil_hybrid_q3(inputs: *const *const u8, blocks: u64, key: *const u32, counter: u64, packed_flags: u64, out: *mut u8, partial: u64);
         pub fn blake3_servil_hybrid_q4(inputs: *const *const u8, blocks: u64, key: *const u32, counter: u64, packed_flags: u64, out: *mut u8, partial: u64);
@@ -105,10 +107,7 @@ mod asm {
     }
     // l<n>: p<n> with each lane's last block read from `lasts[i]` and
     // recording `lens[i]` bytes (0..=64), in place of its input's last
-    // block and the packed length (#247). The only production caller of
-    // `hash_last_lanes` is the std-only `each` module; its direct lane
-    // test also requires `std`.
-    #[cfg(feature = "std")]
+    // block and the packed length (#247).
     unsafe extern "C" {
         pub fn blake3_servil_hybrid_l2(
             inputs: *const *const u8,
@@ -276,8 +275,8 @@ const CHUNK_KERNELS: [Option<Kernel>; 11] = [
 /// an E-core and the VM, except 4 and 8 chunks, where Zooko chose P-core
 /// speed (k4, k8, with two scalar lanes). Ten whole chunks keep one k10 call
 /// and the partial chunk after it (every split cost more); one whole chunk
-/// with a partial one uses q1 from five partial blocks (below that P-cores
-/// lost up to 14%).
+/// with a partial one (`n = 1`, > 64 partial bytes) pairs both chunks'
+/// shared prefix blocks on `k2` and finishes the tails on `c1`.
 const CHUNK_PLANS: [&[usize]; 17] =
     [&[], &[1], &[2], &[3], &[4], &[5], &[6], &[7], &[8], &[9], &[10], &[8, 3], &[9, 3], &[10, 3], &[10, 4], &[10, 5], &[10, 6]];
 
@@ -302,9 +301,7 @@ const PARENT_KERNELS: [Option<Kernel>; 11] = [
 
 /// The l kernels (#247), per exact input count, beside the parent plans
 /// they share: a lone item runs c1, which takes its last block apart too.
-#[cfg(feature = "std")]
 type LastKernel = unsafe extern "C" fn(*const *const u8, u64, *const u32, u64, u64, *mut u8, *const u32, *const *const u8);
-#[cfg(feature = "std")]
 const LAST_KERNELS: [Option<LastKernel>; 10] = [
     None,
     None,
@@ -327,7 +324,6 @@ const PARENT_PLANS: [&[usize]; 17] =
     [&[], &[1], &[2], &[3], &[4], &[5], &[3, 3], &[7], &[8], &[9], &[10], &[9, 2], &[10, 2], &[10, 3], &[10, 4], &[10, 5], &[10, 3, 3]];
 
 /// Kernel sizes for the `l` kernels (`l2..l9`, which have no `l6` or `l10`).
-#[cfg(feature = "std")]
 const LAST_PLANS: [&[usize]; 17] =
     [&[], &[1], &[2], &[3], &[4], &[5], &[3, 3], &[7], &[8], &[9], &[7, 3], &[9, 2], &[9, 3], &[9, 4], &[9, 5], &[8, 7], &[8, 8]];
 
@@ -411,6 +407,44 @@ const OTHER_PLANS: [&[usize]; 17] =
 
 static OTHER: Family = Family { chunk_plans: &OTHER_PLANS, chunk_kernels: &OTHER_CHUNK_KERNELS, parent_plans: &PARENT_PLANS, parent_kernels: &PARENT_KERNELS };
 
+/// Compile-time validation of every NEON plan table against its kernel table:
+/// every row `i` in `0..=16` must sum to `i`, every step must be positive and
+/// within bounds, and every step must map to a non-`None` kernel entry (except
+/// `LAST_PLANS` row 1, where step `1` runs the scalar single-lane fallback).
+macro_rules! check_neon_plans {
+    ($plans:expr, $kernels:expr, $allow_scalar_one:expr) => {{
+        let plans: &[&[usize]; 17] = &$plans;
+        let kernels = &$kernels;
+        let mut i = 0;
+        while i < 17 {
+            let plan = plans[i];
+            let mut sum = 0;
+            let mut j = 0;
+            while j < plan.len() {
+                let step = plan[j];
+                assert!(step > 0, "NEON plan step must be positive");
+                assert!(step < kernels.len(), "NEON plan step out of kernel table bounds");
+                if !($allow_scalar_one && i == 1 && step == 1) {
+                    assert!(kernels[step].is_some(), "NEON plan step references None kernel");
+                }
+                sum += step;
+                j += 1;
+            }
+            assert!(sum == i, "NEON plan row steps must sum to row index");
+            i += 1;
+        }
+    }};
+}
+
+const _: () = {
+    check_neon_plans!(CHUNK_PLANS, CHUNK_KERNELS, false);
+    check_neon_plans!(PARENT_PLANS, PARENT_KERNELS, false);
+    check_neon_plans!(LAST_PLANS, LAST_KERNELS, true);
+    check_neon_plans!(PLAIN_PLANS, PLAIN_CHUNK_KERNELS, false);
+    check_neon_plans!(PLAIN_PLANS, PLAIN_PARENT_KERNELS, false);
+    check_neon_plans!(OTHER_PLANS, OTHER_CHUNK_KERNELS, false);
+};
+
 /// This CPU's family: without SHA-3 the scalars and quads; with it,
 /// Apple's cores the plans measured on them, and other cores theirs.
 fn family() -> &'static Family {
@@ -423,7 +457,6 @@ fn family() -> &'static Family {
     }
 }
 
-#[cfg(feature = "std")]
 /// Where each kernel's code ends (labels the generator puts after each).
 mod ends {
     unsafe extern "C" {
@@ -447,7 +480,6 @@ mod ends {
         pub static blake3_servil_hybrid_k10_end: u8;
         pub static blake3_servil_hybrid_kn4_end: u8;
         pub static blake3_servil_hybrid_kn5_end: u8;
-        pub static blake3_servil_hybrid_q1_end: u8;
         pub static blake3_servil_hybrid_q2_end: u8;
         pub static blake3_servil_hybrid_q3_end: u8;
         pub static blake3_servil_hybrid_q4_end: u8;
@@ -459,9 +491,8 @@ mod ends {
     }
 }
 
-#[cfg(feature = "std")]
 /// The code of the chunk kernel for `n` whole chunks (1 to 10), and of
-/// the q kernel for `n` whole chunks and a partial one (1 to 9): start
+/// the q kernel for `n` whole chunks and a partial one (2 to 9): start
 /// and end addresses.
 fn chunk_code(n: usize, partial: bool) -> (usize, usize) {
     if !apple_cores() && !partial && (4..=5).contains(&n) {
@@ -483,7 +514,6 @@ fn chunk_code(n: usize, partial: bool) -> (usize, usize) {
         (8, false) => code!(blake3_servil_hybrid_k8, blake3_servil_hybrid_k8_end),
         (9, false) => code!(blake3_servil_hybrid_k9, blake3_servil_hybrid_k9_end),
         (10, false) => code!(blake3_servil_hybrid_k10, blake3_servil_hybrid_k10_end),
-        (1, true) => code!(blake3_servil_hybrid_q1, blake3_servil_hybrid_q1_end),
         (2, true) => code!(blake3_servil_hybrid_q2, blake3_servil_hybrid_q2_end),
         (3, true) => code!(blake3_servil_hybrid_q3, blake3_servil_hybrid_q3_end),
         (4, true) => code!(blake3_servil_hybrid_q4, blake3_servil_hybrid_q4_end),
@@ -496,7 +526,6 @@ fn chunk_code(n: usize, partial: bool) -> (usize, usize) {
     }
 }
 
-#[cfg(feature = "std")]
 /// The code of the quad kernels that cores not Apple's run for four and
 /// five chunks, kn4 and kn5, where Apple's run a hybrid
 /// (OTHER_CHUNK_KERNELS; its other sizes are the kernels Apple's run).
@@ -513,7 +542,6 @@ fn other_code(n: usize) -> (usize, usize) {
     }
 }
 
-#[cfg(feature = "std")]
 /// The code of the parent kernel for `n` parents (PARENT_KERNELS).
 fn parent_code(n: usize) -> (usize, usize) {
     macro_rules! code {
@@ -535,7 +563,6 @@ fn parent_code(n: usize) -> (usize, usize) {
     }
 }
 
-#[cfg(feature = "std")]
 /// Prefetch the code a tree of `whole` chunks (up to 16) and then `partial`
 /// bytes (under a chunk) runs on the hybrids: the chunk kernels
 /// (`compress_chunks_parallel` and [`hash_chunks_with_partial`] choose
@@ -543,11 +570,15 @@ fn parent_code(n: usize) -> (usize, usize) {
 /// `parent_values` chaining values (clamped to `2..=32`).
 pub fn prefetch_tree_code(whole: usize, partial: usize, parent_values: usize) {
     if partial > 0 && partial_pays(whole, partial) {
-        let lead = whole.saturating_sub(9);
-        for &n in family().chunk_plans[lead] {
-            crate::platform::prefetch_code(chunk_code(n, false));
+        if whole == 1 {
+            crate::platform::prefetch_code(chunk_code(2, false));
+        } else {
+            let lead = whole.saturating_sub(9);
+            for &n in family().chunk_plans[lead] {
+                crate::platform::prefetch_code(chunk_code(n, false));
+            }
+            crate::platform::prefetch_code(chunk_code(whole - lead, true));
         }
-        crate::platform::prefetch_code(chunk_code(whole - lead, true));
     } else {
         for &n in family().chunk_plans[whole] {
             crate::platform::prefetch_code(chunk_code(n, false));
@@ -556,7 +587,6 @@ pub fn prefetch_tree_code(whole: usize, partial: usize, parent_values: usize) {
     prefetch_parent_code(parent_values.min(32));
 }
 
-#[cfg(feature = "std")]
 /// Prefetch the code that merges `values` chaining values to the root:
 /// each level's parent plan (`compress_parents_parallel`), then the scalar
 /// kernel that compresses the root. Requires 2 to 32 values.
@@ -584,9 +614,13 @@ pub fn apple_cores() -> bool {
     {
         true
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(any(target_os = "none", target_os = "windows"))]
     {
-        let detected = crate::platform::DETECTED.load(core::sync::atomic::Ordering::Relaxed);
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let detected = crate::platform::high_bits();
         if detected & CORES_ASKED == 0 {
             return ask_cores();
         }
@@ -594,38 +628,24 @@ pub fn apple_cores() -> bool {
     }
 }
 
-/// platform::DETECTED's bits for the cores: Apple's, and asked.
-#[cfg(not(target_vendor = "apple"))]
+/// High-byte cache bits stored in `platform::DETECTED` via `platform::{high_bits, set_high_bits}`.
+#[cfg(target_os = "linux")]
 const APPLE_CORES: u16 = 1 << 8;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os = "linux")]
 const CORES_ASKED: u16 = 1 << 9;
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os = "linux")]
 #[cold]
 #[inline(never)]
 fn ask_cores() -> bool {
-    let apple = read_apple_cores();
-    crate::platform::DETECTED.fetch_or(CORES_ASKED | if apple { APPLE_CORES } else { 0 }, core::sync::atomic::Ordering::Relaxed);
+    let apple = midr_implementer() == Some(0x61);
+    crate::platform::set_high_bits(CORES_ASKED | if apple { APPLE_CORES } else { 0 });
     apple
 }
 
-/// [`apple_cores`], read from the system: asked once and kept beside the
-/// platform (on Linux the read is a trap the kernel emulates).
-#[cfg(not(target_vendor = "apple"))]
-fn read_apple_cores() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        midr_implementer() == Some(0x61)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
-}
-
 /// The implementer byte of MIDR_EL1 (0x61 Apple, 0x41 Arm, 0xc0 Ampere),
-/// where the kernel lets a program read the register.
-#[cfg(all(not(target_vendor = "apple"), target_os = "linux"))]
+/// where the Linux kernel lets a program read the register.
+#[cfg(target_os = "linux")]
 fn midr_implementer() -> Option<u8> {
     use core::ffi::c_ulong;
     #[cfg_attr(all(target_env = "musl", target_feature = "crt-static"), link(name = "c", kind = "static", modifiers = "-bundle"))]
@@ -644,23 +664,69 @@ fn midr_implementer() -> Option<u8> {
         let midr: u64;
         // Sound: with HWCAP_CPUID the kernel answers this read at EL0.
         unsafe { core::arch::asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack, preserves_flags)) };
-        Some((midr >> 24) as u8)
+        Some(u8::try_from((midr >> 24) & 0xff).expect("masked to 8 bits"))
     }
 }
 
 /// True when the CPU has the SHA-3 extension that provides `xar`. Every
 /// Apple M-series core and every Armv8.2+ core with `FEAT_SHA3` does. The
 /// pair kernels rotate with `xar`; the scalar and quad kernels need no
-/// extension.
+/// extension. On bare-metal `aarch64-unknown-none`, falls back to the
+/// compile-time `target_feature = "sha3"` setting (safe default: `false`).
+#[inline]
 pub fn sha3_detected() -> bool {
-    #[cfg(feature = "std")]
-    {
-        std::arch::is_aarch64_feature_detected!("sha3")
-    }
-    #[cfg(not(feature = "std"))]
+    #[cfg(any(target_os = "none", target_os = "windows"))]
     {
         cfg!(target_feature = "sha3")
     }
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    {
+        use core::sync::atomic::{AtomicU8, Ordering};
+
+        // 0 = unknown, 1 = no, 2 = yes.
+        static CACHE: AtomicU8 = AtomicU8::new(0);
+        match CACHE.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let detected = sha3_detect_uncached();
+                CACHE.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+                detected
+            }
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn sha3_detect_uncached() -> bool {
+    use core::ffi::{c_char, c_int, c_void};
+    #[link(name = "c")]
+    unsafe extern "C" {
+        fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> c_int;
+    }
+    let mut value: u32 = 0;
+    let mut size = core::mem::size_of::<u32>();
+    // Sound: `c"hw.optional.arm.FEAT_SHA3"` is NUL-terminated, `value` and
+    // `size` are live writable stack storage for a 4-byte sysctl query, and
+    // `newp` is null with length 0.
+    let rc = unsafe { sysctlbyname(c"hw.optional.arm.FEAT_SHA3".as_ptr(), (&raw mut value).cast::<c_void>(), &raw mut size, core::ptr::null_mut(), 0) };
+    rc == 0 && value != 0
+}
+
+#[cfg(target_os = "linux")]
+fn sha3_detect_uncached() -> bool {
+    use core::ffi::c_ulong;
+    #[cfg_attr(all(target_env = "musl", target_feature = "crt-static"), link(name = "c", kind = "static", modifiers = "-bundle"))]
+    #[cfg_attr(not(all(target_env = "musl", target_feature = "crt-static")), link(name = "c"))]
+    unsafe extern "C" {
+        fn getauxval(kind: c_ulong) -> c_ulong;
+    }
+    // AT_HWCAP from <elf.h> and HWCAP_SHA3 from <asm/hwcap.h>.
+    const AT_HWCAP: c_ulong = 16;
+    const HWCAP_SHA3: c_ulong = 1 << 17;
+    // Sound: `getauxval` reads the immutable auxiliary vector without dereferencing caller pointers.
+    let hwcap = unsafe { getauxval(AT_HWCAP) };
+    (hwcap & HWCAP_SHA3) != 0
 }
 
 /// Compress `count` whole 64-byte blocks of one chunk into `cv`, all with
@@ -697,18 +763,29 @@ pub unsafe fn compress_blocks(cv: &mut CVWords, blocks: *const u8, count: usize,
 /// core. `block_len` is at most 64; the block is 64 bytes, zero-padded
 /// past `block_len` by the caller as the portable compressor requires.
 pub fn compress_in_place(cv: &mut CVWords, block: &[u8; BLOCK_LEN], block_len: u8, counter: u64, flags: u8) {
-    debug_assert!(block_len as usize <= BLOCK_LEN);
+    compress_in_place_with::<false>(cv, block, block_len, counter, flags);
+}
+
+/// Unrolled `c1u` variant of [`compress_in_place`] for hot call-after-call
+/// `TreeHasher` parent and root compressions.
+pub fn compress_in_place_unrolled(cv: &mut CVWords, block: &[u8; BLOCK_LEN], block_len: u8, counter: u64, flags: u8) {
+    compress_in_place_with::<true>(cv, block, block_len, counter, flags);
+}
+
+fn compress_in_place_with<const UNROLLED: bool>(cv: &mut CVWords, block: &[u8; BLOCK_LEN], block_len: u8, counter: u64, flags: u8) {
     // The one block is both first and last: the kernel ORs flags_start
     // into the first block and flags_end into the last, so the flags go
     // in as the base and the two per-position fields stay zero.
     let packed = flags as u64 | (block_len as u64) << 24;
     // `cv` is key and output at once; see compress_blocks.
     let cv_ptr = cv.as_mut_ptr();
+    let kernel: unsafe extern "C" fn(*const u8, u64, *const u32, u64, u64, *mut u8, *const u8) =
+        if UNROLLED { asm::blake3_servil_hybrid_c1u } else { asm::blake3_servil_hybrid_c1 };
     // Sound: `block` is 64 readable bytes, count is 1, and `cv` is valid for in-place read/write.
     unsafe {
         let block = block.as_ptr();
-        crate::ran_kernel(asm::blake3_servil_hybrid_c1 as *const ());
-        asm::blake3_servil_hybrid_c1(block, 1, cv_ptr, counter, packed, cv_ptr as *mut u8, block);
+        crate::ran_kernel(kernel as *const ());
+        kernel(block, 1, cv_ptr, counter, packed, cv_ptr as *mut u8, block);
     }
 }
 
@@ -736,25 +813,161 @@ pub unsafe fn hash_chunk(
     flags_end: u8,
     out: &mut [u8; OUT_LEN],
 ) {
+    // Sound: forwarded directly to `hash_chunk_with::<false>` with identical preconditions.
+    unsafe { hash_chunk_with::<false>(input, blocks, last, last_len, key, counter, flags, flags_start, flags_end, out) }
+}
+
+/// Unrolled `c1u` variant of [`hash_chunk`] for hot call-after-call `TreeHasher`
+/// paths. Unsafe with the exact same preconditions as [`hash_chunk`].
+pub unsafe fn hash_chunk_unrolled(
+    input: *const u8,
+    blocks: usize,
+    last: &[u8; BLOCK_LEN],
+    last_len: u8,
+    key: &CVWords,
+    counter: u64,
+    flags: u8,
+    flags_start: u8,
+    flags_end: u8,
+    out: &mut [u8; OUT_LEN],
+) {
+    // Sound: forwarded directly to `hash_chunk_with::<true>` with identical preconditions.
+    unsafe { hash_chunk_with::<true>(input, blocks, last, last_len, key, counter, flags, flags_start, flags_end, out) }
+}
+
+#[inline(always)]
+unsafe fn hash_chunk_with<const UNROLLED: bool>(
+    input: *const u8,
+    blocks: usize,
+    last: &[u8; BLOCK_LEN],
+    last_len: u8,
+    key: &CVWords,
+    counter: u64,
+    flags: u8,
+    flags_start: u8,
+    flags_end: u8,
+    out: &mut [u8; OUT_LEN],
+) {
     assert!((1..=16).contains(&blocks), "c1 is proved for 1 to 16 blocks");
+    // Debug-only: hot single-chunk root wrapper; `hash_one_chunk_root` asserts `input.len() <= CHUNK_LEN` in release.
     debug_assert!(last_len as usize <= BLOCK_LEN);
     let packed = flags as u64 | (flags_start as u64) << 8 | (flags_end as u64) << 16 | (last_len as u64) << 24;
+    let kernel: unsafe extern "C" fn(*const u8, u64, *const u32, u64, u64, *mut u8, *const u8) =
+        if UNROLLED { asm::blake3_servil_hybrid_c1u } else { asm::blake3_servil_hybrid_c1 };
     // Sound: caller guarantees `(blocks - 1) * 64` readable bytes at `input` and `blocks` in 1..=16; `last`, `key`, and `out` are valid references.
     unsafe {
-        crate::ran_kernel(asm::blake3_servil_hybrid_c1 as *const ());
-        asm::blake3_servil_hybrid_c1(input, blocks as u64, key.as_ptr(), counter, packed, out.as_mut_ptr(), last.as_ptr());
+        crate::ran_kernel(kernel as *const ());
+        kernel(input, blocks as u64, key.as_ptr(), counter, packed, out.as_mut_ptr(), last.as_ptr());
     }
+}
+
+/// Safe single-chunk (`0..=1024 B`) hash on unrolled `c1u` for `TreeHasher`.
+pub fn hash_chunk_slice_unrolled(input: &[u8], key: &CVWords, counter: u64, flags: u8, end_flags: u8, out: &mut [u8; OUT_LEN]) {
+    assert!(input.len() <= CHUNK_LEN, "one chunk or less");
+    let blocks = core::cmp::max(1, input.len().div_ceil(BLOCK_LEN));
+    let whole = (blocks - 1) * BLOCK_LEN;
+    let tail = &input[whole..];
+    let mut padded;
+    let last: &[u8; BLOCK_LEN] = match tail.try_into() {
+        Ok(full) => full,
+        Err(_) => {
+            padded = [0u8; BLOCK_LEN];
+            padded[..tail.len()].copy_from_slice(tail);
+            &padded
+        }
+    };
+    // Sound: `blocks` is in 1..=16, `last` holds 64 initialized bytes, and `input` holds `(blocks - 1) * 64` bytes before `tail`.
+    unsafe {
+        hash_chunk_unrolled(
+            input.as_ptr(),
+            blocks,
+            last,
+            u8::try_from(tail.len()).expect("tail block <= 64"),
+            key,
+            counter,
+            flags,
+            crate::CHUNK_START,
+            end_flags,
+            out,
+        );
+    }
+}
+
+/// Safe two-chunk (`1025..=2048 B`) child-CV pair on unrolled `c1u` (+ `k2`
+/// when SHA-3 is available) for `TreeHasher` and `Pipeline`.
+pub fn hash_two_chunks_unrolled(input: &[u8], key: &CVWords, counter: u64, flags: u8) -> [[u8; OUT_LEN]; 2] {
+    assert!(input.len() > CHUNK_LEN && input.len() <= 2 * CHUNK_LEN, "two-chunk range");
+    let (c0, rest) = input.split_at(CHUNK_LEN);
+    let mut out = [[0u8; OUT_LEN]; 2];
+    if rest.len() == CHUNK_LEN {
+        let table = [c0.as_ptr(), rest.as_ptr()];
+        let packed = flags as u64 | (crate::CHUNK_START as u64) << 8 | (crate::CHUNK_END as u64) << 16 | (BLOCK_LEN as u64) << 24;
+        let kernel: Kernel = if sha3_detected() { asm::blake3_servil_hybrid_k2 } else { asm::blake3_servil_hybrid_kn2 };
+        crate::ran_kernel(kernel as *const ());
+        // Sound: `c0` and `rest` are both 1024-byte whole chunks and `out` holds 2 CVs.
+        unsafe {
+            kernel(table.as_ptr(), (CHUNK_LEN / BLOCK_LEN) as u64, key.as_ptr(), counter, packed, out.as_flattened_mut().as_mut_ptr());
+        }
+        return out;
+    }
+    if rest.len() > BLOCK_LEN && sha3_detected() {
+        let paired = rest.len().div_ceil(BLOCK_LEN) - 1;
+        let mut halfway = [0u8; 2 * OUT_LEN];
+        let table = [c0.as_ptr(), rest.as_ptr()];
+        let packed_pair = flags as u64 | (crate::CHUNK_START as u64) << 8 | (BLOCK_LEN as u64) << 24;
+        crate::ran_kernel(asm::blake3_servil_hybrid_k2 as *const ());
+        // Sound: `paired` is in 1..=15, `c0` is 1024 B, `rest` has `> paired * 64` bytes, and `sha3_detected()` is true.
+        unsafe {
+            asm::blake3_servil_hybrid_k2(table.as_ptr(), paired as u64, key.as_ptr(), counter, packed_pair, halfway.as_mut_ptr());
+        }
+        let cv0 = crate::platform::words_from_le_bytes_32(halfway[..OUT_LEN].try_into().unwrap());
+        let rest_blocks = CHUNK_LEN / BLOCK_LEN - paired;
+        let rest_ptr = c0[paired * BLOCK_LEN..].as_ptr();
+        let last_whole: &[u8; BLOCK_LEN] = c0[CHUNK_LEN - BLOCK_LEN..].try_into().unwrap();
+        // Sound: `rest_blocks` is in 1..=15 and `c0` holds `rest_blocks * 64` bytes ending at `last_whole`.
+        unsafe {
+            hash_chunk_unrolled(rest_ptr, rest_blocks, last_whole, u8::try_from(BLOCK_LEN).unwrap(), &cv0, counter, flags, 0, crate::CHUNK_END, &mut out[0]);
+        }
+        let cv1 = crate::platform::words_from_le_bytes_32(halfway[OUT_LEN..].try_into().unwrap());
+        let last_slice = &rest[paired * BLOCK_LEN..];
+        let mut pad;
+        let last_block: &[u8; BLOCK_LEN] = match last_slice.try_into() {
+            Ok(full) => full,
+            Err(_) => {
+                pad = [0u8; BLOCK_LEN];
+                pad[..last_slice.len()].copy_from_slice(last_slice);
+                &pad
+            }
+        };
+        // Sound: `blocks == 1` and `last_block` holds 64 initialized bytes.
+        unsafe {
+            hash_chunk_unrolled(
+                last_block.as_ptr(),
+                1,
+                last_block,
+                u8::try_from(last_slice.len()).expect("tail <= 64"),
+                &cv1,
+                counter + 1,
+                flags,
+                0,
+                crate::CHUNK_END,
+                &mut out[1],
+            );
+        }
+        return out;
+    }
+    hash_chunk_slice_unrolled(c0, key, counter, flags, crate::CHUNK_END, &mut out[0]);
+    hash_chunk_slice_unrolled(rest, key, counter + 1, flags, crate::CHUNK_END, &mut out[1]);
+    out
 }
 
 /// A kernel for whole chunks plus a partial chunk: the arguments of
 /// [`Kernel`] and the partial chunk's `blocks | last_len << 8`.
 type PartialKernel = unsafe extern "C" fn(*const *const u8, u64, *const u32, u64, u64, *mut u8, u64);
 
-/// The hybrids' assembly entry points the startup self-test runs, named:
-/// from the kernel tables, the q kernels, and the integer kernel (for the
-/// self-test's test). The l kernels are left to
-/// test_hash_last_lanes_against_hash (self_test.rs has why).
-#[cfg(all(test, feature = "std"))]
+/// The hybrids' assembly entry points, named (for unit tests verifying NEON
+/// dispatch, including `self_test::test::test_self_test_run_checks_every_case`).
+#[cfg(test)]
 pub(crate) fn entries() -> std::vec::Vec<(std::string::String, *const ())> {
     let mut out = std::vec::Vec::new();
     let family = family();
@@ -769,21 +982,21 @@ pub(crate) fn entries() -> std::vec::Vec<(std::string::String, *const ())> {
         }
     }
     if sha3_detected() {
-        for n in 1..=if apple_cores() { 9 } else { 2 } {
+        for n in 2..=if apple_cores() { 9 } else { 2 } {
             out.push((std::format!("q{n}"), partial_kernel(n) as *const ()));
         }
     }
     out.push(("c1".into(), asm::blake3_servil_hybrid_c1 as *const ()));
+    out.push(("c1u".into(), asm::blake3_servil_hybrid_c1u as *const ()));
     out.push(("x1".into(), asm::blake3_servil_hybrid_x1 as *const ()));
     out.push(("x4".into(), asm::blake3_servil_hybrid_x4 as *const ()));
     out.push(("x8".into(), asm::blake3_servil_hybrid_x8 as *const ()));
     out
 }
 
-/// The q kernel for `n` whole chunks plus a partial chunk, `n` in 1..=9.
+/// The q kernel for `n` whole chunks plus a partial chunk, `n` in 2..=9.
 fn partial_kernel(n: usize) -> PartialKernel {
     match n {
-        1 => asm::blake3_servil_hybrid_q1,
         2 => asm::blake3_servil_hybrid_q2,
         3 => asm::blake3_servil_hybrid_q3,
         4 => asm::blake3_servil_hybrid_q4,
@@ -808,24 +1021,24 @@ fn partial_covers(n: usize) -> bool {
 /// then the partial one. Ten whole chunks are one k10 call, the kernel with
 /// the fewest cycles per byte; every split into a lead plan and a q kernel
 /// costs more than the partial chunk after it (VM, 10 KiB + 500 B: 3097 ns
-/// against 2790), where 11 to 15 gain 1-11%. One whole chunk moves from the
-/// scalar kernel to q1's NEON pair, whose time does not grow with the
-/// partial chunk: from five blocks on, the M4 Max's P-cores are level or
-/// faster and its E-cores faster (1300 B: P level, E -14%; 2000 B: P -32%,
-/// E -36%); at two blocks (1100 B) P-cores paid 14%. On other cores only
-/// one or two whole chunks, the q kernels that are a pair and the scalar:
-/// an AmpereOne hashes 1.5 KiB 7% faster and 2.5 KiB 20% faster so, and
-/// 3.5 to 15.5 KiB 4 to 28% faster by its own plans and the partial chunk
-/// after them.
+/// against 2790), where 11 to 15 gain 1-11%. One whole chunk plus a partial
+/// chunk of 2..=16 blocks (`len > 64`) pairs both chunks' shared prefix
+/// blocks on `k2` and finishes the tails on `c1` (faster than both `c1 + c1`
+/// and the retired `q1` across `1089..=2047 B` on Apple M6 P/E-cores hot &
+/// cold by `-1.5%` to `-14.3%` and on AmpereOne by `-7.0%` to `-17.5%`).
+/// On non-Apple cores, `q2` covers `n == 2` while `3..=15` use `OTHER_PLANS`.
 pub fn partial_pays(n: usize, len: usize) -> bool {
-    partial_covers(n) && (n > 1 || len > 4 * BLOCK_LEN) && (n <= 2 || apple_cores())
+    partial_covers(n) && (n > 1 || len > BLOCK_LEN) && (n <= 2 || apple_cores())
 }
 
 /// The chaining values of `chunks` (whole, at `counter` on) and of
-/// `partial` (1 to 1023 bytes, the chunk after them) into `out`: the last
-/// up to nine whole chunks and the partial chunk in one q kernel call, the
-/// partial chunk on the scalar units beside them; any whole chunks before
-/// those through the usual plans. Requires 1 to 15 whole chunks but 10,
+/// `partial` (1 to 1023 bytes, the chunk after them) into `out`: for `n == 1`
+/// (`partial.len() > 64`), pairs the shared prefix blocks of both chunks on
+/// `k2` and finishes each chunk's tail on `c1`; for `n` in `2..=15` (`!= 10`),
+/// runs the last up to nine whole chunks and the partial chunk in one `q2..q9`
+/// kernel call (with zero stack copy when `partial.len() % 64 == 0`, and
+/// tail-only zero-padding otherwise) after any leading whole chunks. Requires
+/// `partial_covers(chunks.len())`, `chunks.len() != 1 || partial.len() > 64`,
 /// room in `out` for `chunks.len() + 1` values, and the SHA-3 extension.
 pub unsafe fn hash_chunks_with_partial(
     chunks: &[&[u8; CHUNK_LEN]],
@@ -852,38 +1065,84 @@ pub unsafe fn hash_chunks_with_partial(
     }
     let (chunks, counter, out) = (&chunks[lead..], counter + lead as u64, &mut out[lead * OUT_LEN..]);
     let n = chunks.len();
-    let kernel = partial_kernel(n);
-    crate::ran_kernel(kernel as *const ());
     if n == 1 {
-        // q1's pair takes the whole chunk twice (slots 0 and 2); the
-        // partial chunk is slot 1; the duplicate's value is dropped.
-        let blocks = partial.len().div_ceil(BLOCK_LEN);
-        let last_len = partial.len() - (blocks - 1) * BLOCK_LEN;
-        let mut padded = [0u8; CHUNK_LEN];
-        padded[..partial.len()].copy_from_slice(partial);
-        let table = [chunks[0].as_ptr(), padded.as_ptr(), chunks[0].as_ptr()];
-        let mut cvs = [0u8; 3 * OUT_LEN];
-        let packed = flags as u64 | (flags_start as u64) << 8 | (flags_end as u64) << 16 | (BLOCK_LEN as u64) << 24;
-        // Sound: `table` points to 3 valid 1024-byte buffers, `cvs` holds 3 digests, and `q1` was selected after SHA-3 detection.
+        // One whole chunk + a partial chunk of 2..=16 blocks (`1089..=2047 B`):
+        // hash the first `paired` whole blocks of both chunks side by side on
+        // `k2` (2-lane NEON `xar` pair, zero duplicate lane and zero stack copy),
+        // then finish the whole chunk's remaining `16 - paired` blocks and the
+        // partial chunk's single final block on `c1`.
+        assert!(partial.len() > BLOCK_LEN, "n == 1 requires a partial chunk of more than one block (> 64 B)");
+        let paired = partial.len().div_ceil(BLOCK_LEN) - 1;
+        let mut halfway = [0u8; 2 * OUT_LEN];
+        let table = [chunks[0].as_ptr(), partial.as_ptr()];
+        let packed_pair = flags as u64 | (flags_start as u64) << 8 | (BLOCK_LEN as u64) << 24;
+        crate::ran_kernel(asm::blake3_servil_hybrid_k2 as *const ());
+        // Sound: `paired` is in 1..=15, `chunks[0]` is 1024 B and `partial` has
+        // `> paired * 64` readable bytes, `halfway` holds 2 CVs, and caller verified SHA-3.
         unsafe {
-            kernel(table.as_ptr(), (CHUNK_LEN / BLOCK_LEN) as u64, key.as_ptr(), counter, packed, cvs.as_mut_ptr(), blocks as u64 | (last_len as u64) << 8);
+            asm::blake3_servil_hybrid_k2(table.as_ptr(), paired as u64, key.as_ptr(), counter, packed_pair, halfway.as_mut_ptr());
         }
-        out[..2 * OUT_LEN].copy_from_slice(&cvs[..2 * OUT_LEN]);
+        // Whole chunk's remaining `16 - paired` blocks from its intermediate CV.
+        let cv0 = crate::platform::words_from_le_bytes_32(halfway[..OUT_LEN].try_into().unwrap());
+        let rest_blocks = CHUNK_LEN / BLOCK_LEN - paired;
+        let rest_ptr = chunks[0][paired * BLOCK_LEN..].as_ptr();
+        let last_whole = chunks[0][CHUNK_LEN - BLOCK_LEN..].as_ptr();
+        let packed_rest = flags as u64 | (flags_end as u64) << 16 | (BLOCK_LEN as u64) << 24;
+        crate::ran_kernel(asm::blake3_servil_hybrid_c1 as *const ());
+        // Sound: `rest_blocks` is in 1..=15, `rest_ptr` reaches `rest_blocks * 64` bytes
+        // ending at `last_whole`, and `out[..OUT_LEN]` is writable.
+        unsafe {
+            asm::blake3_servil_hybrid_c1(rest_ptr, rest_blocks as u64, cv0.as_ptr(), counter, packed_rest, out.as_mut_ptr(), last_whole);
+        }
+        // Partial chunk's final block (`1..=64` bytes) from its intermediate CV.
+        let cv1 = crate::platform::words_from_le_bytes_32(halfway[OUT_LEN..].try_into().unwrap());
+        let last_slice = &partial[paired * BLOCK_LEN..];
+        let mut pad;
+        let last_ptr = if last_slice.len() == BLOCK_LEN {
+            last_slice.as_ptr()
+        } else {
+            pad = [0u8; BLOCK_LEN];
+            pad[..last_slice.len()].copy_from_slice(last_slice);
+            pad.as_ptr()
+        };
+        let packed_last = flags as u64 | (flags_end as u64) << 16 | (last_slice.len() as u64) << 24;
+        crate::ran_kernel(asm::blake3_servil_hybrid_c1 as *const ());
+        // Sound: `blocks == 1`, `last_ptr` reaches 64 initialized bytes, and `out[OUT_LEN..2 * OUT_LEN]` is writable.
+        unsafe {
+            asm::blake3_servil_hybrid_c1(last_ptr, 1, cv1.as_ptr(), counter + 1, packed_last, out[OUT_LEN..].as_mut_ptr(), last_ptr);
+        }
         return;
     }
+    let kernel = partial_kernel(n);
+    crate::ran_kernel(kernel as *const ());
     let blocks = partial.len().div_ceil(BLOCK_LEN);
     let last_len = partial.len() - (blocks - 1) * BLOCK_LEN;
-    // The partial chunk as whole blocks: its bytes, then zeros to the end
-    // of its last block.
-    let mut padded = [0u8; CHUNK_LEN];
-    padded[..partial.len()].copy_from_slice(partial);
+    // `tools/verify/prove_hybrid.py` (`prove_partial`) formally proves `q2..q9`
+    // read only `blocks * BLOCK_LEN` bytes from the partial lane, so whole-block
+    // partials pass `partial.as_ptr()` directly with zero stack copy, and short
+    // tails zero only the `1..=63` padding bytes in the final block.
+    let mut padded = core::mem::MaybeUninit::<[u8; CHUNK_LEN]>::uninit();
+    let part_ptr = if last_len == BLOCK_LEN {
+        partial.as_ptr()
+    } else {
+        let dst = padded.as_mut_ptr().cast::<u8>();
+        // Sound: `partial.len() < blocks * BLOCK_LEN <= CHUNK_LEN`, so both the copy
+        // and the `1..=63`-byte zero pad stay within `padded`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(partial.as_ptr(), dst, partial.len());
+            core::ptr::write_bytes(dst.add(partial.len()), 0, blocks * BLOCK_LEN - partial.len());
+        }
+        dst.cast_const()
+    };
     let mut table = [core::ptr::null::<u8>(); 10];
     for (slot, chunk) in table.iter_mut().zip(chunks) {
         *slot = chunk.as_ptr();
     }
-    table[n] = padded.as_ptr();
+    table[n] = part_ptr;
     let packed = flags as u64 | (flags_start as u64) << 8 | (flags_end as u64) << 16 | (BLOCK_LEN as u64) << 24;
-    // Sound: `table[..=n]` holds valid 1024-byte buffers (`n` whole chunks + padded partial) and `out` has room for `n + 1` digests.
+    // Sound: `table[..n]` holds 1024-byte buffers, `table[n]` holds `blocks * BLOCK_LEN`
+    // initialized bytes (proved exact bound for `q2..q9` in `prove_hybrid.py`), `out` holds
+    // `n + 1` digests, and caller verified SHA-3.
     unsafe {
         kernel(table.as_ptr(), (CHUNK_LEN / BLOCK_LEN) as u64, key.as_ptr(), counter, packed, out.as_mut_ptr(), blocks as u64 | (last_len as u64) << 8);
     }
@@ -953,11 +1212,25 @@ pub unsafe fn hash_many_last_len<const N: usize>(
     unsafe { hash_many_in(family(), inputs, key, counter, increment_counter, flags, flags_start, flags_end, last_len, out) }
 }
 
-/// [`hash_many_last_len`] on the kernels of `family`.
+/// [`hash_many_last_len`] on the kernels of `family`, non-generic over `blocks`.
+/// Inlined into `hash_many_in::<N>` (for compile-time `N = 64` / `1024`, keeping
+/// the 1-block `IdleManyMessages|2` path free of an extra call and branch) and
+/// into out-of-line `hash_many_raw` (one copy shared across runtime `2..=16`
+/// block counts).
+///
+/// # Safety
+/// The CPU must support every ISA extension required by `family` (NEON and,
+/// where `family` selects SHA-3 plans, FEAT_SHA3); `table` must hold `total`
+/// pointers each reaching `blocks * 64` readable bytes disjoint from `out` for
+/// the duration of the call (with bytes past `last_len` in the final block
+/// zeroed for the digest).
 #[allow(clippy::too_many_arguments)]
-unsafe fn hash_many_in<const N: usize>(
+#[inline(always)]
+unsafe fn hash_many_in_raw(
     family: &Family,
-    inputs: &[&[u8; N]],
+    table: *const *const u8,
+    total: usize,
+    blocks: usize,
     key: &CVWords,
     counter: u64,
     increment_counter: IncrementCounter,
@@ -967,24 +1240,21 @@ unsafe fn hash_many_in<const N: usize>(
     last_len: usize,
     out: &mut [u8],
 ) {
-    assert!(inputs.len() <= out.len() / OUT_LEN);
+    assert!(total <= out.len() / OUT_LEN);
+    assert!((1..=16).contains(&blocks), "1 to 16 whole blocks");
     assert!((1..=BLOCK_LEN).contains(&last_len), "a last block of 1 to 64 bytes");
-    const { assert!(N > 0 && N % BLOCK_LEN == 0 && N <= CHUNK_LEN, "1 to 16 whole blocks") };
     let (plans, kernels, counter_step): (&[&[usize]; 17], &[Option<Kernel>], u64) = if increment_counter.yes() {
-        assert_eq!(N, CHUNK_LEN, "incrementing counters hash whole chunks");
+        assert_eq!(blocks, CHUNK_LEN / BLOCK_LEN, "incrementing counters hash whole chunks");
         (family.chunk_plans, family.chunk_kernels, 1)
     } else {
         (family.parent_plans, family.parent_kernels, 0)
     };
     let packed = flags as u64 | (flags_start as u64) << 8 | (flags_end as u64) << 16 | (last_len as u64) << 24;
-    let blocks = N / BLOCK_LEN;
-    // `&[&[u8; N]]` is a table of pointers, which is what the kernels take.
-    let table = inputs.as_ptr() as *const *const u8;
 
     let mut done = 0;
-    while done < inputs.len() {
-        let count = core::cmp::min(GROUP, inputs.len() - done);
-        // Sound: `done + count <= inputs.len()`, `inputs` holds valid `N`-byte references, and `out` was asserted to hold `inputs.len() * OUT_LEN` bytes.
+    while done < total {
+        let count = core::cmp::min(GROUP, total - done);
+        // Sound: `done + count <= total`, `table` holds valid `blocks * 64`-byte pointers, and `out` was asserted to hold `total * OUT_LEN` bytes.
         unsafe {
             run_plan(
                 plans[count],
@@ -1000,6 +1270,71 @@ unsafe fn hash_many_in<const N: usize>(
         }
         done += count;
     }
+}
+
+/// [`hash_many_last_len`] on the kernels of `family`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn hash_many_in<const N: usize>(
+    family: &Family,
+    inputs: &[&[u8; N]],
+    key: &CVWords,
+    counter: u64,
+    increment_counter: IncrementCounter,
+    flags: u8,
+    flags_start: u8,
+    flags_end: u8,
+    last_len: usize,
+    out: &mut [u8],
+) {
+    const { assert!(N > 0 && N % BLOCK_LEN == 0 && N <= CHUNK_LEN, "1 to 16 whole blocks") };
+    // Sound: `&[&[u8; N]]` is a table of valid `N`-byte pointers disjoint from `out` matching `blocks = N / BLOCK_LEN`; caller verified CPU support for `family`.
+    unsafe {
+        hash_many_in_raw(
+            family,
+            inputs.as_ptr() as *const *const u8,
+            inputs.len(),
+            N / BLOCK_LEN,
+            key,
+            counter,
+            increment_counter,
+            flags,
+            flags_start,
+            flags_end,
+            last_len,
+            out,
+        )
+    }
+}
+
+/// Non-generic entry for independent messages of `blocks` whole blocks (1..=16)
+/// at counter 0, each last block `last_len` bytes (1..=64, zero-padded past
+/// `last_len` within its final 64-byte block). Kept out of line so runtime
+/// block-count dispatch (`2..=16`) compiles to one copy instead of fifteen.
+///
+/// # Safety
+/// All supported AArch64 targets supply NEON (`family()` picks only extensions
+/// detected on this CPU); every pointer in `lanes` must reach `blocks * 64`
+/// readable bytes disjoint from `out` for the duration of the call, and `out`
+/// must hold `lanes.len() * OUT_LEN` bytes.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub unsafe fn hash_many_raw(lanes: &[*const u8], blocks: usize, key: &CVWords, flags: u8, flags_start: u8, flags_end: u8, last_len: usize, out: &mut [u8]) {
+    // Sound: caller verified NEON and that every pointer in `lanes` reaches `blocks * 64` readable bytes.
+    unsafe { hash_many_in_raw(family(), lanes.as_ptr(), lanes.len(), blocks, key, 0, IncrementCounter::No, flags, flags_start, flags_end, last_len, out) }
+}
+
+/// One-block (`blocks == 1`) sibling of [`hash_many_raw`] for `many::hash_run_short`,
+/// specializing `blocks = 1` and `IncrementCounter::No` at compile time so the
+/// 1-block path pays no runtime block-count assert or counter-mode branch.
+///
+/// # Safety
+/// Same as [`hash_many_raw`] with `blocks == 1`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub unsafe fn hash_many_one_block_raw(lanes: &[*const u8], key: &CVWords, flags: u8, flags_start: u8, flags_end: u8, last_len: usize, out: &mut [u8]) {
+    // Sound: caller verified NEON and that every pointer in `lanes` reaches 64 readable bytes.
+    unsafe { hash_many_in_raw(family(), lanes.as_ptr(), lanes.len(), 1, key, 0, IncrementCounter::No, flags, flags_start, flags_end, last_len, out) }
 }
 
 /// Separate inputs of `blocks` whole blocks (1 to 16) at one `counter`, the
@@ -1041,7 +1376,6 @@ pub unsafe fn hash_messages_raw(
 /// Unsafe because the CPU must have NEON and SHA-3 (`sha3_detected`), each
 /// input must reach `blocks - 1` whole blocks, and each last block 64 bytes.
 /// The output must be separate from every input prefix and last block.
-#[cfg(feature = "std")]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn hash_last_lanes(
     inputs: &[*const u8],
@@ -1089,7 +1423,7 @@ pub unsafe fn hash_last_lanes(
     }
 }
 
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 mod test {
     use super::*;
 
@@ -1246,7 +1580,7 @@ mod test {
     /// the register (the `cpuid` feature), we read the implementer it
     /// reports, and the answer kept is the same.
     #[test]
-    #[cfg(all(target_os = "linux", feature = "std"))]
+    #[cfg(target_os = "linux")]
     fn test_the_family_is_the_cpus_as_cpuinfo_has_it() {
         let info = std::fs::read_to_string("/proc/cpuinfo").expect("/proc/cpuinfo");
         let field =
@@ -1257,18 +1591,28 @@ mod test {
             return;
         }
         let has = |feature: &str| features.iter().all(|f| f.split_whitespace().any(|w| w == feature));
-        let apple = implementers.iter().all(|i| i.eq_ignore_ascii_case("0x61"));
+        let all_apple = implementers.iter().all(|i| i.eq_ignore_ascii_case("0x61"));
+        let no_apple = implementers.iter().all(|i| !i.eq_ignore_ascii_case("0x61"));
         if has("cpuid") {
-            assert_eq!(midr_implementer().map(|byte| std::format!("{byte:#04x}")), Some(implementers[0].to_ascii_lowercase()), "the register's byte");
-            assert_eq!(read_apple_cores(), apple, "implementers {implementers:?}");
-            assert_eq!(apple_cores(), apple, "the answer, asked");
-            assert_eq!(apple_cores(), apple, "the answer kept");
+            let got = midr_implementer().map(|byte| std::format!("{byte:#04x}")).expect("cpuid feature exposes MIDR_EL1");
+            assert!(implementers.iter().any(|i| i.eq_ignore_ascii_case(&got)), "the register's byte {got} is in {implementers:?}");
+            if all_apple || no_apple {
+                assert_eq!(midr_implementer() == Some(0x61), all_apple, "implementers {implementers:?}");
+                assert_eq!(apple_cores(), all_apple, "the answer, asked");
+                assert_eq!(apple_cores(), all_apple, "the answer kept");
+            }
         } else {
-            assert_eq!((midr_implementer(), read_apple_cores(), apple_cores()), (None, false, false), "no register to read: not Apple's");
+            assert_eq!((midr_implementer(), apple_cores()), (None, false), "no register to read: not Apple's");
         }
         assert_eq!(sha3_detected(), has("sha3"));
         let want: &Family = if !has("sha3") {
             &PLAIN
+        } else if !has("cpuid") {
+            &OTHER
+        } else if all_apple {
+            &WITH_SHA3
+        } else if no_apple {
+            &OTHER
         } else if apple_cores() {
             &WITH_SHA3
         } else {
@@ -1290,7 +1634,8 @@ mod test {
         // Each kernel's code runs from its symbol to its end label: present,
         // in order, and under a kernel's size (the largest, q6, is 20 KB).
         for partial in [false, true] {
-            for n in 1..=if partial { 9 } else { 10 } {
+            let start_n = if partial { 2 } else { 1 };
+            for n in start_n..=if partial { 9 } else { 10 } {
                 let (start, end) = chunk_code(n, partial);
                 assert!(start < end && end - start < 32 * 1024, "kernel {n} (partial {partial}): {start:#x}..{end:#x}");
             }
@@ -1318,5 +1663,197 @@ mod test {
     #[test]
     fn test_xof_many_groups() {
         crate::test::xof_groups_sweep(&mut |cv, block, block_len, counter, flags, out| xof_many(cv, block, block_len, counter, flags, out));
+    }
+
+    /// `hash_chunks_with_partial` for `n == 1` (`k2` + `c1` pair path across every
+    /// partial length `65..=1023`, plain, keyed, and derive-key, including 32-bit
+    /// counter carry at `0xffff_ffff`) and `n in 2..=15` (`!= 10`, zero-copy
+    /// whole-block partials and tail-padded partials on `q2..q9`, plain & keyed,
+    /// with 32-bit counter carry), verified against `ChunkState`.
+    #[test]
+    fn test_hash_chunks_with_partial_pair_and_q2_q9() {
+        if !sha3_detected() {
+            return;
+        }
+        let mut x = 0x94d0_49bb_1331_11ebu64;
+        let mut next = || {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let mut data = std::vec![0u8; 16 * CHUNK_LEN];
+        for b in &mut data {
+            *b = next() as u8;
+        }
+        let key_bytes: [u8; 32] = core::array::from_fn(|_| next() as u8);
+        let keyed = crate::platform::words_from_le_bytes_32(&key_bytes);
+
+        // 1) n == 1 (`k2` + `c1` pair path): full sweep of all 959 lengths in
+        // 65..=1023 (plain, keyed, and derive-key), plus 32-bit counter carry
+        // (`0xffff_ffff` -> `0x1_0000_0000`) and high 64-bit counters.
+        let chunk0: &[u8; CHUNK_LEN] = data[..CHUNK_LEN].try_into().unwrap();
+        for plen in (BLOCK_LEN + 1)..CHUNK_LEN {
+            let partial = &data[CHUNK_LEN..CHUNK_LEN + plen];
+            let mut out = [0u8; 2 * OUT_LEN];
+            // Sound: `sha3_detected()` checked above, `plen` in 65..=1023, `out` holds 2 CVs.
+            unsafe {
+                hash_chunks_with_partial(&[chunk0], partial, crate::IV, 0xffff_ffff, 0, crate::CHUNK_START, crate::CHUNK_END, &mut out);
+            }
+            let want0 = crate::hasher::ChunkState::new(crate::IV, 0xffff_ffff, 0, crate::platform::Platform::NEON).update(chunk0).output().chaining_value();
+            let want1 = crate::hasher::ChunkState::new(crate::IV, 0x1_0000_0000, 0, crate::platform::Platform::NEON).update(partial).output().chaining_value();
+            assert_eq!(&out[..OUT_LEN], &want0, "n=1 full-sweep chunk0 plen={plen}");
+            assert_eq!(&out[OUT_LEN..], &want1, "n=1 full-sweep partial plen={plen}");
+        }
+        let boundary_lens = [65, 66, 127, 128, 129, 255, 256, 257, 476, 511, 512, 513, 959, 960, 961, 1022, 1023];
+        for (key, flags) in [(*crate::IV, 0u8), (keyed, crate::KEYED_HASH), (keyed, crate::DERIVE_KEY_MATERIAL)] {
+            for &counter in &[0u64, 0xffff_ffffu64, 0x0000_0001_ffff_fffeu64] {
+                for &plen in &boundary_lens {
+                    let partial = &data[CHUNK_LEN..CHUNK_LEN + plen];
+                    let mut out = [0u8; 2 * OUT_LEN];
+                    // Sound: `sha3_detected()` checked above, `plen` in 65..=1023, `out` holds 2 CVs.
+                    unsafe {
+                        hash_chunks_with_partial(&[chunk0], partial, &key, counter, flags, crate::CHUNK_START, crate::CHUNK_END, &mut out);
+                    }
+                    let want0 = crate::hasher::ChunkState::new(&key, counter, flags, crate::platform::Platform::NEON).update(chunk0).output().chaining_value();
+                    let want1 =
+                        crate::hasher::ChunkState::new(&key, counter + 1, flags, crate::platform::Platform::NEON).update(partial).output().chaining_value();
+                    assert_eq!(&out[..OUT_LEN], &want0, "n=1 chunk0 plen={plen} counter={counter:#x} flags={flags}");
+                    assert_eq!(&out[OUT_LEN..], &want1, "n=1 partial plen={plen} counter={counter:#x} flags={flags}");
+                }
+            }
+        }
+
+        // 2) n in 2..=15 (`!= 10`, `q2..q9` zero-copy and tail-padded partials):
+        // plain and keyed, with 32-bit counter carry across the batch.
+        for n in (2..GROUP).filter(|&n| n != 10) {
+            let chunks: std::vec::Vec<&[u8; CHUNK_LEN]> = (0..n).map(|i| data[i * CHUNK_LEN..(i + 1) * CHUNK_LEN].try_into().unwrap()).collect();
+            let carry_counter = 0xffff_ffffu64 - (n as u64) + 1;
+            for (key, flags, counter) in [(*crate::IV, 0u8, carry_counter), (keyed, crate::KEYED_HASH, 0x1_0000_0003u64)] {
+                for &plen in &[1usize, 63, 64, 65, 512, 767, 1023] {
+                    let partial = &data[n * CHUNK_LEN..n * CHUNK_LEN + plen];
+                    let mut out = std::vec![0u8; (n + 1) * OUT_LEN];
+                    // Sound: `sha3_detected()` checked above, `n` covered by `partial_covers`, `out` holds `n + 1` CVs.
+                    unsafe {
+                        hash_chunks_with_partial(&chunks, partial, &key, counter, flags, crate::CHUNK_START, crate::CHUNK_END, &mut out);
+                    }
+                    for (i, &c) in chunks.iter().enumerate() {
+                        let want = crate::hasher::ChunkState::new(&key, counter + i as u64, flags, crate::platform::Platform::NEON)
+                            .update(c)
+                            .output()
+                            .chaining_value();
+                        assert_eq!(&out[i * OUT_LEN..][..OUT_LEN], &want, "n={n} chunk {i} plen={plen} flags={flags}");
+                    }
+                    let want_p = crate::hasher::ChunkState::new(&key, counter + n as u64, flags, crate::platform::Platform::NEON)
+                        .update(partial)
+                        .output()
+                        .chaining_value();
+                    assert_eq!(&out[n * OUT_LEN..][..OUT_LEN], &want_p, "n={n} partial plen={plen} flags={flags}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "more than one block")]
+    fn test_hash_chunks_with_partial_rejects_n1_single_block() {
+        let chunk = [0u8; CHUNK_LEN];
+        let partial = [0u8; BLOCK_LEN];
+        let mut out = [0u8; 2 * OUT_LEN];
+        // Sound: panics on the entry length guard before any kernel call.
+        unsafe {
+            hash_chunks_with_partial(&[&chunk], &partial, crate::IV, 0, 0, crate::CHUNK_START, crate::CHUNK_END, &mut out);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "1 to 1023 bytes")]
+    fn test_hash_chunks_with_partial_rejects_empty_partial() {
+        let chunk = [0u8; CHUNK_LEN];
+        let mut out = [0u8; 3 * OUT_LEN];
+        // Sound: panics on the entry length guard before any kernel call.
+        unsafe {
+            hash_chunks_with_partial(&[&chunk, &chunk], &[], crate::IV, 0, 0, crate::CHUNK_START, crate::CHUNK_END, &mut out);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "1 to 1023 bytes")]
+    fn test_hash_chunks_with_partial_rejects_full_chunk_partial() {
+        let chunk = [0u8; CHUNK_LEN];
+        let mut out = [0u8; 3 * OUT_LEN];
+        // Sound: panics on the entry length guard before any kernel call.
+        unsafe {
+            hash_chunks_with_partial(&[&chunk, &chunk], &chunk, crate::IV, 0, 0, crate::CHUNK_START, crate::CHUNK_END, &mut out);
+        }
+    }
+
+    /// Guard-page bounds verification on real silicon: place `chunk` and `partial`
+    /// flush against `PROT_NONE` pages at both ends so any over-read past
+    /// `paired * 64` (`k2`), `partial.len()` (`c1`), or `blocks * 64` (`q2`) faults.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn test_hash_chunks_with_partial_guard_pages() {
+        use crate::test::guard::Guarded;
+        if !sha3_detected() {
+            return;
+        }
+        for at_end in [true, false] {
+            let mut g_c0 = Guarded::new(CHUNK_LEN, at_end);
+            let mut g_c1 = Guarded::new(CHUNK_LEN, at_end);
+            for (i, b) in g_c0.bytes().iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(37) ^ 0x5a) & 0xff) as u8;
+            }
+            for (i, b) in g_c1.bytes().iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(53) ^ 0xa5) & 0xff) as u8;
+            }
+            let c0: &[u8; CHUNK_LEN] = g_c0.as_bytes().try_into().unwrap();
+            let c1: &[u8; CHUNK_LEN] = g_c1.as_bytes().try_into().unwrap();
+
+            // 1) n == 1 (`k2` + `c1`) across odd, even, whole-block, and max partial lengths.
+            for plen in [65usize, 66, 127, 128, 129, 476, 512, 959, 960, 1023] {
+                let mut g_part = Guarded::new(plen, at_end);
+                for (i, b) in g_part.bytes().iter_mut().enumerate() {
+                    *b = ((i.wrapping_mul(29) ^ plen ^ 0x33) & 0xff) as u8;
+                }
+                let mut g_out = Guarded::new(2 * OUT_LEN, at_end);
+                // Sound: `sha3_detected()` verified above; guarded buffers match exact lengths.
+                unsafe {
+                    hash_chunks_with_partial(&[c0], g_part.as_bytes(), crate::IV, 0xffff_ffff, 0, crate::CHUNK_START, crate::CHUNK_END, g_out.bytes());
+                }
+                let want0 = crate::hasher::ChunkState::new(crate::IV, 0xffff_ffff, 0, crate::platform::Platform::NEON).update(c0).output().chaining_value();
+                let want1 = crate::hasher::ChunkState::new(crate::IV, 0x1_0000_0000, 0, crate::platform::Platform::NEON)
+                    .update(g_part.as_bytes())
+                    .output()
+                    .chaining_value();
+                assert_eq!(&g_out.as_bytes()[..OUT_LEN], &want0, "guard n=1 c0 plen={plen} at_end={at_end}");
+                assert_eq!(&g_out.as_bytes()[OUT_LEN..], &want1, "guard n=1 partial plen={plen} at_end={at_end}");
+            }
+
+            // 2) n == 2 (`q2`) for both zero-copy whole-block and tail-padded partials.
+            for plen in [1usize, 63, 64, 65, 128, 476, 512, 960, 1023] {
+                let mut g_part = Guarded::new(plen, at_end);
+                for (i, b) in g_part.bytes().iter_mut().enumerate() {
+                    *b = ((i.wrapping_mul(19) ^ plen ^ 0x77) & 0xff) as u8;
+                }
+                let mut g_out = Guarded::new(3 * OUT_LEN, at_end);
+                // Sound: `sha3_detected()` verified above; guarded buffers match exact lengths.
+                unsafe {
+                    hash_chunks_with_partial(&[c0, c1], g_part.as_bytes(), crate::IV, 0xffff_fffe, 0, crate::CHUNK_START, crate::CHUNK_END, g_out.bytes());
+                }
+                for (idx, chunk) in [c0, c1].iter().enumerate() {
+                    let want = crate::hasher::ChunkState::new(crate::IV, 0xffff_fffe + idx as u64, 0, crate::platform::Platform::NEON)
+                        .update(*chunk)
+                        .output()
+                        .chaining_value();
+                    assert_eq!(&g_out.as_bytes()[idx * OUT_LEN..][..OUT_LEN], &want, "guard n=2 c{idx} plen={plen} at_end={at_end}");
+                }
+                let want_p = crate::hasher::ChunkState::new(crate::IV, 0x1_0000_0000, 0, crate::platform::Platform::NEON)
+                    .update(g_part.as_bytes())
+                    .output()
+                    .chaining_value();
+                assert_eq!(&g_out.as_bytes()[2 * OUT_LEN..], &want_p, "guard n=2 partial plen={plen} at_end={at_end}");
+            }
+        }
     }
 }

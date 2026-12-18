@@ -1,11 +1,11 @@
 """Every open issue and pull request has one assignee, the person
-whose move is next (AGENTS.md, "One assignee makes the next move").
+whose move is next (CONTRIBUTING.md, "One assignee makes the next move").
 
-Run by .github/workflows/one-assignee.yml on issue comments, on every
-change to an item's assignees, and once a day, and by hand:
+Run by .github/workflows/one-assignee.yml on issue and PR comments, on
+issue openings, reopenings and assignee changes, once a day, and by hand:
 `python3 tools/one_assignee.py OWNER/REPO` with a token in GITHUB_TOKEN.
 
-- When a collaborator's comment (or a newly opened item's body) has a
+- When a collaborator's comment (or a newly opened issue's body) has a
   `Next move: NAME` line, whoever that line names first becomes the
   item's sole assignee; if the line names someone who cannot be assigned
   or names nobody while the item stays open, the bot replies saying so.
@@ -202,9 +202,12 @@ def handle_event(token, repo, event_name, event):
         apply_next_move(repo, number, author, parsed[0], parsed[1], assignable, get_item, set_assignee, post_comment)
         return True, number
 
-    # (the body speaks at the opening only: at a reopening its line is as old as the item)
-    if event_name in {"issues", "pull_request_target"} and event.get("action") == "opened":
-        obj = event.get("issue") or event.get("pull_request") or {}
+    # Never turn an unsupported event into a repository-wide sweep.
+    if event_name not in {"issues", "schedule", "workflow_dispatch", ""}:
+        return True, None
+    # Only an issue opening speaks through its body. PR handoffs use comments.
+    if event_name == "issues" and event.get("action") == "opened":
+        obj = event.get("issue") or {}
         user = obj.get("user") or {}
         if not is_bot(user):
             parsed = next_move_line(obj.get("body") or "")
@@ -223,13 +226,13 @@ def main():
     token = os.environ["GITHUB_TOKEN"]
     event_name = os.environ.get("GITHUB_EVENT_NAME", "")
     event_path = os.environ.get("GITHUB_EVENT_PATH", "")
-    skip_number = None
+    event = {}
     if event_name and event_path and os.path.exists(event_path):
         with open(event_path, encoding="utf-8") as f:
             event = json.load(f)
-        stop, skip_number = handle_event(token, repo, event_name, event)
-        if stop:
-            return
+    stop, skip_number = handle_event(token, repo, event_name, event)
+    if stop:
+        return
 
     page = 1
     while True:

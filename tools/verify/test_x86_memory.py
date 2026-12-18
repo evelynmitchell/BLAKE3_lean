@@ -3,7 +3,7 @@
 import unittest
 from unittest.mock import patch
 
-from z3 import BitVec, BitVecVal
+from z3 import BitVec, BitVecVal, simplify
 import aarch64 as arm
 from aarch64 import Ptr, Region, Unproved
 import prove_x86 as p
@@ -94,6 +94,46 @@ class X86Memory(unittest.TestCase):
     def test_unmodelled_store_stops(self):
         with self.assertRaisesRegex(Unproved, "unmodelled vector store"):
             x86.step(machine(), 0, "vpmaskmovd", ["ymmword ptr [rdi]", "ymm1", "ymm0"], 0)
+
+    def test_shift_immediate_count_masking_and_zero_preserves_flags(self):
+        # 32-bit operands mask shift count by 0x1f (31 -> 31, 32 -> 0, 33 -> 1).
+        for mnem, val, cnt, want in [
+            ("shr", 0x8000_0001, 31, 1),
+            ("shr", 0x8000_0001, 32, 0x8000_0001),
+            ("shr", 0x8000_0001, 33, 0x4000_0000),
+            ("shl", 0x8000_0001, 31, 0x8000_0000),
+            ("shl", 0x8000_0001, 32, 0x8000_0001),
+            ("shl", 0x8000_0001, 33, 2),
+        ]:
+            m = machine()
+            m.x["rax"] = BitVecVal(val, 64)
+            m.flags = ("logic", BitVecVal(7, 32))
+            x86.step(m, 0, mnem, ["eax", str(cnt)], 0)
+            self.assertEqual(simplify(m.x["rax"]).as_long(), want)
+            if (cnt & 31) == 0:
+                self.assertIsNotNone(m.flags)
+            else:
+                self.assertIsNone(m.flags)
+
+        # 64-bit operands mask shift count by 0x3f (63 -> 63, 64 -> 0, 65 -> 1).
+        v64 = 0x8000_0000_0000_0001
+        for mnem, cnt, want in [
+            ("shr", 63, 1),
+            ("shr", 64, v64),
+            ("shr", 65, 0x4000_0000_0000_0000),
+            ("shl", 63, 0x8000_0000_0000_0000),
+            ("shl", 64, v64),
+            ("shl", 65, 2),
+        ]:
+            m = machine()
+            m.x["rax"] = BitVecVal(v64, 64)
+            m.flags = ("logic", BitVecVal(7, 64))
+            x86.step(m, 0, mnem, ["rax", str(cnt)], 0)
+            self.assertEqual(simplify(m.x["rax"]).as_long(), want)
+            if (cnt & 63) == 0:
+                self.assertIsNotNone(m.flags)
+            else:
+                self.assertIsNone(m.flags)
 
 
 if __name__ == "__main__":

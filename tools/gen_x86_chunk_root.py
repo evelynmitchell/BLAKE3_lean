@@ -134,13 +134,14 @@ def kernel(isa):
     out += [f'{x}movups xmm0, xmmword ptr [rsi]', f'{x}movups xmm1, xmmword ptr [rsi+0x10]']
     if isa == 'sse41':
         out += qword_pair(isa, 'xmm15', ROT16) + qword_pair(isa, 'xmm14', ROT8)
+    out += qword_pair(isa, 'xmm10', IV)
     out += [f'mov ecx, {CHUNK_START}']  # the start flag, until the first block is done
     out += ['test r9, r9', 'jz 3f', '2:']
-    out += qword_pair(isa, 'xmm2', IV)
+    out += [f'{x}movdqa xmm2, xmm10']
     out += ['mov eax, r11d', 'or eax, ecx', 'shl rax, 32', 'or rax, 64'] + row3(isa)
     out += body(isa, 'rdi')
     out += ['add rdi, 64', 'xor ecx, ecx', 'dec r9', 'jnz 2b', '3:']
-    out += qword_pair(isa, 'xmm2', IV)
+    out += [f'{x}movdqa xmm2, xmm10']
     out += ['mov eax, r11d', 'or eax, ecx', f'or eax, {CHUNK_END | ROOT}', 'shl rax, 32', 'or rax, r10'] + row3(isa)
     out += body(isa, 'rdx')
     out += [f'{x}movups xmmword ptr [r8], xmm0', f'{x}movups xmmword ptr [r8+0x10], xmm1', 'ret']

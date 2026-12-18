@@ -19,6 +19,73 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  # Fail-closed change scope for heavy ISA emulation / model cross-check jobs:
+  # always runs full ISA coverage on main/next, when the diff against origin/next
+  # cannot be computed, or whenever core/ASM/verifier/build/CI files change.
+  scope:
+    name: change scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      core_isa: ${{ steps.classify.outputs.core_isa }}
+      threads_isa: ${{ steps.classify.outputs.threads_isa }}
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        fetch-depth: 0
+    - id: classify
+      run: |
+        python3 - <<'PY'
+        import os, subprocess
+
+        out_path = os.environ["GITHUB_OUTPUT"]
+        ref_name = os.environ.get("GITHUB_REF_NAME", "")
+        base_sha = os.environ.get("PR_BASE_SHA", "")
+
+        def emit(core_isa: bool, threads_isa: bool, note: str) -> None:
+            print(f"scope: core_isa={core_isa} threads_isa={threads_isa} ({note})")
+            with open(out_path, "a", encoding="utf-8") as fh:
+                fh.write(f"core_isa={'true' if core_isa else 'false'}\n")
+                fh.write(f"threads_isa={'true' if threads_isa else 'false'}\n")
+
+        if ref_name in ("main", "next"):
+            emit(True, True, f"protected branch {ref_name}")
+            raise SystemExit(0)
+
+        diff_base = base_sha
+        if not diff_base:
+            subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "origin", "next"], check=False)
+            r = subprocess.run(["git", "merge-base", "origin/next", "HEAD"], capture_output=True, text=True)
+            diff_base = r.stdout.strip() if r.returncode == 0 else ""
+
+        if not diff_base:
+            emit(True, True, "fail-closed: could not determine diff base")
+            raise SystemExit(0)
+
+        r = subprocess.run(["git", "diff", "--name-only", f"{diff_base}..HEAD"], capture_output=True, text=True)
+        if r.returncode != 0:
+            emit(True, True, "fail-closed: git diff failed")
+            raise SystemExit(0)
+
+        paths = [p.strip() for p in r.stdout.splitlines() if p.strip()]
+        if not paths:
+            emit(True, True, "fail-closed: empty diff")
+            raise SystemExit(0)
+
+        core_prefixes = ("src/", "c/", "c2sp/", "tools/verify/", "tools/release/", ".config/")
+        core_exact = {"Cargo.toml", "Cargo.lock", "build.rs", ".github/workflows/ci.yml"}
+        core_isa = any(
+            p in core_exact
+            or p.startswith(core_prefixes)
+            or (p.startswith("tools/gen_") and p.endswith(".py"))
+            for p in paths
+        )
+        threads_isa = core_isa or any(p.startswith("threads/") for p in paths)
+        emit(core_isa, threads_isa, f"{len(paths)} changed path(s)")
+        PY
+      env:
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+
   # Every crate in the tree formatted by rustfmt.toml at the root.
   rustfmt:
     runs-on: ubuntu-latest
@@ -31,14 +98,13 @@ jobs:
     - name: cargo fmt --check, in each crate
       run: for d in $(git ls-files '*Cargo.toml' | xargs -n1 dirname); do (cd "$d" && cargo fmt --all -- --check) || exit 1; done
 
-  # Both locked resolutions — the release workspace
-  # (tools/release/Cargo.lock) and standalone b3sum (b3sum/Cargo.lock) —
-  # under every feature, against the policy (deny.toml: advisories, yanked
-  # versions, sources, licences) and the audits (tools/release/supply-chain/:
-  # a published audit or a recorded exemption for each version); and no
-  # package taken by path but the four. CONTRIBUTING.md, "The dependency
-  # policy". Both tools are fetched by their hashes, and the release's cargo
-  # reads the locks.
+  # The locked release workspace (tools/release/workspace.toml and
+  # tools/release/Cargo.lock) under every feature, against the policy
+  # (deny.toml: advisories, yanked versions, sources, licences) and the audits
+  # (tools/release/supply-chain/: a published audit or a recorded exemption for
+  # each version); and no package taken by path but the five workspace crates.
+  # CONTRIBUTING.md, "The dependency policy". Both tools are fetched by their
+  # hashes, and the release's cargo reads the lock.
   dependency_policy:
     name: "dependency policy (cargo-deny, cargo-vet)"
     runs-on: ubuntu-latest
@@ -93,10 +159,8 @@ jobs:
     # via tools/ci-locked.sh.
     - run: sh tools/ci-locked.sh nextest run -p blake3-servil-core
     - run: sh tools/ci-locked.sh test --doc -p blake3-servil-core
-    # no_std library checks (--lib leaves #[cfg(test)] off so dead-code
-    # warnings surface under -D warnings) and no_std tests.
-    - run: sh tools/ci-locked.sh check -p blake3-servil-core --lib --no-default-features
-    - run: sh tools/ci-locked.sh nextest run -p blake3-servil-core --no-default-features
+    # --lib leaves #[cfg(test)] off so dead-code warnings surface under -D warnings.
+    - run: sh tools/ci-locked.sh check -p blake3-servil-core --lib
     - name: Make sure enabling LTO via CFLAGS doesn't break the build.
       run: sh tools/ci-locked.sh build -p blake3-servil-core --tests
       env:
@@ -112,43 +176,221 @@ jobs:
     # Test vectors.
     - name: test vectors
       run: sh tools/ci-locked.sh nextest run -p test_vectors
-    # The C API (capi/: b3.h over the crate).
-    - name: C API
-      run: sh tools/ci-locked.sh nextest run -p blake3-servil-c --release
-      env:
-        CARGO_PROFILE_RELEASE_PANIC: abort
 
-  b3sum_tests:
-    name: b3sum ${{ matrix.target.name }} ${{ matrix.channel }}
-    runs-on: ${{ matrix.target.os }}
+    # Bare-metal no_std targets (#595): verify both x86_64-unknown-none and
+    # aarch64-unknown-none build cleanly with -D warnings and zero undefined
+    # libc/std/alloc symbols.
+    - name: bare-metal no_std targets (x86_64-unknown-none, aarch64-unknown-none)
+      run: |
+        rustup target add x86_64-unknown-none aarch64-unknown-none
+        rustup component add llvm-tools
+        llvm_nm="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/{print $2}')/bin/llvm-nm"
+        test -x "$llvm_nm"
+        for target in x86_64-unknown-none aarch64-unknown-none; do
+          rlib=$(sh tools/ci-locked.sh build -p blake3-servil-core --release --lib --target "$target" --message-format=json \
+            | python3 -c 'import json,sys; print([f for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="blake3_servil_core" for f in m.get("filenames",[]) if f.endswith(".rlib")][-1])')
+          test -f "$rlib" || { echo "missing $rlib" >&2; exit 1; }
+          syms=$("$llvm_nm" -u "$rlib" | awk '$1 == "U" {print $2}' | sort -u)
+          test -n "$syms" || { echo "llvm-nm -u returned no symbols for $rlib" >&2; exit 1; }
+          bad=$(printf '%s\n' "$syms" \
+            | grep -Ev '^(_ZN|_R|blake3_servil_|anon\.)|^(memcpy|memmove|memset|memcmp|bcmp|__rust_probestack)$' || true)
+          test -z "$bad" || { echo "unexpected undefined bare-metal symbols for $target: $bad" >&2; exit 1; }
+        done
+
+  windows_tier2:
+    # Tier 2: Windows x86-64 MSVC full native test suite (core + threads +
+    # test_vectors + doctests + Windows guard pages + Windows fail-stop), plus
+    # zero-C-compiler cross-compile checks for x86_64-pc-windows-gnu and
+    # aarch64-pc-windows-msvc. Same proved assembly kernels and correctness bar
+    # as Tier 1; best-effort speed (no native Windows timing gate).
+    name: "Windows Tier 2 (x86-64 MSVC + GNU/Arm64 build)"
+    needs: scope
+    if: needs.scope.outputs.threads_isa == 'true'
+    runs-on: windows-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # x86 alone: the AArch64 builds run on the VM and the Mac
-        # (tools/check-builds.sh and the suites), where the x86 feature
-        # flags below would build the same code each time.
-        target: [
-          { "os": "ubuntu-latest",    "toolchain": "x86_64-unknown-linux-gnu",  "name": "Linux GNU" }
-        ]
-        channel: ["stable", "nightly"]
-
+    defaults:
+      run:
+        shell: bash
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-    - run: sh tools/ci-rust.sh ${{ matrix.channel }}
+    - run: sh tools/ci-rust.sh stable
     - run: sh tools/ci-tools.sh nextest
-    # Test b3sum (locked against b3sum/Cargo.lock, gated by dependency_policy).
-    - name: test b3sum
-      run: cargo nextest run --locked
-      working-directory: ./b3sum
-    - name: test b3sum --no-default-features
-      run: cargo nextest run --locked --no-default-features
-      working-directory: ./b3sum
-    - name: Make sure enabling LTO via CFLAGS doesn't break the build.
-      run: cargo build --locked
+    - run: sh tools/ci-locked.sh check -p blake3-servil-core --lib
+    - run: sh tools/ci-locked.sh nextest run -p blake3-servil-core --no-fail-fast
+    - run: sh tools/ci-locked.sh nextest run -p blake3-servil-core --release --no-fail-fast
+    - run: sh tools/ci-locked.sh test --doc -p blake3-servil-core
+    - name: threads
+      run: |
+        sh tools/ci-locked.sh nextest run -p blake3-servil -P ci --no-fail-fast
+        sh tools/ci-locked.sh nextest run -p blake3-servil -P ci --release
+        sh tools/ci-locked.sh test --doc -p blake3-servil
+    - name: test vectors
+      run: sh tools/ci-locked.sh nextest run -p test_vectors
+    - name: cross-target zero-CC build (x86_64-pc-windows-gnu, aarch64-pc-windows-msvc)
+      run: |
+        rustup target add x86_64-pc-windows-gnu aarch64-pc-windows-msvc
+        for target in x86_64-pc-windows-gnu aarch64-pc-windows-msvc; do
+          CC=/nonexistent/cc sh tools/ci-locked.sh build -p blake3-servil-core --release --lib --target "$target"
+          CC=/nonexistent/cc sh tools/ci-locked.sh build -p blake3-servil --release --lib --target "$target"
+        done
+
+  riscv64_tier2:
+    # Tier 2 (#598): RISC-V correctness under QEMU user emulation plus the
+    # bare-metal no_std build on core/ASM/verifier/CI changes. Correctness only, never timing:
+    # Tier 2 carries the same proof/test/audit bar as Tier 1 with honest
+    # best-effort speed and no native timing gate. The scalar kernel is
+    # pure RV64I (rotates emulated), so no extension detection is required.
+    name: "RISC-V Tier 2 (QEMU rv64 + bare-metal no_std)"
+    needs: scope
+    if: needs.scope.outputs.core_isa == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+    - run: sh tools/ci-rust.sh stable
+    - run: sh tools/ci-tools.sh nextest
+    # QEMU 11.1.2, Debian's static build, pinned by its SHA-256 and BLAKE3
+    # hashes (same pin as the AArch64 jobs, amd64 host build).
+    - name: QEMU 11.1.2
+      run: |
+        curl -sSfLO --retry 3 https://snapshot.debian.org/archive/debian/20261115T000000Z/pool/main/q/qemu/qemu-user_11.1.2+ds-3_amd64.deb
+        echo "4bacc2bf647f1756c5f08e7f146161d3eeef9d9f53e5d6412d1b3daca0c93655  qemu-user_11.1.2+ds-3_amd64.deb" | sha256sum -c
+        test "$(python3 tools/blake3_ref.py qemu-user_11.1.2+ds-3_amd64.deb)" = "fcd22eae98b56cbaecc5453e3907b84e4cf5710dd714f71148157328a7f286a2  qemu-user_11.1.2+ds-3_amd64.deb"
+        ar x qemu-user_11.1.2+ds-3_amd64.deb data.tar.xz && tar xJf data.tar.xz ./usr/bin/qemu-riscv64
+        sudo install usr/bin/qemu-riscv64 /usr/local/bin/qemu-riscv64 && qemu-riscv64 --version
+    - run: rustup target add riscv64gc-unknown-linux-musl riscv64imac-unknown-none-elf
+    # The self_test::stops subprocess tests re-exec the test binary directly
+    # (Command::new(current_exe)), which an x86-64 host cannot do for a riscv64
+    # ELF without binfmt; that stop behavior is architecture-independent and is
+    # exercised natively by the x86-64 and AArch64 jobs, so it is filtered here.
+    - name: core lib tests, as rv64 scalar (QEMU)
+      run: sh tools/ci-locked.sh nextest run -p blake3-servil-core --lib --tests --target riscv64gc-unknown-linux-musl -E 'not test(self_test::stops) and not test(test_a_waiting_thread_takes_the_verdict)'
       env:
-        CFLAGS: -flto
-      working-directory: ./b3sum
+        RUSTFLAGS: "-C target-feature=+crt-static"
+        CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER: "qemu-riscv64 -cpu rv64"
+        BLAKE3_EMULATED: 1
+    - name: core lib tests, as rv64 Zve32x VLEN=128 (QEMU, integer-only RVV 1.0)
+      run: sh tools/ci-locked.sh nextest run -p blake3-servil-core --lib --tests --target riscv64gc-unknown-linux-musl -E 'not test(self_test::stops) and not test(test_a_waiting_thread_takes_the_verdict)'
+      env:
+        RUSTFLAGS: "-C target-feature=+crt-static"
+        CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER: "qemu-riscv64 -cpu rv64,zve32x=true,vlen=128"
+        BLAKE3_EMULATED: 1
+    - name: core lib tests, as RVA23 Zve32x+Zvkb VLEN=256 (QEMU)
+      run: sh tools/ci-locked.sh nextest run -p blake3-servil-core --lib --tests --target riscv64gc-unknown-linux-musl -E 'not test(self_test::stops) and not test(test_a_waiting_thread_takes_the_verdict)'
+      env:
+        RUSTFLAGS: "-C target-feature=+crt-static"
+        CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER: "qemu-riscv64 -cpu rva23u64,vlen=256"
+        BLAKE3_EMULATED: 1
+    - name: RVV VLEN boundary checks (VLEN=64 scalar fallback, VLEN=512 16-lane, VLEN=1024 16-lane cap)
+      run: |
+        for cpu in "rv64,zve32x=true,vlen=64" "rva23u64,vlen=512" "rva23u64,vlen=1024"; do
+          echo "=== QEMU -cpu $cpu ==="
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER="qemu-riscv64 -cpu $cpu" \
+            sh tools/ci-locked.sh nextest run -p blake3-servil-core --lib --target riscv64gc-unknown-linux-musl \
+              -E 'test(rvv_dispatch_and_fail_closed_match_scalar) or test(fixed_chains_match_official) or test(varlen_chains_match_official) or test(test_hash_many)'
+        done
+      env:
+        RUSTFLAGS: "-C target-feature=+crt-static"
+        CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        BLAKE3_EMULATED: 1
+    - name: bare-metal no_std target (riscv64imac-unknown-none-elf)
+      run: |
+        rustup component add llvm-tools
+        llvm_nm="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/{print $2}')/bin/llvm-nm"
+        test -x "$llvm_nm"
+        rlib=$(sh tools/ci-locked.sh build -p blake3-servil-core --release --lib --target riscv64imac-unknown-none-elf --message-format=json \
+          | python3 -c 'import json,sys; print([f for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="blake3_servil_core" for f in m.get("filenames",[]) if f.endswith(".rlib")][-1])')
+        test -f "$rlib" || { echo "missing $rlib" >&2; exit 1; }
+        syms=$("$llvm_nm" -u "$rlib" | awk '$1 == "U" {print $2}' | sort -u)
+        test -n "$syms" || { echo "llvm-nm -u returned no symbols for $rlib" >&2; exit 1; }
+        bad=$(printf '%s\n' "$syms" \
+          | grep -Ev '^(_ZN|_R|blake3_servil_|anon\.)|^(memcpy|memmove|memset|memcmp|bcmp|__rust_probestack)$' || true)
+        test -z "$bad" || { echo "unexpected undefined bare-metal symbols for riscv64imac-unknown-none-elf: $bad" >&2; exit 1; }
+    - name: RV64I + RVV (Zve32x/Zvkb) generator byte-match, Z3 formal proof, and QEMU model cross-check (LLVM 18)
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y --no-install-recommends clang lld
+        clang --version | head -n 1
+        python3 tools/gen_riscv_scalar.py | cmp - c/blake3_scalar_riscv64.S
+        python3 tools/gen_riscv_rvv.py | cmp - c/blake3_rvv_riscv64.S
+        llvm_bin="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/{print $2}')/bin"
+        url="https://files.pythonhosted.org/packages/04/bd/0f7c575074092d7606751245a1e3577cf5ab922c2a59389f39c4f037c749/z3_solver-5.4.1.0-py3-none-manylinux_2_27_x86_64.whl"
+        curl -sSfL --retry 3 -o "$RUNNER_TEMP/z3.whl" "$url"
+        echo "e680ce083683abca5d07c3e55c2f620ff9a29cb91c548eeeea27ae29e8060522  $RUNNER_TEMP/z3.whl" | sha256sum -c
+        test "$(python3 tools/blake3_ref.py "$RUNNER_TEMP/z3.whl")" = "17da9aa2b71726d8805fe4dba2c98d74a7e8f61d3db7b7bf829dd7f6a8f6acde  $RUNNER_TEMP/z3.whl"
+        python3 -m zipfile -e "$RUNNER_TEMP/z3.whl" "$RUNNER_TEMP/z3"
+        RISCV_REQUIRE_ASM_TESTS=1 PATH="$llvm_bin:$PATH" PYTHONPATH="$RUNNER_TEMP/z3" python3 -m unittest discover -s tools/verify -t tools/verify -p test_riscv.py
+        PATH="$llvm_bin:$PATH" PYTHONPATH="$RUNNER_TEMP/z3" python3 tools/verify/prove_riscv.py
+        PATH="$llvm_bin:$PATH" PYTHONPATH="$RUNNER_TEMP/z3" python3 tools/verify/cross_check_riscv.py 20
+
+  cortex_m_tier2:
+    # Tier 2 (#616): Arm Cortex-M (Armv8-M Mainline & Armv8.1-M) correctness
+    # under QEMU semihosting on both mps2-an505 (Cortex-M33, soft-float) and
+    # mps3-an547 (Cortex-M55, hard-float), bare-metal llvm-nm symbol check,
+    # Z3 formal proof of c/blake3_scalar_thumbv8m.S, and QEMU instruction-model
+    # cross-check. Correctness only, never timing.
+    name: "Arm Cortex-M Tier 2 (QEMU mps2-an505/mps3-an547 + Z3 proof)"
+    needs: scope
+    if: needs.scope.outputs.core_isa == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+    - run: sh tools/ci-rust.sh stable
+    - name: install qemu-system-arm and clang
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -y --no-install-recommends qemu-system-arm clang
+        qemu-system-arm --version | head -n 1
+    - name: bare-metal no_std builds & undefined-symbol checks (thumbv8m.main-none-eabi{,hf}, scalar + Helium MVE)
+      run: |
+        rustup target add thumbv8m.main-none-eabi thumbv8m.main-none-eabihf
+        rustup component add llvm-tools
+        llvm_nm="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/{print $2}')/bin/llvm-nm"
+        test -x "$llvm_nm"
+        check_rlib() {
+          target=$1; flags=$2; dir=$3
+          rlib=$(CARGO_TARGET_DIR="$PWD/$dir" RUSTFLAGS="$flags" sh tools/ci-locked.sh build -p blake3-servil-core --release --lib --target "$target" --message-format=json \
+            | python3 -c 'import json,sys; print([f for line in sys.stdin if (m:=json.loads(line)).get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="blake3_servil_core" for f in m.get("filenames",[]) if f.endswith(".rlib")][-1])')
+          test -f "$rlib" || { echo "missing $rlib" >&2; exit 1; }
+          syms=$("$llvm_nm" -u "$rlib" | awk '$1 == "U" {print $2}' | sort -u)
+          test -n "$syms" || { echo "llvm-nm -u returned no symbols for $rlib" >&2; exit 1; }
+          bad=$(printf '%s\n' "$syms" \
+            | grep -Ev '^(_ZN|_R|blake3_servil_|anon\.|__aeabi_)|^(memcpy|memmove|memset|memcmp|bcmp)$' || true)
+          test -z "$bad" || { echo "unexpected undefined bare-metal symbols for $target ($flags): $bad" >&2; exit 1; }
+        }
+        check_rlib thumbv8m.main-none-eabi "-D warnings" target/cm-sym-eabi
+        check_rlib thumbv8m.main-none-eabihf "-D warnings" target/cm-sym-eabihf
+        check_rlib thumbv8m.main-none-eabihf "-D warnings -C target-cpu=cortex-m55" target/cm-sym-m55
+    - name: QEMU mps2-an505 (Cortex-M33) & mps3-an547 (Cortex-M55 scalar + Helium MVE) bare-metal suite
+      run: |
+        CORTEX_M_BOARD=an505 cargo build --release --offline --manifest-path tools/cortex_m_test/Cargo.toml --target thumbv8m.main-none-eabi --target-dir target/cm-an505
+        timeout 60 qemu-system-arm -machine mps2-an505 -cpu cortex-m33 -nographic -monitor none -serial none \
+          -semihosting-config enable=on,target=native \
+          -kernel target/cm-an505/thumbv8m.main-none-eabi/release/cortex-m-test
+        CORTEX_M_BOARD=an547 cargo build --release --offline --manifest-path tools/cortex_m_test/Cargo.toml --target thumbv8m.main-none-eabihf --target-dir target/cm-an547
+        timeout 60 qemu-system-arm -machine mps3-an547 -cpu cortex-m55 -nographic -monitor none -serial none \
+          -semihosting-config enable=on,target=native \
+          -kernel target/cm-an547/thumbv8m.main-none-eabihf/release/cortex-m-test
+        CORTEX_M_BOARD=an547 CORTEX_M_EXPECT_MVE=1 RUSTFLAGS="-C target-cpu=cortex-m55" cargo build --release --offline --manifest-path tools/cortex_m_test/Cargo.toml --target thumbv8m.main-none-eabihf --target-dir target/cm-an547-mve
+        timeout 60 qemu-system-arm -machine mps3-an547 -cpu cortex-m55 -nographic -monitor none -serial none \
+          -semihosting-config enable=on,target=native \
+          -kernel target/cm-an547-mve/thumbv8m.main-none-eabihf/release/cortex-m-test
+    - name: Thumb-2 & Helium MVE generator byte-match, Z3 formal proofs, and QEMU model cross-checks
+      run: |
+        python3 tools/gen_thumb_scalar.py | cmp - c/blake3_scalar_thumbv8m.S
+        python3 tools/gen_mve.py | cmp - c/blake3_mve_thumbv8m.S
+        llvm_bin="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/{print $2}')/bin"
+        url="https://files.pythonhosted.org/packages/04/bd/0f7c575074092d7606751245a1e3577cf5ab922c2a59389f39c4f037c749/z3_solver-5.4.1.0-py3-none-manylinux_2_27_x86_64.whl"
+        curl -sSfL --retry 3 -o "$RUNNER_TEMP/z3.whl" "$url"
+        echo "e680ce083683abca5d07c3e55c2f620ff9a29cb91c548eeeea27ae29e8060522  $RUNNER_TEMP/z3.whl" | sha256sum -c
+        test "$(python3 tools/blake3_ref.py "$RUNNER_TEMP/z3.whl")" = "17da9aa2b71726d8805fe4dba2c98d74a7e8f61d3db7b7bf829dd7f6a8f6acde  $RUNNER_TEMP/z3.whl"
+        python3 -m zipfile -e "$RUNNER_TEMP/z3.whl" "$RUNNER_TEMP/z3"
+        PATH="$llvm_bin:$PATH" PYTHONPATH="$RUNNER_TEMP/z3" python3 tools/verify/prove_thumb.py
+        PATH="$llvm_bin:$PATH" PYTHONPATH="$RUNNER_TEMP/z3" python3 tools/verify/cross_check_thumb.py 40
 
   aarch64_without_sme2:
     # The AArch64 paths our machines (an M4 Max and a VM on it) never run:
@@ -156,6 +398,8 @@ jobs:
     # SHA-3 extension either (QEMU as a Cortex-A72, as in a Raspberry Pi 4
     # or a Graviton 2), whose detection then picks the plain NEON kernels.
     name: "AArch64 without SME2, and without SHA-3 (QEMU Cortex-A72)"
+    needs: scope
+    if: needs.scope.outputs.threads_isa == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     # Clang assembles the SME2 kernel, which this build carries as users'
@@ -166,8 +410,7 @@ jobs:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
     - run: sh tools/ci-rust.sh stable
     - run: sh tools/ci-tools.sh nextest cargo-c
-    - run: sh tools/ci-locked.sh check -p blake3-servil-core --lib --no-default-features
-    - run: sh tools/ci-locked.sh nextest run -p blake3-servil-core --no-default-features
+    - run: sh tools/ci-locked.sh check -p blake3-servil-core --lib
     - run: sh tools/ci-locked.sh nextest run -p blake3-servil-core --lib --tests
     - name: threads
       run: sh tools/ci-locked.sh nextest run -p blake3-servil -P ci --lib --tests --no-fail-fast
@@ -181,8 +424,7 @@ jobs:
       run: |
         curl -sSfLO --retry 3 https://snapshot.debian.org/archive/debian/20261115T000000Z/pool/main/q/qemu/qemu-user_11.1.2+ds-3_arm64.deb
         echo "e278d393447a97b548728918af8e395a33086f5b7100138e38cf06a41766612e  qemu-user_11.1.2+ds-3_arm64.deb" | sha256sum -c
-        echo "7c3f49bb0945cf7e2148480118a34dc34ef1641cf5f83f0137996b78f2202945  qemu-user_11.1.2+ds-3_arm64.deb" > qemu.b3
-        cargo run -q --release --locked --manifest-path b3sum/Cargo.toml -- -c qemu.b3
+        test "$(python3 tools/blake3_ref.py qemu-user_11.1.2+ds-3_arm64.deb)" = "7c3f49bb0945cf7e2148480118a34dc34ef1641cf5f83f0137996b78f2202945  qemu-user_11.1.2+ds-3_arm64.deb"
         ar x qemu-user_11.1.2+ds-3_arm64.deb data.tar.xz && tar xJf data.tar.xz ./usr/bin/qemu-aarch64
         sudo install usr/bin/qemu-aarch64 /usr/local/bin/qemu-aarch64 && qemu-aarch64 --version
     - run: sh tools/ci-locked.sh nextest run -p blake3-servil-core --lib --tests
@@ -196,16 +438,14 @@ jobs:
       env:
         CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -cpu cortex-a72
         BLAKE3_EMULATED: 1
-    - name: C API
-      run: sh tools/ci-locked.sh nextest run -p blake3-servil-c --release
-      env:
-        CARGO_PROFILE_RELEASE_PANIC: abort
 
   aarch64_sme2_qemu:
     # Exercise Linux AArch64 SME2 detection, startup self-test, assembly
     # kernels (512-bit SVL), and thread-pool paths under QEMU user emulation
-    # on every PR (#412, #465). Correctness only (not timing).
+    # on core/threads/ASM changes (#412, #465). Correctness only (not timing).
     name: "AArch64 Linux SME2 (QEMU 512-bit SVL)"
+    needs: scope
+    if: needs.scope.outputs.threads_isa == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
@@ -218,8 +458,7 @@ jobs:
       run: |
         curl -sSfLO --retry 3 https://snapshot.debian.org/archive/debian/20261115T000000Z/pool/main/q/qemu/qemu-user_11.1.2+ds-3_arm64.deb
         echo "e278d393447a97b548728918af8e395a33086f5b7100138e38cf06a41766612e  qemu-user_11.1.2+ds-3_arm64.deb" | sha256sum -c
-        echo "7c3f49bb0945cf7e2148480118a34dc34ef1641cf5f83f0137996b78f2202945  qemu-user_11.1.2+ds-3_arm64.deb" > qemu.b3
-        cargo run -q --release --locked --manifest-path b3sum/Cargo.toml -- -c qemu.b3
+        test "$(python3 tools/blake3_ref.py qemu-user_11.1.2+ds-3_arm64.deb)" = "7c3f49bb0945cf7e2148480118a34dc34ef1641cf5f83f0137996b78f2202945  qemu-user_11.1.2+ds-3_arm64.deb"
         ar x qemu-user_11.1.2+ds-3_arm64.deb data.tar.xz && tar xJf data.tar.xz ./usr/bin/qemu-aarch64
         sudo install usr/bin/qemu-aarch64 /usr/local/bin/qemu-aarch64 && qemu-aarch64 --version
     - name: verify QEMU reports Linux SME2 (512-bit SVL)
@@ -241,21 +480,20 @@ jobs:
         qemu-aarch64 -cpu max,sme-default-vector-length=64 /tmp/check_sme2
     - name: core, as Linux SME2 (512-bit SVL)
       run: |
-        # Exclude ffi_output::tests::self_test_aborts_on_wrong_output from the
-        # outer runner only because its `Command::new(current_exe())` child runs
-        # natively on this arm64 host (without QEMU SME2); verify the SME2
-        # fail-stop child directly under QEMU SME2 right below.
-        sh tools/ci-locked.sh nextest run -p blake3-servil-core --lib --tests --no-fail-fast \
-          -E 'not test(ffi_output::tests::self_test_aborts_on_wrong_output)'
+        sh tools/ci-locked.sh nextest run -p blake3-servil-core --lib --tests --no-fail-fast
+        # `Command::new(current_exe())` children run natively on the arm64 host
+        # (without QEMU SME2), so verify the SME2 startup fail-stop case (case 2:
+        # 17x64 B batch on the SME2 streaming matrix unit) directly under QEMU SME2.
         bin=$(sh tools/ci-locked.sh test -p blake3-servil-core --lib --no-run --message-format=json \
           | python3 -c 'import json,sys; print([j["executable"] for line in sys.stdin if (j:=json.loads(line)).get("executable") and j.get("target",{}).get("kind")==["lib"]][-1])')
         set +e
-        out=$(BLAKE3_SERVIL_TEST_ARM_OUTPUT_FAIL=sme2 qemu-aarch64 -cpu max,sme-default-vector-length=64 "$bin" --exact ffi_output::tests::self_test_aborts_on_wrong_output --nocapture 2>&1)
+        out=$(BLAKE3_SERVIL_TEST_WRONG_CASE=2 qemu-aarch64 -cpu max,sme-default-vector-length=64 "$bin" --exact self_test::stops::test_a_wrong_digest_in_any_case_stops_the_process --nocapture 2>&1)
         rc=$?
         set -e
         echo "$out"
-        test "$rc" -ne 0
-        echo "$out" | grep -q "SME2 keyed chunks"
+        test "$rc" -eq 134
+        echo "$out" | grep -q "self-test failed: case 2,"
+        echo "$out" | grep -q "(platform SME2)"
       env:
         CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -cpu max,sme-default-vector-length=64
         BLAKE3_EMULATED: 1
@@ -264,22 +502,18 @@ jobs:
       env:
         CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -cpu max,sme-default-vector-length=64
         BLAKE3_EMULATED: 1
-
-  capi_macos:
-    name: "C API on macOS (installed consumers)"
-    runs-on: macos-latest
-    steps:
-    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-    - run: sh tools/ci-rust.sh stable
-    - run: sh tools/ci-tools.sh nextest cargo-c
-    # no_std checks on Apple Silicon under -D warnings (without #[cfg(test)]).
-    - run: sh tools/ci-locked.sh check -p blake3-servil-core --lib --no-default-features
-    # The same installed-consumer test as on Linux: shared and static
-    # installations, pkg-config flags, C11 and C++11 callers.
-    - name: C API
-      run: sh tools/ci-locked.sh nextest run -p blake3-servil-c --release
-      env:
-        CARGO_PROFILE_RELEASE_PANIC: abort
+    - name: SME2 instruction model cross-check (QEMU 512-bit SVL)
+      run: |
+        rustup component add llvm-tools
+        llvm_bin="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/{print $2}')/bin"
+        url="https://files.pythonhosted.org/packages/bc/74/b35af120d12a6a6d9f63bb607e0251b15f86f08843e6728c801973925055/z3_solver-5.4.1.0-py3-none-manylinux_2_38_aarch64.whl"
+        curl -sSfL --retry 3 -o "$RUNNER_TEMP/z3.whl" "$url"
+        echo "f056cb9714bb7c56ad7d25d86786b5a42c8a3c80e68b11f39af5f469b5366395  $RUNNER_TEMP/z3.whl" | sha256sum -c
+        test "$(python3 tools/blake3_ref.py "$RUNNER_TEMP/z3.whl")" = "683ae0f58574f325f013a45cb079c8374d9b2920c46ed624b2caca4892f8f7d3  $RUNNER_TEMP/z3.whl"
+        python3 -m zipfile -e "$RUNNER_TEMP/z3.whl" "$RUNNER_TEMP/z3"
+        PATH="$llvm_bin:$PATH" PYTHONPATH="$RUNNER_TEMP/z3" \
+          CROSS_CHECK_SME_RUNNER="qemu-aarch64 -cpu max,sme-default-vector-length=64" \
+          python3 tools/verify/cross_check_sme.py 40
 
   # The oldest GCC supported (CONTRIBUTING.md): Debian 12's, the oldest in a
   # supported distribution (Debian 11's support ended in August 2026). Older compilers are unsupported (GCC 5.4's
@@ -299,7 +533,7 @@ jobs:
           cat /proc/cpuinfo
           curl --proto "=https" --tlsv1.2 -sSfL -o /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
           echo "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  /tmp/rustup-init" | sha256sum -c
-          chmod +x /tmp/rustup-init && /tmp/rustup-init -y --profile minimal --default-toolchain "$(sed -n "s/^rustc //p" /work/tools/b3sum-release.toolchain)" && rm /tmp/rustup-init
+          chmod +x /tmp/rustup-init && /tmp/rustup-init -y --profile minimal --default-toolchain "$(sed -n "s/^rustc //p" /work/tools/release.toolchain)" && rm /tmp/rustup-init
           sh tools/ci-tools.sh nextest
           export CARGO=~/.cargo/bin/cargo
           sh tools/ci-locked.sh nextest run -p blake3-servil-core
@@ -317,6 +551,8 @@ jobs:
   # unmodified redistribution.
   x86_widths:
     name: "x86-64 as ${{ matrix.cpu.name }} (Intel SDE)"
+    needs: scope
+    if: needs.scope.outputs.threads_isa == 'true'
     # Ubuntu 24.04, not the latest: 26.04's C library on GitHub's image
     # refuses a CPU without AVX2 ("CPU does not support x86-64-v3"), so
     # nothing there can run as a Nehalem.
@@ -345,10 +581,9 @@ jobs:
       run: |
         curl -sSfL -o sde.tar.xz https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz
         echo "f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0  sde.tar.xz" | sha256sum -c
-        echo "22b6383cfadc97177e0bf3e432ca339a734222b53fb8c00d4a6e51797d96f27f  sde.tar.xz" > sde.b3
-        cargo run -q --release --locked --manifest-path b3sum/Cargo.toml -- -c sde.b3
+        test "$(python3 tools/blake3_ref.py sde.tar.xz)" = "22b6383cfadc97177e0bf3e432ca339a734222b53fb8c00d4a6e51797d96f27f  sde.tar.xz"
         mkdir "$RUNNER_TEMP/sde" && tar xJf sde.tar.xz -C "$RUNNER_TEMP/sde" --strip-components=1
-        rm sde.tar.xz sde.b3
+        rm sde.tar.xz
         "$RUNNER_TEMP/sde/sde64" -version | head -n 1
     - if: matrix.cpu.suite != 'threads'
       run: sh tools/ci-locked.sh nextest run -p blake3-servil-core --release --lib --tests --no-run
@@ -367,6 +602,8 @@ jobs:
 
   x86_model:
     name: "the x86-64 proofs' model against the CPU"
+    needs: scope
+    if: needs.scope.outputs.core_isa == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -374,19 +611,32 @@ jobs:
     # GitHub's runners vary: the AVX-512 forms are checked on those that
     # have AVX-512, and this line says which this one is.
     - run: grep -o -w 'avx512f\|avx512vl\|avx2\|sse4_1' /proc/cpuinfo | sort -u
-    # In the container releases are built in, with LLVM 18 from the day of
-    # Ubuntu's archive the toolchain file names (GitHub's image has no
-    # llvm-objdump): what the check installs is the same on every run.
-    # ca-certificates comes first, from the archive of the day, as in
-    # tools/b3sum-release-container.sh: the snapshot is served over HTTPS.
+    # In the digest-pinned Ubuntu 26.04 container from tools/release.toolchain
+    # (GitHub's image has no llvm-objdump). Install packages from signed
+    # archive.ubuntu.com rather than snapshot.ubuntu.com (which throttles to
+    # ~60 KB/s with 503s and repeatedly timed out this 30-minute job on
+    # cold-cache branches). apt still verifies every package against Ubuntu's
+    # signed Release/Packages indexes, and pip --require-hashes verifies z3.
+    - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          /tmp/x86-model-apt
+          /tmp/x86-model-pip
+        key: x86-model-v2-${{ hashFiles('tools/release.toolchain') }}-z3-5.4.1.0
     - run: |
+        mkdir -p /tmp/x86-model-apt /tmp/x86-model-pip
         printf '%s\n' \
           'z3-solver==5.4.1.0 \' \
           '  --hash=sha256:e680ce083683abca5d07c3e55c2f620ff9a29cb91c548eeeea27ae29e8060522 \' \
           '  --hash=sha256:f2c745d1623128400c208d875fba741ccd88f061cb89b5661a9f2169eb24b110' \
           > /tmp/z3.req
-        docker run --rm -v "$PWD":/src -v /tmp/z3.req:/tmp/z3.req:ro -w /src "$(sed -n 's/^image //p' tools/b3sum-release.toolchain)" sh -euc '
-          snapshot=$(sed -n "s/^apt-snapshot //p" tools/b3sum-release.toolchain)
+        docker run --rm \
+          -v "$PWD":/src \
+          -v /tmp/z3.req:/tmp/z3.req:ro \
+          -v /tmp/x86-model-apt:/var/cache/apt/archives \
+          -v /tmp/x86-model-pip:/root/.cache/pip \
+          -w /src "$(sed -n 's/^image //p' tools/release.toolchain)" sh -euc '
+          rm -f /etc/apt/apt.conf.d/docker-clean
           export DEBIAN_FRONTEND=noninteractive
           apt="apt-get -q -o Acquire::Retries=5 -o Acquire::http::Timeout=30"
           retry() {
@@ -399,18 +649,18 @@ jobs:
             done
           }
           retry $apt update
-          retry $apt install -y --no-install-recommends ca-certificates
-          retry $apt update --snapshot "$snapshot"
-          retry $apt install -y --no-install-recommends --snapshot "$snapshot" python3 python3-pip gcc libc6-dev llvm-18 lld-18 clang-18
+          retry $apt install -y --no-install-recommends ca-certificates python3 python3-pip gcc libc6-dev llvm-18 lld-18 clang-18
           pip install --break-system-packages --require-hashes -r /tmp/z3.req
+          rm -rf /var/cache/apt/archives/partial /var/cache/apt/archives/lock
+          chmod -R a+rX /var/cache/apt/archives /root/.cache/pip
           python3 tools/verify/cross_check_x86.py'
 
-  b3sum_release_build:
-    # b3sum's release binary, built as a release builds it
-    # (tools/b3sum-release.sh): for a version commit, the second build
+  crates_release_build:
+    # The three published library crates, packaged as a release packages them
+    # (tools/crates-release.sh): for a version commit, the second build
     # that tools/release-check.py compares ours with, byte for byte; for
     # every other commit, the proof that the script still works.
-    name: b3sum release build
+    name: crates release build
     strategy:
       fail-fast: false
       matrix:
@@ -422,10 +672,11 @@ jobs:
       with:
         # The commit and its parent: a version commit names its parent.
         fetch-depth: 2
-    - run: docker run --rm -e B3SUM_RELEASE_ANY_COMMIT=1 -v "$PWD":/src -w /src "$(sed -n 's/^image //p' tools/b3sum-release.toolchain)" sh tools/b3sum-release-container.sh
+    - run: sh tools/ci-rust.sh stable
+    - run: RELEASE_ANY_COMMIT=1 sh tools/crates-release.sh --no-verify
     - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
-        name: b3sum-${{ runner.arch }}
+        name: crates-${{ runner.arch }}
         path: dist/
 
   python_tools:
@@ -434,9 +685,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        # The system's CPython, and PyPy: it has no reference counts, so a file
-        # left unclosed stays unwritten, and it lacks some of CPython's os calls.
+        # The system's CPython on Linux + macOS, and PyPy on Linux (PyPy has no
+        # reference counts, so unclosed files stay unwritten; Linux covers PyPy
+        # without paying the redundant ~4 min macOS PyPy run).
         python: [python3, pypy3]
+        exclude:
+          - os: macos-latest
+            python: pypy3
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -476,7 +731,7 @@ jobs:
       run: |
         set -eu
         ${{ matrix.python }} --version
-        for d in tools tools/runner tools/mutants tools/tests; do
+        for d in tools tools/runner tools/tests; do
           echo "=== $d ==="
           ${{ matrix.python }} -W default -m unittest discover -s "$d" -t "$d" -p 'test_*.py' -v
         done

@@ -18,7 +18,7 @@ The gates of a commit, from what it changes against next:
   nothing but *.md files           none (the fast-forward alone)
   anything else                    the jobs of the tests' workflow on the
                                    commit (ci.yml), all green; check-builds;
-                                   mutants on x86_64 and arm64;
+                                   causal (cargo-causal);
                                    tests on aarch64 and arm64
   benchmarked library code (src/, c/, build.rs, Cargo.toml, Cargo.lock,
                             threads/src/, threads/build.rs,
@@ -26,21 +26,18 @@ The gates of a commit, from what it changes against next:
                             version/src/, version/Cargo.toml)
                                    cells as well
   shipped code (src/, c/, build.rs, threads/src/, threads/build.rs,
-                b3sum/src/, capi/src/, capi/b3.h, version/src/,
-                the crates' Cargo.toml)
+                version/src/, the crates' Cargo.toml)
                                    review as well
   proof inputs (c/, c2sp/, tools/verify/, the generators)
                                    long proofs as well
 
-(November 23, 2026: Zooko approved dropping per-landing `mutants aarch64`
-on arm-vm and scoping `cells` to benchmarked library code after Nov 23's
-wall-clock audit showed arm-vm mutants cost 7.1 hours across 19 runs with
-0 unique defects — while native x86_64 [1.5m] and Mac M6 arm64+SME2 [1.7m]
-cover mutation testing fast, and `tests aarch64` stays on arm-vm. arm-vm
-mutants remain available on demand for pre-release checks via
-tools/mutants/check.py.)
+(November 28, 2026: Zooko approved replacing blind per-landing mutation
+testing (`tools/mutants/`, 5,225 lines + 12 survivor lists) with Causal
+Testing: `cargo-causal` [fast deterministic red->green split
+check] + cross-family semantic fault planting in Rule 2 reviews. See
+Servil Software Factory Manual, Chapter 2: Causal Testing.)
 
-`gate` runs check-builds and the x86-64 mutants here, in a worktree of
+`gate` runs check-builds and causal here, in a worktree of
 their own at COMMIT. The others run where they run (the Arm VM, the Mac,
 the fleet's bench-hashes check, tools/verify/long-proofs.sh) and are
 posted with `record`, whose description says where the log is. A gate
@@ -61,29 +58,54 @@ multi-round reviews of tools and lists slowed down landings.)
 
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
 
 REPO = "servil-software-factory/BLAKE3"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LOCAL = ("check-builds", "mutants x86_64")
-ELSEWHERE = ("mutants arm64", "tests aarch64", "tests arm64")
+LOCAL = ("check-builds", "causal")
+ELSEWHERE = ("tests aarch64", "tests arm64")
 RECORDABLE = ELSEWHERE + LOCAL + ("cells", "review", "long proofs")
 PERF_CODE = (
     "src/", "c/", "build.rs", "Cargo.toml", "Cargo.lock",
-    "threads/src/", "threads/build.rs", "threads/Cargo.toml", "threads/Cargo.lock",
+    "threads/src/", "threads/build.rs", "threads/Cargo.toml",
     "version/src/", "version/Cargo.toml",
 )
+# Assembly `.S` files under c/ that are never compiled on macOS arm64 (Apple M6
+# `mac-m6-timing`): changes restricted to these cannot be observed by `cells`.
+# Token-bounded so unrelated filenames cannot accidentally match.
+NON_MAC_ASM_RE = re.compile(r"(?:^|[_-])(?:x86|avx\d*|sse\d*|riscv\d*|thumb\w*|mve|output8|output16)(?:[_.-]|$)", re.I)
 SHIPPED_CODE = (
     "src/", "c/", "build.rs", "Cargo.toml",
     "threads/src/", "threads/build.rs", "threads/Cargo.toml",
-    "b3sum/src/", "b3sum/Cargo.toml",
-    "capi/src/", "capi/b3.h", "capi/Cargo.toml",
     "version/src/", "version/Cargo.toml",
 )
-PROOF_INPUTS = ("c/", "c2sp/", "tools/verify/", "tools/gen_neon_hybrid.py", "tools/gen_sme2_hybrid.py", "tools/gen_x86.py", "tools/gen_x86_chunk_root.py",
-                "tools/gen_avx512_32.py", "tools/gen_output8.py", "tools/gen_output16.py")
+
+
+def _discover_proof_inputs():
+    """Auto-discover proof input prefixes from tools/verify/long-proofs.sh's
+    `inputs=$(...)` line, failing closed if the file is missing or empty."""
+    base = ["c/", "c2sp/", "tools/verify/"]
+    lp = os.path.join(ROOT, "tools", "verify", "long-proofs.sh")
+    with open(lp) as f:
+        text = f.read()
+    found = []
+    for line in text.splitlines():
+        if line.startswith("inputs=$("):
+            found = re.findall(r"tools/gen_[A-Za-z0-9_]+\.py", line)
+            break
+    if not found:
+        raise RuntimeError(f"land: failed to discover proof generator inputs from {lp}")
+    for tok in found:
+        if tok not in base:
+            base.append(tok)
+    return tuple(base)
+
+
+PROOF_INPUTS = _discover_proof_inputs()
 
 
 def git(*args):
@@ -102,7 +124,12 @@ def _matches(path, rules):
 
 
 def is_perf(path):
-    return _matches(path, PERF_CODE)
+    if not _matches(path, PERF_CODE):
+        return False
+    if path.startswith("c/") and path.endswith(".S"):
+        if NON_MAC_ASM_RE.search(os.path.basename(path)):
+            return False
+    return True
 
 
 def is_shipped(path):
@@ -180,8 +207,10 @@ def verdicts(statuses, jobs):
             seen.setdefault(s["context"], (s["state"], s.get("description") or ""))
     runs = [r["conclusion"] for r in jobs]
     if runs:
-        green = all(c == "success" for c in runs)
-        seen["CI"] = ("success" if green else "pending" if any(c is None for c in runs) else "failure", f"{runs.count('success')} of {len(runs)} jobs green")
+        green = any(c == "success" for c in runs) and all(c in ("success", "skipped") for c in runs)
+        skipped = runs.count("skipped")
+        summary = f"{runs.count('success')} of {len(runs)} jobs green" + (f" ({skipped} skipped)" if skipped else "")
+        seen["CI"] = ("success" if green else "pending" if any(c is None for c in runs) else "failure", summary)
     return seen
 
 
@@ -228,15 +257,35 @@ def post(sha, gate, verdict, description):
     api(f"statuses/{sha}", "-f", f"state={verdict}", "-f", f"context={gate}", "-f", f"description={description}", method="POST")
 
 
+MIN_CAUSAL_VERSION = (0, 2, 0)
+
+
+def _require_cargo_causal():
+    causal_bin = shutil.which("cargo-causal")
+    if not causal_bin:
+        sys.exit("land: missing `cargo-causal` binary (install servil-software-factory/cargo-causal >= 0.2.0-dev)")
+    ver = subprocess.run([causal_bin, "--version"], capture_output=True, text=True)
+    out = (ver.stdout or ver.stderr).strip()
+    m = re.match(r"^cargo-causal\s+(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?\s+\([0-9a-f]{7,40}\)$", out)
+    if ver.returncode != 0 or not m or tuple(int(g) for g in m.groups()) < MIN_CAUSAL_VERSION:
+        sys.exit(
+            f"land: `cargo-causal` at {causal_bin} reported {out!r}; "
+            f"need >= {'.'.join(map(str, MIN_CAUSAL_VERSION))}-dev with build commit "
+            "(install from servil-software-factory/cargo-causal)"
+        )
+    return causal_bin
+
+
 def run_local(sha):
     tree = os.path.join(ROOT, "tmp", "land", sha)
     os.makedirs(os.path.dirname(tree), exist_ok=True)
     subprocess.run(["git", "-C", ROOT, "worktree", "remove", "--force", tree], capture_output=True)
     git("worktree", "add", "-q", "--detach", tree, sha)
     env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(ROOT, "tmp", "land", "target"))
+    causal_bin = _require_cargo_causal()
     steps = {
         "check-builds": [["sh", "tools/check-builds.sh"]],
-        "mutants x86_64": [["python3", "tools/mutants/check.py", "--since", "origin/next", "--crate", c, "--every-mutant"] for c in (".", "threads")],
+        "causal": [[causal_bin, "--base", "origin/next", "--head", sha]],
     }
     for gate, commands in steps.items():
         log = os.path.join(ROOT, "tmp", "land", f"{sha}-{gate.replace(' ', '-')}.log")

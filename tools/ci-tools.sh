@@ -25,6 +25,7 @@ verify_sha256() {
 
 install_nextest() {
   ver=0.9.152
+  bin=cargo-nextest
   case "$(uname -sm)" in
     "Linux x86_64")
       target=x86_64-unknown-linux-gnu
@@ -41,6 +42,11 @@ install_nextest() {
       sha=2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76
       # BLAKE3: 5a6fafdb3f1e4c18116a600ea264eaae7a615a0723fb9dc9756ff06ceab8cdf0
       ;;
+    MINGW64_NT*" x86_64"|MSYS_NT*" x86_64"|CYGWIN_NT*" x86_64")
+      target=x86_64-pc-windows-msvc
+      sha=0384fc89a5a547d4fd5e183fcc101d31dba2837feafd8e64d5ea003a0ddb1941
+      bin=cargo-nextest.exe
+      ;;
     *) echo "ci-tools: no cargo-nextest binary named for $(uname -sm)" >&2; exit 1 ;;
   esac
   archive="$tmp/cargo-nextest.tar.gz"
@@ -48,8 +54,8 @@ install_nextest() {
     "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${ver}/cargo-nextest-${ver}-${target}.tar.gz"
   verify_sha256 "$sha" "$archive"
   mkdir -p "$DEST"
-  tar -xzf "$archive" -C "$DEST" cargo-nextest
-  "$DEST/cargo-nextest" --version
+  tar -xzf "$archive" -C "$DEST" "$bin"
+  "$DEST/$bin" --version
 }
 
 install_cargo_c() {

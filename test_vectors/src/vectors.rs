@@ -148,8 +148,8 @@ mod tests {
     fn test_incremental_one_at_a_time(key: &[u8; blake3::KEY_LEN], input: &[u8], expected_hash: &[u8], expected_keyed_hash: &[u8], expected_derive_key: &[u8]) {
         let mut out = vec![0; expected_hash.len()];
         let mut hasher = blake3::convenience::Hasher::new(blake3::Mode::Plain, None);
-        for i in 0..input.len() {
-            hasher.update(&[input[i]]);
+        for &b in input {
+            hasher.update(&[b]);
         }
         hasher.clone().finalize_xof().fill(&mut out);
         assert_eq!(expected_hash, &out[..]);
@@ -157,8 +157,8 @@ mod tests {
 
         let mut out = vec![0; expected_keyed_hash.len()];
         let mut hasher = blake3::convenience::Hasher::new(blake3::Mode::Keyed(key), None);
-        for i in 0..input.len() {
-            hasher.update(&[input[i]]);
+        for &b in input {
+            hasher.update(&[b]);
         }
         hasher.clone().finalize_xof().fill(&mut out);
         assert_eq!(expected_keyed_hash, &out[..]);
@@ -166,8 +166,8 @@ mod tests {
 
         let mut out = vec![0; expected_derive_key.len()];
         let mut hasher = blake3::convenience::Hasher::new(blake3::Mode::DeriveKey(TEST_CONTEXT), None);
-        for i in 0..input.len() {
-            hasher.update(&[input[i]]);
+        for &b in input {
+            hasher.update(&[b]);
         }
         hasher.clone().finalize_xof().fill(&mut out);
         assert_eq!(expected_derive_key, &out[..]);

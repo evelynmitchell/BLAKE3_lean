@@ -29,15 +29,15 @@ release's measure of assurance.
 | Hazard | Protection | What the evidence does not establish |
 |---|---|---|
 | Wrong kernel output, out-of-bounds access, secret-dependent branch/address | proofs over assembled kernels under stated contracts; planted bad kernels rejected | correctness of all Rust callers, every toolchain's output, or the processor |
-| Worker reads state after its owner frees it | Pipeline worker-visible state lives for the process | correct reuse or synchronization of that state |
-| A wait loses a wake or races on a waker | Shuttle checks the production finish/park/waker modules; `tools/check-waker-order.py` compiles the Apple Arm64 wait handshakes (`WakerSlot`, `Park`, `sme2_serve`) and verifies their fences against `RCpc` loads, rejecting unfenced controls; herd7 decides each handshake as a litmus test under RC11, the Arm model and x86-TSO (`tools/verify/herd/`) | every possible schedule, or weak-memory paths outside those handshakes |
-| The Pipeline hands a result, a Room or a storage over too early, or loses a wake | Shuttle runs the whole of `pipeline.rs` against a stand-in pool; ten planted faults each make that model fail | schedules not tried, weak-memory execution, and the pool itself, which the model replaces |
-| An `unsafe` block rests on a reason no one wrote down | every `unsafe` block across all five shipped crates and build scripts carries a `// Sound:` comment verified by `tools/unsafe_reasons.py` (0 undocumented blocks); `tools/counts.py` blocks rising counts of undocumented `unsafe`, `debug_assert!`, and narrowing-cast allows | that each stated reason is true: they are read by people and by the audits, not proved |
-| Kernel still writes an I/O buffer after error recovery frees it | failed `io_uring_enter` aborts before recovery or unwind; a ring dropped with reads in flight aborts; a panic in `b3sum` aborts | every other lifetime or cancellation path |
-| File name replaced after the file is opened | every path hashes the file already open; direct reads reopen that descriptor through procfs | a coherent snapshot against concurrent writes to that inode: a file changed while it is hashed can give the hash of bytes it never held (`b3sum/README.md`, #443) |
+| Worker reads state after its owner frees it | Worker-facing `PipeSlot` (`Source`, `WakerSlot`, and monotonic completion lines) lives for the process; per-Pipeline `PipeStorage` (`Rooms`, groups, pieces, slots) is freed after all dispatched work publishes completion, the Pipeline drops, and the last surviving `Room` drops (completed `Lent` guards observe the retained slot), with every `&PipeStorage` borrow ending before the worker's completion atomic | weak-memory execution and schedules outside Shuttle's SeqCst model |
+| A wait loses a wake or races on a waker | Shuttle checks the production finish/park/waker modules; `tools/check-waker-order.py` compiles Apple Arm64 wait-handshake probes (`WakerSlot`, `Park`, and `sme2_serve`'s announcement/fence paired with a synthetic Acquire load) and verifies their binary CFG fences against `RCpc` loads, rejecting unfenced controls; herd7 decides each handshake as a litmus test under RC11, the Arm model and x86-TSO (`tools/verify/herd/`) | every possible schedule, or weak-memory paths outside those compiled probes and litmus tests (such as `sources::visible` inside `sme2_serve`) |
+| The Pipeline hands a result, a Room or a storage over too early, or loses a wake | Shuttle runs the whole of `pipeline.rs` against a stand-in pool; seventeen planted faults each make that model fail | schedules not tried, weak-memory execution, and the pool itself, which the model replaces |
+| An `unsafe` block rests on a reason no one wrote down | every `unsafe` block across all four shipped crates (`version`, `core`, `threads`, `capi`) and build scripts carries a `// Sound:` comment verified by `tools/unsafe_reasons.py` (0 undocumented blocks); `tools/counts.py` blocks rising counts of undocumented `unsafe`, `debug_assert!`, and narrowing-cast allows | that each stated reason is true: they are read by people and by the audits, not proved |
+| Kernel still writes an I/O buffer after error recovery frees it | failed `io_uring_enter` aborts before recovery or unwind; a ring dropped with reads in flight aborts; a panic in `b3sum` (`servil-software-factory/b3sum`) aborts | every other lifetime or cancellation path |
+| File name replaced after the file is opened | every path in `b3sum` (`servil-software-factory/b3sum`) hashes the file already open; direct reads reopen that descriptor through procfs | a coherent snapshot against concurrent writes to that inode: a file changed while it is hashed can give the hash of bytes it never held (`servil-software-factory/b3sum`, #443) |
 | Incomplete output, or empty verification input, reported as success | output errors propagated; each checkfile must contain a line, and each invalid line fails | complete directory verification or authentication of the expected digests |
 | A tree built from parts that are not BLAKE3's subtrees, or joined in the wrong place, gives a hash that is no BLAKE3 hash | `TreeHasher` names a whole subtree by level and index and types the message's last subtree apart (`Cv`, `LastCv`); each value carries its place, and every join and the root compare places and the message's length in every build. `tests/tree_shape.rs`: 4,032 trees equal official BLAKE3, each wrong shape refused; within 16 chunks, every pairing of values (9,889) is taken if and only if a rule written apart from the library's makes the two children of one parent; three examples must fail to compile, each for its named reason | that the bytes handed over are the message's bytes at the place named; a place a program gives a stored value itself (`Cv::at`) |
-| A `b3sum` protection lost in a later change | `tools/b3sum_controls.py` takes eleven of them out one at a time; the test for each must fail | protections it does not list; `b3sum` is outside the mutation gate |
+| A `b3sum` protection lost in a later change | `tools/b3sum_controls.py` in [`servil-software-factory/b3sum`](https://github.com/servil-software-factory/b3sum) takes eleven of them out one at a time in CI; the test for each must fail | protections it does not list |
 
 The rows from the Pipeline's model on are additions for 0.10.0. The I/O
 ones change production behavior; their fault controls are described below.
@@ -70,7 +70,7 @@ algorithm:
   `throughput::update_each`, `src/each.rs`);
 - the Pipeline's message/room/loan lifetimes (`threads/src/pipeline.rs`);
 - `b3sum`'s direct and asynchronous reads, checkfile parser and outboard
-  writer (`b3sum/src/`);
+  writer (moved to [`servil-software-factory/b3sum`](https://github.com/servil-software-factory/b3sum));
 - the startup self-test (`src/self_test.rs`);
 - the C API (`capi/b3.h` over the crate, `capi/src/lib.rs`), tested
   through every call against the official test vectors, and from a C
@@ -112,12 +112,14 @@ coverage; the tests also check calls into them and the other platforms.
   counts): a test that replaces another reaches every branch side the old
   one reached: a replacement test must reach every branch side the old
   one reached, at a fraction of the inputs.
-- *Mutation testing* (`cargo mutants`): it plants the likely future bug
-  (`<` for `<=`, a constant or an operand off by one, a condition
-  inverted) one at a time and requires a test to fail. A mutant every test
-  survives is one of three things: a missing case (the test gains it), a
-  change between equally correct paths (a speed threshold, listed as
-  such), or code that does nothing (removed).
+- *Causal Testing* (`cargo-causal` + cross-family Rule 2 semantic
+  fault planting): splits each commit's tests from its production code to
+  verify that fixes and behavioral changes turn new/modified tests from
+  red on `BASE` to green on `HEAD` (while new-API commits rely on Rule 2
+  semantic fault planting, where an independent reviewer plants realistic
+  faults into `HEAD` and verifies that the tests kill them). This replaced
+  the retired per-landing `tools/mutants/` workflow (see
+  [Servil Software Factory Manual — Chapter 2: Causal Testing](https://github.com/servil-software-factory/.github/blob/main/manual/02-causal-testing.md)).
 
 **Contracts and hangs.** Types enforce preconditions first. Ordinary
 contract checks use `debug_assert!` (every shipped `debug_assert!` carries
@@ -148,81 +150,15 @@ costs one comparison per pass.
 A panic on a pool worker ends the process. Otherwise, the caller waiting
 for that worker's piece could wait forever.
 
-Some mutants still hang: no test fails, and the clock stops the test.
-The mutation check records them separately, each with its reason, in
-`tools/mutants/timeouts-<arch>.txt`. Changed-line checks execute affected
-places; ordinary whole runs skip names whose every place is a classified
-hang. `--all-hangs` revisits them, and `--write` obtains current outcomes
-before rewriting their rows.
+**Speed-path dispatch tests.** Where two code paths produce identical
+digests (a SIMD width threshold, a tier selector, a short-circuit), output
+equality alone cannot catch a broken selector. Unit tests use `#[cfg(test)]`
+dispatch/work counters (`RAN_ENTRIES`, `KERNEL_HASH_MANY_CALLS`, lifecycle
+counts) with independent literal oracles to verify that each threshold
+reaches its intended kernel without relying on wall-clock timers.
 
-The mutants profile uses the release configuration. A mutant caught only
-by a debug assertion or an overflow check counts as uncaught. Release
-users get no such check.
-
-**Which tests do the catching, at what cost.** The tests run under
-cargo-nextest, each in its own process; the mutants profile's per-test
-deadline in `.config/nextest.toml` stops a hang. A change's run stops a
-mutant's tests at the first that fails. A full map run (`--whole --map`)
-runs every test on every mutant and records
-each test's outcome and time at each mutant's place, and on the
-unmutated tree (`tmp/mutants-last/map/tests.tsv`). From the map it
-weighs the tests by cost: the cheapest set that still catches every
-caught mutant (each step takes the test with the most uncaught mutants
-per millisecond, so small tests come first), the tests outside it (each
-a big test whose catches cheaper ones make), and the mutants only an
-expensive test catches (each a small test worth writing). A failure
-that names the startup self-test is the self-test's catch, whichever
-test it ran in. The weighing guides
-judgment: a test's worth can go beyond the mutants it catches (a
-contract's `should_panic`, a hang, a shape no mutant models).
-
-**What mutation testing finds.** A mutant whose build is byte for byte
-the unmutated one, every test binary alike, cannot change what runs:
-the check compares each binary's loaded bytes (`code_hash.py`), decides
-it without a test, and lists it as "same code". That covers code for
-another architecture and changes the optimizer erases. A survivor
-whose tested build differs gets a second look (`release_same.py`): a
-release build with the lines the mutant deletes left blank, since a
-deleted line moves every later panic's location in the binary, and the
-tested builds' incremental optimization keeps code a release build
-drops. Hashing alike there, it is same code too. Every other
-mutant a test survives is
-listed with its reason in `tools/mutants/known-aarch64.txt` (the crate
-with the pool has its own lists, in `tools/mutants/threads/`): code for
-another machine (x86, a CPU without SME2 or the SHA-3 extension, one
-CPU), a choice between equally correct paths (what to prefetch, a speed
-threshold, how work is cut among threads, how long an idle worker
-spins), or an equivalent change (`|` made `^` on flag bits that never
-overlap). One group stays open: the thread pool's scheduling under
-interleavings the ordinary tests leave to chance. Shuttle checks the
-finish, park and waker handshakes, not all the pool's scheduling. The
-assembly kernels are the proofs'.
-
-A mutant that changes only speed is work to finish (Zooko, November 3;
-BLAKE3 #219). Either a test catches it at once and the same way on every
-machine, counting the work it changes (reads, ring bytes, entries,
-tasks, bytes prefetched, threads woken) with no clock, or its code goes,
-once the regression check reads level without it. Where the caller's
-own state doesn't show the work, a counter that exists only in test
-builds counts it on the caller's thread. A mutant that changes nothing
-this machine runs stays listed with its reason. Code whose benefit the check
-cannot see earns a measurement the check makes, or goes: a benefit
-nobody can measure is not worth the code's ongoing cost (Zooko,
-November 3). A deletion is tried first where its benefit is in doubt, and
-the check on every target machine decides.
-
-`tools/mutants/check.py` reruns every mutant, reruns alone any whose
-outcome differs from the list (so a test that fails by chance, under
-load, decides nothing), and fails on a survivor not listed, a listed one
-now caught, a listed one without a reason, or a test the list names as
-missing: the whole run (`--whole`), once per stable release. A change's
-check, the default, tests only the mutants in the lines the change
-makes, in about a minute (BLAKE3 #257). What it gives up waits for the
-next whole run: a changed test's effect on other code's mutants, and a
-listed survivor now caught.
-
-**What the suites cover.** Branch coverage runs over the default,
-one-CPU, and no-std builds. Most uncovered sides are the branches of
+**What the suites cover.** Branch coverage runs over the default and
+one-CPU builds. Most uncovered sides are the branches of
 other machines (a CPU without the SHA-3 extension or without SME2,
 which CI's AArch64 job runs), the pool's scheduling races, and
 fail-stop arms. The aim is every
@@ -241,25 +177,35 @@ the pool's cuts and merges, its thread caps, and 32 callers at once.
 
 **Every process checks itself before its first hash.** Every program
 calls `initialize()` (or `initialize_multithreaded`) before hashing. It
-hashes platform-specific fixed inputs and compares their folded outputs
-with constants derived from official BLAKE3 (`src/self_test.rs`). A
-mismatch aborts with std, or traps without it; a caller cannot catch the
-failure and keep hashing. Tests plant a wrong last output byte in each
-case and require that stop. The fold is FNV-1a, not a cryptographic
-integrity check.
+runs one unified six-case Ferguson-chained pass (~5.5 KiB total input,
+shared identically across x86-64 and AArch64; `#375`) and compares each
+case's folded output with constants derived from official BLAKE3 1.8.7
+(`src/self_test.rs`), after checking that compile-time target features
+(`LZCNT`/`BMI1` on x86-64) are actually present on the host CPU. A
+mismatch attempts a best-effort diagnostic to fd 2 (bypassing Rust's stderr
+lock, arming a best-effort `alarm(1)` watchdog around `poll(0)` and `write`,
+skipping already-full or already-closed pipes, and disarming `alarm(0)` before
+aborting) and calls `std::process::abort` when control returns; a caller
+cannot catch the
+failure and keep hashing. Tests plant a wrong last output byte in each case
+and require that stop. The fold is FNV-1a, not a
+cryptographic integrity check.
 
-The cases exercise the selected kernel entries and public hashing paths.
-AArch64's `l` kernels (short messages of unequal lengths) are deliberately
-excluded from startup because of their cost; proofs and tests cover
-them. `test_self_test_runs_every_kernel` checks the remaining entries
-against the kernel tables. x86's wide and independent-output kernels
-have additional cases and corruption controls. Each case's output feeds
-the next input, following Niels Ferguson's suggestion; inputs use unusual
-alignments and padding. Startup cost depends on the architecture and
-cold code fetches; measurements are recorded beside `src/self_test.rs`.
-This catches some build and hardware faults, not every later fault. A
-malicious build can change the self-test too, so passing it does not
-authenticate a binary.
+The six cases focus strictly on "outside-the-box" failures that Z3
+machine-code proofs, CI, and Causal Testing cannot see: a faulty hardware
+execution unit or microcode erratum (scalar ALU, active vector unit
+[NEON+SHA-3 / SSE4.1 / AVX2 / AVX-512], and on SME2 hosts the streaming
+matrix unit plus live 512-bit `rdsvl` check), an OS/hypervisor/VM/emulator
+vector or ZA state-save bug, a wrong compilation target, or a Rust/LLVM
+miscompilation or corrupted `.rodata` IV. Individual unrolled static
+`global_asm!` lane-count variants (`k2..k10`, `q2..q9`, `p2..p9`, `packed`,
+`counter`, `chain`, `output`, `partial`, `avx512_32`) are formally proved
+and unit-tested rather than faulted into `.text` on every process start.
+Each case's output feeds the next input (and keys the keyed case),
+following Niels Ferguson's suggestion; inputs use unusual alignments and
+padding. This catches build and hardware faults on startup, not every later
+fault. A malicious build can change the self-test too, so passing it does
+not authenticate a binary.
 
 ## Memory safety
 
@@ -277,7 +223,7 @@ authenticate a binary.
   positions. `test_every_call_inside_guard_pages` takes every other
   public call that reads a caller's bytes or writes into a caller's
   places, in each mode, from 0 bytes to 1 MiB + 5: `hash_with`,
-  `hash_xof`, `throughput::hash`, the Hasher's `update` and
+  `hash_xof`, `throughput::hash_blocks`, the Hasher's `update` and
   `finalize_each`; the key and the context string sit against pages
   too. The crate with the pool does the same for its calls
   (`test_every_multithreaded_call_inside_guard_pages`:
@@ -285,7 +231,7 @@ authenticate a binary.
   (`capi/tests/guard_pages.rs`), with the hasher's state in guarded
   memory as well. Custom guard-page global allocators (`tests/guard_alloc.rs`,
   `threads/tests/guard_alloc.rs`) back every heap allocation with trailing
-  inaccessible pages during full test runs. A byte planted past an input (in `throughput::hash`)
+  inaccessible pages during full test runs. A byte planted past an input (in `throughput::hash_blocks`)
   or past an output (in `b3_hasher_finalize_xof`) crashes them. They found
   bug 8 below as a crash.
 - **On the Mac**: every suite in debug builds (overflow checks and
@@ -303,8 +249,10 @@ authenticate a binary.
 These tests exercise the actual CLI or the production syscall wrapper,
 not an independent model of them. Run on Linux, with cargo-nextest:
 
+In [`servil-software-factory/b3sum`](https://github.com/servil-software-factory/b3sum):
+
 ```sh
-cargo nextest run --release --manifest-path b3sum/Cargo.toml --tests \
+cargo nextest run --release --tests \
   -E 'test(test_output_error_is_failure) | test(test_empty_checkfile_is_failure) | test(direct_reads_keep_the_open_file) | test(failed_enter_stops_before_unwinding)'
 ```
 
@@ -334,7 +282,7 @@ The output, empty-checkfile and pathname tests failed on the old code.
 The enter test rejected the planted continuation. These are checks of
 specific faults, not evidence that all I/O failures are safe.
 
-`python3 tools/b3sum_controls.py` repeats such controls by program, for
+`python3 tools/b3sum_controls.py` (in `servil-software-factory/b3sum`) repeats such controls by program, for
 these four protections and seven more (the file's end on a direct read
 and on a sized read, the small file's slot, the buffer sized by what was
 read, the descriptor table, a ring dropped with reads in flight, and
@@ -395,7 +343,7 @@ scope includes:
 - ownership and publication across workers, loans and kernel I/O;
 - wrong hashes or false verification success on errors, malformed input
   and resource exhaustion;
-- secret-dependent behavior, untrusted paths, release provenance,
+- secret-dependent behavior, caller-supplied paths, release provenance,
   dependencies and the build chain.
 
 Retain each report with the release evidence and link it from the
@@ -438,7 +386,7 @@ The full version string identifies a source commit; it does not identify
 who authorized it. The release procedure keeps evidence on the exact
 version commit and retains packaged sources and dependency resolution
 from the publish dry-run. Install binaries from an authenticated source;
-verify SHA-256 with a trusted implementation before executing a downloaded
+verify SHA-256 with an independently verified implementation before executing a downloaded
 hasher. An attacker who can replace a binary and its checksum file passes
 that check; the rebuild below is the check that does not rest on the
 release's own files.
@@ -447,41 +395,44 @@ Two programs check a release's artifacts against its version commit
 (`CONTRIBUTING.md`, "Every artifact is a clean build of the version
 commit"). `tools/release_artifacts.py` compares each crate with the
 commit file by file, reads each program's build version, and holds each
-`.sha256` and `.b3` files to the artifact beside them. `b3sum`'s Linux binaries and
-the four crates are also reproducible: `tools/b3sum-release.sh` and
-`tools/crates-release.sh` give the same bytes on any machine from the
-same commit, the toolchain it names and the dependency lock it holds
+`.sha256` and `.b3` files to the artifact beside them. The three published
+library crates are reproducible: `tools/crates-release.sh` gives the same
+bytes on any machine from the same commit, the toolchain it names
+(`tools/release.toolchain`) and the dependency lock it holds
+(`tools/release/Cargo.lock`). `b3sum`'s Linux binaries build reproducibly in
+[`servil-software-factory/b3sum`](https://github.com/servil-software-factory/b3sum).
 (`tools/release/Cargo.lock`; a dependency changes only by a commit).
 Before a release our build must equal GitHub's, byte for byte; after it
 a workflow rebuilds the tag and compares what was published. The tag's
 name holds the code commit's hash, the tag's commit must be that commit
 with the version written in and nothing else, and on GitHub a release
 tag can be neither moved nor deleted.
-You can do the same with Docker (`b3sum/README.md`). A binary that
+You can rebuild the library crates with `sh tools/crates-release.sh` (or
+`b3sum` with Docker in [`servil-software-factory/b3sum`](https://github.com/servil-software-factory/b3sum)). A crate or binary that
 differs from your rebuild was not built from the source, whatever its
 checksums say. 0.9.0's binaries predate this: they were built in
 checkouts that held untracked files (#435).
 
-What this does not cover: the C library's archive is not reproducible
-and is checked by its build version alone (#436), so for the C library
-build from source. A rebuild trusts the compiler, the C library and the
-container image it starts from. Releases are not signed: what a release
-is rests on GitHub's and crates.io's accounts and on the rebuild.
+What this does not cover: the deprecated C library lives in
+`servil-software-factory/blake3-servil-c` (not supported). A rebuild relies on
+the compiler, the C library and the container image it starts from. Releases
+are not signed: what a release is rests on GitHub's and crates.io's accounts
+and on the rebuild.
 
 Reproducing a proof checks the machine code assembled by that run's
 toolchain under its harness. A user's compiler or assembler may emit
 different bytes. Startup checks exercise the user's resulting build on
 fixed inputs, not all inputs, and cannot defeat a compiler or binary that
 deliberately lies. Keep the source, toolchain and dependency origins in
-the trust assessment. `cargo tree -e normal` (and `-e build`) in each
+your reliance assessment. `cargo tree -e normal` (and `-e build`) in each
 crate shows which packages enter that build; a dependency inventory is
 not a security review of those packages.
 
-For `b3sum --check`, expected digests must arrive through a trusted
-channel. It checks listed files, not absence of additional files or
+For `b3sum --check`, expected digests must arrive through a channel you rely
+on. It checks listed files, not absence of additional files or
 presence of omitted entries. An empty checkfile now fails, but a
 partially deleted manifest may still pass. See
-[`what_does_check_do.md`](../b3sum/what_does_check_do.md).
+[`what_does_check_do.md`](https://github.com/servil-software-factory/b3sum/blob/main/what_does_check_do.md).
 
 ## Proofs
 
@@ -547,18 +498,22 @@ against the same definition, as far as these cases:
 - AVX-512 `xof_many`: 1 to 32 blocks, which is how the crate calls it
   (`ffi_avx512.rs` makes one call per 32 blocks of a longer output).
 
-Every call the crate makes into an assembly kernel falls within these
-cases, by the inventories of stage 6 (#45): they found eight kinds of
-call outside them, each now proved
+The inventories of stage 6 (#45) found eight kinds of call outside
+these cases, each now proved
 ([`proof-coverage-gaps.md`](proof-coverage-gaps.md): where each came in
-and how it closed). The counter and packed kernels
-(`prove_counter_*.py`, `prove_packed_*.py`) are proved at every group
-count by induction (from two groups, and one group by its own cases),
-the counter kernels at every counter word. Each wrapper checks its
-kernel's contract in every build, so a call outside the proofs stops
-before the kernel runs, and `tools/contracts.py` pairs each clause with
-its check and with a test that sees the check fail (#45). That no caller
-reaches a failing check is tested, not proved (#46).
+and how it closed). They were made before the counter-tweak, chain,
+range, Merkle, 32-lane packed, RISC-V and Cortex-M kernels were added
+and the dispatch around them rewritten, and have not been repeated for
+those: that every call the crate now makes falls within the proved
+cases is not established for them. The plain packed kernels
+(`prove_packed_*.py`) are proved at every group count by induction (from
+two groups, and 0 to 2 by their own cases); the kernels added since are
+proved at 0 to 2 groups. Each wrapper `tools/contracts.py` lists checks
+its kernel's contract in every build, so a call outside the proofs stops
+before the kernel runs, and the tool pairs each clause with its check
+and with a test that sees the check fail (#45); the kernels added since
+have no clause there yet. That no caller reaches a failing check is
+tested, not proved (#46).
 
 The Rust code (the dispatch, the tree walk, the `Hasher`, the pool, the
 batch APIs) is tested, and unproved.
@@ -581,7 +536,7 @@ proposed to C2SP as the standard's definitive Lean specification
 | The proofs' definition of the compression is the standard's | `tools/verify/lean/Sound.lean`: `symbolic_is_the_specifications` | Lean |
 | Each completed kernel case computes that definition under its harness's contract | `tools/verify/prove_hybrid.py`, `prove_sme2.py` (with `prove_block_loop.py` and `prove_hybrid_loop.py` for the SME2 block loops), and on x86-64 `prove_x86.py`: every output word equal to the definition's, which `lean_spec.py` reads from Lean's `compress.json` | Z3 |
 
-**What the proofs take on trust.** Lean rests on its kernel and three
+**What the proofs rely on.** Lean rests on its kernel and three
 standard axioms (`propext`, `Classical.choice`, `Quot.sound`). The kernel
 proofs prove the assembled machine code, and rest on Z3, on our model of
 each AArch64 instruction they meet, on the assembler and disassembler,
@@ -669,7 +624,6 @@ To run the full test and check suite (which also compiles the official
 git clone -b main https://github.com/servil-software-factory/BLAKE3 && cd BLAKE3
 cargo nextest run --release --lib --tests         # the one-thread crate
 cargo nextest run --release --manifest-path threads/Cargo.toml --lib --tests
-cargo nextest run --release --manifest-path b3sum/Cargo.toml
 cargo test --release --doc                        # each doc example in its own process
 cargo nextest run --release --manifest-path test_vectors/Cargo.toml
 cargo nextest run --release --manifest-path capi/Cargo.toml   # the C API
@@ -744,8 +698,14 @@ each bug are in `git log`.
 9. **A worker could read freed Pipeline state** (`Shared` in
    `threads/src/pipeline.rs`, #399). An unexplained test crash led to the
    cause: a worker read the state after publishing completion, when the
-   owner could already have freed it. The state now lives with its
-   process-lifetime storage. No release shipped that Pipeline code.
+   owner could already have freed it. The worker-facing `PipeSlot`
+   (action ring, waker slot, and monotonic completion lines) now lives
+   for the process, while per-pipeline `PipeStorage` is freed once its
+   `Pipeline` and last surviving `Room` drop (`Lent` observes the
+   retained slot), with every `&PipeStorage` borrow ending before the
+   completion atomic and Shuttle checking atomic/`UnsafeCell`/`SlotRef`
+   wrapper entries against retired storage ranges. No release shipped
+   that Pipeline code.
 10. **A final output error could exit successfully** (`b3sum`'s `main`).
     The buffered writer's final flush error was ignored; some check-output
     errors were ignored too. They are propagated now. `/dev/full` makes
@@ -855,7 +815,7 @@ the Pipeline and writing its reason beside it;
 | Mutation testing | a test suite that misses a likely bug: an operator, a bound, or a condition changed, a call or a result dropped | it found missing cases in `Hash`, the `Hasher`, `OutputReader`, `update_each`, and the self-test, and dead code, each fixed or removed; a mutant every test survives is either caught by a new test or listed with its reason | bugs unlike its changes; thread interleavings the tests leave to chance |
 | Test vectors and official BLAKE3's fixed values | any wrong digest at the lengths and shapes tested, on any platform | found bugs 1 and 2 below | untested lengths and shapes |
 | The Lean specification's own vectors (`test_vectors/lean_vectors.json`, which `tools/verify/lean/Vectors.lean` writes and the long proofs rewrite and compare) | a call whose digest differs from the specification at 138 lengths to 4 MiB (either side of each block, of every chunk count to 17, and of each power of two from 32 to 4096 chunks), in all three modes, some with 33 blocks of output | a chunk counter planted off by one from chunk 2048 in a copy of the Lean, and a tree split planted wrong from 2048 chunks in a copy of `src/tree.rs`, each fail the tests; the official vectors, which stop at 100 chunks, pass the first | other lengths; a fault the Lean and the library share |
-| Startup self-test | a miscompiled, mislinked, or faulty-hardware kernel on the user's machine | its inputs run every kernel entry point but the ARM64 kernels for short messages of unequal lengths (a unit test checks it each run), and each case's output feeds the next, so one wrong result changes every later one | faults that appear only after startup |
+| Startup self-test | an outside-the-box host, OS/VM, or build fault (faulty scalar/SIMD/SME2 hardware unit, broken CPUID/target flags, OS vector/ZA state-save bug, Rust/LLVM miscompilation, corrupted `.rodata` IV) | one unified 6-case Ferguson-chained pass (~5.5 KiB input, shared across x86-64 and AArch64; `#375`) plus `compiled_features_present()`, with planted corruption controls verifying `SIGABRT` fail-stop on every case | faults that appear only after startup; individual static assembly variants (covered by Z3 proofs and unit tests) |
 | Guard pages | out-of-bounds access in the paths tested, assembly included | a byte planted past a buffer crashes the guard-page tests | paths not exercised; data races |
 
 TLA+ models of `finish.rs`, `waker.rs` and `park.rs` (`tools/verify/tla/`,
@@ -978,7 +938,7 @@ properties and controls hold. `shuttle_waker.rs`'s first test never
 takes `install_waker`'s fast path (every register after the first
 follows a wake that left the slot IDLE), so a model without the fast
 path passed its traces; its second test takes it, and with its traces
-that model is rejected. Of the `Pipeline`'s models, `PipeRooms.tla` is
+that model is rejected. Of the `Pipeline`'s models, `PipeRooms.tla` was
 checked against `shuttle_pipeline.rs`'s
 `a_wait_for_a_room_ends_when_another_thread_drops_one` (7,000
 schedules, about 90 distinct): the shim's atomics know the line of
@@ -995,7 +955,7 @@ written to its shape (a message lent in three parts, two short ones in
 one group; 7,000 schedules, about 70 distinct), after the same two
 corrections to its waits; a model whose parts count themselves off only
 once every part has written, and code whose every part (not only the
-last) wakes the owner, are each rejected. `PipeStorage.tla` is checked
+last) wakes the owner, are each rejected. `PipeStorage.tla` was checked
 against `a_storage_outlives_its_pipeline_in_its_rooms` (a Pipeline of
 three Rooms dropped while two are alive on threads of their own, then
 the next Pipeline of its size; 7,000 schedules, about 35 distinct) as it
@@ -1019,19 +979,18 @@ schedules, 6 distinct), the scenario's notes giving the owner's calls.
 The traces showed the model's `ready()` refused a call whose front was
 already done, which the code allows; a model with that refusal, and code
 whose group task completes its epoch twice, are each rejected.
-`PipeQueue.tla`'s queue is checked against `Source` itself: `Source` is
-in its own file (`source.rs`, on its own `source_sync`), and
-`tests/shuttle_source.rs` compiles it and `finish.rs` beside Shuttle's
-primitives with a stand-in pool (one worker that takes, runs, and parks
-behind a bit a wake clears; an owner that publishes a slot's two tasks,
-a piece's action and a group's, then waits, running waiting actions
-itself or not). Each schedule's takes (the load of `claimed`, of
-`published`, the compare-and-swap), publications and the scenario's
-notes become `PipeQueue.tla`'s actions (1,000 schedules, about 800
-distinct); a model whose compare-and-swap never fails, and a
-`wake_for_waiting` that wakes a worker with nothing waiting, are each
-rejected. The rings `PipeQueue.tla` also states are the owner's alone
-and are not traced.
+`PipeQueue.tla` is checked as a model alone: its `Source` is
+`lanes.rs`'s, which Shuttle runs only through its ticket ring
+(`action_ring.rs`, `tests/shuttle_source_ring.rs`), and no log of it is
+taken.
+
+Two of these trace checks are no longer run. Since the Pipeline's
+storage was split (a `PipeSlot` that lives for the process, a
+`PipeStorage` freed with its Pipeline), `PipeRooms.tla` and
+`PipeStorage.tla` do not follow `Room::drop` and `Pipeline::drop`: a
+recorded schedule of each deadlocks its model. `check.py` says so on
+every run (`STALE`), and the two models stand for the earlier code
+until they are restated.
 
 Shuttle and the TLA+ models assume one total order of the operations
 (`SeqCst`). Whether the code's orderings give that order where the
@@ -1040,7 +999,7 @@ pinned by commit, SHA-256 and BLAKE3; `tools/verify/herd/`): each wait
 handshake is a litmus test with its real orderings and fences, and its
 `exists` is the outcome that loses a wake, which must be forbidden. The
 handshakes are a worker parking (`park.rs`) and the SME2 thread parking
-(`lanes.rs`), each against a publish (`source.rs`), a caller registering
+(`lanes.rs`), each against a publish (`lanes.rs`'s `Source`), a caller registering
 its waker against a worker completing (`waker.rs`, `pipeline.rs`), and
 the finish line's (`finish.rs`); a fifth test checks that a caller that
 reads the count complete reads the finished pieces' outputs. Each is
@@ -1069,33 +1028,43 @@ and the waker's fence is redundant beside its `SeqCst` store, an
 not the publisher's side or the finish line's.
 
 Shuttle's models compile the production `finish.rs`, `park.rs`,
-`waker.rs`, `pipeline.rs` and `source.rs` against its concurrency
+`waker.rs`, `pipeline.rs` and `action_ring.rs` against its concurrency
 primitives. `check-builds.sh` runs all five before each landing; `--cfg shuttle` is
 required to enable them. To reproduce:
 
 ```sh
-(cd threads && RUSTFLAGS="--cfg shuttle" cargo test --release \
+RUSTFLAGS="--cfg shuttle" cargo test -p blake3-servil --release \
   --test shuttle_finish --test shuttle_park --test shuttle_waker \
-  --test shuttle_pipeline --test shuttle_source)
+  --test shuttle_pipeline --test shuttle_source_ring
 python3 tools/pipeline_model_controls.py
 ```
 
 The Pipeline's model (`threads/tests/shuttle_pipeline.rs`) runs the
 whole of `pipeline.rs` with a stand-in for the pool: a queue of actions
-served by the model's worker threads. Its nine scenarios cover
-messages through Rooms, owned and lent messages, batches, an abort, one
-Pipeline after another on one storage, a Room that outlives its
-Pipeline, a wait for a Room that another thread's drop ends, and a
-Pipeline with no place in the pool. Every digest is compared with the
-one-thread library's, a caller no one wakes is a deadlock, and each run
-ends with every storage free again. The second command plants ten
-faults in `pipeline.rs` one at a time (a result published before it is
-written, a wake left out, a Room given back while a worker reads it, a
-storage reused while held, and others) and requires the model to fail
-for each. It plants them in a copy of the tree, in the build directory:
-the tree itself never holds a fault. What the model
+served by the model's worker threads. Its ten scenarios cover
+messages through Rooms, owned and lent messages (including a completed
+`Lent` dropped on another thread past its Pipeline's end), batches, an
+abort, one Pipeline after another reusing a `PipeSlot` while freeing its
+`PipeStorage`, a Room that outlives its Pipeline, a wait for a Room that
+another thread's drop ends, and a Pipeline with no place in the pool.
+Every digest is compared with the one-thread library's, a caller no one
+wakes is a deadlock, retired storages have their address ranges recorded
+and quarantined until run end so wrapper-mediated atomic, `UnsafeCell`,
+and `SlotRef` entries into a retired storage panic (targeted detection,
+not exhaustive raw-pointer checking), and each run ends with every
+registered `PipeStorage` retired and every `PipeSlot` back on its free
+list by identity. The second command plants seventeen faults in
+`pipeline.rs` one at a time (a result published before it is written, a
+wake left out, a Room given back while a worker reads it, a storage
+freed while held, a storage retirement omitted, a worker or `Room::drop`
+reading storage after its completion atomic, a reused `PipeSlot`
+dropping its saved group or loan epoch, and others) and requires the
+model to fail for each. It plants them in a copy of the tree, in the
+build directory: the tree itself never holds a fault. What the model
 cannot see: Shuttle treats every atomic ordering as SeqCst; it tries
-thousands of schedules, not all; and the pool itself is the stand-in.
+thousands of schedules, not all; wrapper checks do not intercept
+uninstrumented raw pointers or still-live storages; and the pool itself
+is the stand-in.
 
 `tools/b3sum_controls.py` does the same for `b3sum`, which the mutation
 gate does not cover: it takes eleven protections out one at a time and
@@ -1347,35 +1316,40 @@ immutable brief (`SHA-256 c6cd2f1c6db2487082c5156b39dc2de83f318195851557cf9c74f6
 
 ## BLAKE3-Servil supply-chain & wall-clock evidence
 
-The organization-wide standards for supply-chain risk mitigation and
-wall-clock gate discipline live in the
-[Servil Software Factory Manual](https://github.com/servil-software-factory).
+The organization-wide standards for supply-chain risk mitigation live in
+[Servil Software Factory Manual — Chapter 3: Supply-Chain Defenses](https://github.com/servil-software-factory/.github/blob/main/manual/03-supply-chain.md),
+alongside [Chapter 1](https://github.com/servil-software-factory/.github/blob/main/manual/01-philosophy.md)
+and [Chapter 2: Causal Testing](https://github.com/servil-software-factory/.github/blob/main/manual/02-causal-testing.md).
 BLAKE3-Servil's concrete checks and measured numbers:
 
 - **Dependency & lockfile policy (`#479`, `#487`):** `python3 tools/dependency_policy.py`
   and `python3 tools/dependency_policy.py controls` (10 planted faults)
-  enforce `deny.toml`, `--locked` builds, and `cargo-vet` across both the
-  release workspace and standalone `b3sum/` (`b3sum` trimmed to
-  `blake3-servil` + `libc`, `b3sum/Cargo.lock` 57 → 26 in `2c221200`;
-  optional `serde` and direct test deps trimmed, `tools/release/Cargo.lock`
-  112 → 61 and exemptions 86 → 45 in `15194e18`; `src/ct.rs` and AArch64
-  runtime `libc` removed in `6366776f`, giving shipped libraries **zero
-  third-party runtime dependencies** on every supported platform).
-  Reproducible release verification runs via
+  enforce `deny.toml`, `--locked` builds, and `cargo-vet` across the
+  release workspace (`tools/release/Cargo.lock` trimmed from 112 → 48
+  registry packages and exemptions from 86 → 16 across `15194e18`, `#572`,
+  `#573`, and `#575`; `src/ct.rs` and AArch64 runtime `libc` removed in
+  `6366776f`, giving shipped libraries **zero third-party runtime
+  dependencies** on every supported platform; the standalone
+  [`servil-software-factory/b3sum`](https://github.com/servil-software-factory/b3sum)
+  repository enforces its own matching gate with a single registry
+  dependency, `libc`). Reproducible release verification runs via
   `tools/release_artifacts.py TAG --published --rebuilt`.
-- **Wall-clock gate calibration (Nov 23, 2026):** across all 7 `#499`
-  commits, cross-family GPT Astra landing reviews averaged 14 min (78
-  pre-landing findings), `check-builds.sh` ~2–3 min, `x86-workhorse`
-  mutants 1.5 min, and `mac-m6-build` arm64+SME2 mutants 1.7 min — while
-  `arm-vm` AArch64 mutants averaged 22.4 min (7.1 hours across 19 runs,
-  8/19 timeout failures, 0 unique defects) and shared-runner
-  `ubuntu-24.04-arm` `pool_fairness` flaked 4 of 5 runs. Consequently,
-  `tools/land.py` keeps fast native `mutants x86_64` + `mutants arm64`
-  and `arm-vm` `tests aarch64` per landing (reserving `arm-vm` mutants
-  for pre-release), `tools/mutants/cargo-nextest` runs `--lib` unit tests
-  before `--tests` integration tests, `.config/nextest.toml` `[profile.ci]`
-  skips the shared-runner wall-clock ratio test, and `cells` auto-scopes
-  to benchmarked library code.
+- **Wall-clock gate calibration & Causal Testing transition (Nov 23 & Nov 28, 2026):**
+  Across 79 days of BLAKE3-Servil (2,016 commits, 4 published GHSAs),
+  cross-family AI reviews/audits caught 3 of 4 GHSAs and 42 Critical/High
+  pre-landing issues, and `#499`'s stateful types cut blinded audit findings
+  82.7% (`168 → 29`) — whereas blind per-landing `cargo-mutants` + 12
+  `known-*.txt`/`timeouts-*.txt` survivor lists cost 5,225 lines of custom
+  tooling, 238 list-churn commits, 81 Mac list-mismatch failures, and 7.1h
+  of `arm-vm` runs while catching ~0 important bugs. On Nov 28, 2026 we
+  retired `tools/mutants/` and replaced per-landing mutation lists with
+  **Causal Testing** (`cargo-causal`: fast deterministic red→green
+  split commit check + cross-family AI semantic fault planting in Rule 2;
+  see [Chapter 2: Causal Testing](https://github.com/servil-software-factory/.github/blob/main/manual/02-causal-testing.md)),
+  kept our low-daily-cost 1-in-10,000 tail-risk shields (kernel-only Z3
+  proofs, Shuttle concurrency models + 17 planted faults, guard pages, zero
+  runtime deps + reproducible builds, minimal startup self-test), and moved
+  heavy 26-min M6 `cells` runs behind fast gates + 1-round Rule 2 review.
 
 ## Not yet done
 

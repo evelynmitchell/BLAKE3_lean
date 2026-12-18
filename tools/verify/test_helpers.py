@@ -286,3 +286,86 @@ class SmePredicatedZaMoveTests(unittest.TestCase):
             want = 0x100 + i if i % 2 == 0 else 0x200 + 16 * 3 + i
             self.assertEqual(aarch64.concrete(m.za[0][3][i]), want)
 
+
+class VectorElementMoveTests(unittest.TestCase):
+    """AArch64 NEON element move bounds, width, Z-zeroing, and PtrLane guards."""
+
+    def make_machine(self):
+        import aarch64, sme
+        m = aarch64.Machine({}, {})
+        for i in range(31):
+            m.x[i] = BitVecVal(0x1000 + i, 64)
+        m.v = {i: [BitVecVal(0x100 * i + l, 32) for l in range(sme.LANES)] for i in range(32)}
+        return m
+
+    def test_rejects_out_of_range_s_and_d_indices(self):
+        import vector
+        from aarch64 import Unproved
+        m = self.make_machine()
+        for mnem, ops in [
+            ("mov", ["v0.s[4]", "w1"]),
+            ("ins", ["v0.s[19]", "w1"]),
+            ("umov", ["w0", "v0.s[4]"]),
+            ("mov", ["v0.d[2]", "x1"]),
+            ("umov", ["x0", "v0.d[2]"]),
+            ("dup", ["v0.4s", "v1.s[4]"]),
+        ]:
+            with self.assertRaisesRegex(Unproved, "out-of-range"):
+                vector.step(m, 0, mnem, ops)
+
+    def test_rejects_mismatched_scalar_width_on_element_moves(self):
+        import vector
+        from aarch64 import Unproved
+        m = self.make_machine()
+        for mnem, ops in [
+            ("mov", ["v0.s[0]", "x1"]),
+            ("ins", ["v0.d[0]", "w1"]),
+            ("umov", ["x0", "v0.s[0]"]),
+            ("umov", ["w0", "v0.d[0]"]),
+        ]:
+            with self.assertRaisesRegex(Unproved, "element sizes differ"):
+                vector.step(m, 0, mnem, ops)
+        with self.assertRaisesRegex(Unproved, "umov requires scalar destination"):
+            vector.step(m, 0, "umov", ["v0.s[0]", "w1"])
+
+    def test_neon_element_write_zeroes_upper_z_lanes(self):
+        import aarch64, sme, vector
+        m = self.make_machine()
+        m.x[1] = BitVecVal(0xdeadbeef, 64)
+        self.assertTrue(vector.step(m, 0, "ins", ["v2.s[1]", "w1"]))
+        self.assertEqual(len(m.v[2]), sme.LANES)
+        self.assertEqual([aarch64.concrete(m.v[2][i]) for i in range(4)], [0x200, 0xdeadbeef, 0x202, 0x203])
+        self.assertTrue(all(aarch64.concrete(m.v[2][i]) == 0 for i in range(4, sme.LANES)))
+
+    def test_rejects_pointer_lane_extracted_or_duplicated(self):
+        import vector
+        from aarch64 import Ptr, Unproved
+        m = self.make_machine()
+        m.x[0] = Ptr("input", 0)
+        self.assertTrue(vector.step(m, 0, "dup", ["v0.2d", "x0"]))
+        for mnem, ops in [
+            ("umov", ["x1", "v0.d[0]"]),
+            ("umov", ["w1", "v0.s[0]"]),
+            ("mov", ["v1.s[0]", "v0.s[0]"]),
+            ("ins", ["v1.d[0]", "v0.d[0]"]),
+            ("fmov", ["x1", "d0"]),
+            ("fmov", ["w1", "s0"]),
+            ("dup", ["v1.4s", "v0.s[0]"]),
+        ]:
+            with self.assertRaisesRegex(Unproved, "pointer"):
+                vector.step(m, 0, mnem, ops)
+
+    def test_valid_element_moves_and_umov_roundtrip(self):
+        import aarch64, vector
+        m = self.make_machine()
+        m.x[1] = BitVecVal(0x11223344, 64)
+        m.x[2] = BitVecVal(0xaabbccdd_55667788, 64)
+        self.assertTrue(vector.step(m, 0, "mov", ["v0.s[2]", "w1"]))
+        self.assertTrue(vector.step(m, 0, "umov", ["w3", "v0.s[2]"]))
+        self.assertEqual(aarch64.concrete(m.x[3]), 0x11223344)
+        self.assertTrue(vector.step(m, 0, "ins", ["v1.d[1]", "x2"]))
+        self.assertTrue(vector.step(m, 0, "mov", ["v3.d[0]", "v1.d[1]"]))
+        self.assertTrue(vector.step(m, 0, "umov", ["x4", "v3.d[0]"]))
+        self.assertEqual(aarch64.concrete(m.x[4]), 0xaabbccdd_55667788)
+
+

@@ -24,30 +24,24 @@
 //! let hash2 = hasher.finalize();
 //! assert_eq!(hash1, hash2);
 //!
-//! // Extended output. OutputReader also implements Read and Seek.
-//! # #[cfg(feature = "std")] {
+//! // Extended output.
 //! let mut output = [0; 1000];
 //! let mut hasher = blake3_servil_core::convenience::Hasher::new(blake3_servil_core::Mode::Plain, None);
 //! hasher.update(b"foobarbaz");
 //! let mut output_reader = hasher.finalize_xof();
 //! output_reader.fill(&mut output);
 //! assert_eq!(hash1, output[..32]);
-//! # }
 //!
 //! // Print a hash as hex.
 //! println!("{}", hash1);
 //!
-//! // Many short messages in one call: a Batch lays them out in Blocks.
-//! # #[cfg(feature = "std")] {
-//! use blake3_servil_core::{throughput::{self, Batch}, Mode};
-//! let mut batch = Batch::new(64, 3);
-//! for i in 0..3 {
-//!     batch.set(i, &[i as u8; 64]);
-//! }
+//! // Many short messages in one call: a Batch borrows aligned Blocks.
+//! use blake3_servil_core::{throughput::{self, Batch, Block}, Mode};
+//! let blocks = [Block([0u8; 64]), Block([1u8; 64]), Block([2u8; 64])];
+//! let batch = Batch::from_blocks(&blocks, 64);
 //! let mut hashes = [[0u8; 32]; 3];
 //! throughput::hash_many(Mode::Plain, &batch, &mut hashes);
 //! assert_eq!(hashes[2], *blake3_servil_core::convenience::hash(&[2u8; 64]).as_bytes());
-//! # }
 //! # Ok(())
 //! # }
 //! ```
@@ -72,8 +66,8 @@
 //! The [`Hasher`] runs on the calling thread; its
 //! first update is treated as a call now and then (its code fetched first
 //! where that helps), and its later updates as call after call. The
-//! throughput call that takes it, `throughput::update_each` (with `std`),
-//! is tuned as a throughput call.
+//! throughput call that takes it, [`throughput::update_each`], is tuned as
+//! a throughput call.
 //!
 //! Start with the convenience calls; when a program needs more speed, it
 //! moves to the throughput ones.
@@ -81,12 +75,12 @@
 //! | Your data | Call |
 //! |---|---|
 //! | One message in memory (now and then) | [`convenience::hash`] (or [`convenience::hash_with`]) |
-//! | One message in memory, repeated call after call | [`throughput::hash`] (on aligned [`Block`](throughput::Block)s), or [`throughput::TreeHasher::hash`] directly on caller-owned `&[u8]` slices without copying into aligned blocks |
+//! | One message in memory, repeated call after call | [`throughput::hash_blocks`] (on aligned [`Block`](throughput::Block)s), or [`throughput::TreeHasher::hash`] directly on caller-owned `&[u8]` slices without copying into aligned blocks |
 //! | One message arriving in pieces | [`convenience::Hasher`] |
 //! | Many messages of one length, in one buffer | [`throughput::hash_many`] over a [`throughput::Batch`] |
-//! | Many 16- or 32-byte messages (a Merkle layer's leaves or digests) | With `std`, [`throughput::hash_many`] over a [`throughput::Batch`] (fastest for already-prepared batches) or `throughput::Packed` (compact storage; expands on the stack internally, avoids refill copies in chains). Without `std`, a prepared [`throughput::TreeHasher`] per message. |
-//! | Many messages of different lengths, in memory | `throughput::hash_each` (with `std`) |
-//! | Many messages arriving at once (a server's uploads) | `throughput::update_each`, then `throughput::finalize_each` (with `std`) |
+//! | Many 16-, 32-, or 64-byte messages (a Merkle layer's leaves or digests) | [`throughput::hash_many`] over `&[[u8; N]]` (direct loads on AVX2 for 16/32 B, and on AVX-512, NEON, and SME2; short tails and SSE4.1 expand on the stack) or [`throughput::Batch::from_blocks_with`] (`blake3-servil` also provides owning `Packed<N>` and `OwnedBatch::new`) |
+//! | Many messages of different lengths, in memory | [`throughput::hash_each`] |
+//! | Many messages arriving at once (a server's uploads) | [`throughput::update_each`], then [`throughput::finalize_each`] |
 //!
 //! Each call returns once its hash is done, on the calling thread. For
 //! long inputs and large batches on several cores, the crate
@@ -134,40 +128,33 @@
 //!
 //! # Memory
 //!
-//! - **A [`Hasher`] is 26 KiB**; box it where that matters.
-//! - **These single-threaded calls allocate nothing** (except on 512-bit SME2
-//!   CPUs under `std`, where the first flat-walk tree of 32 KiB or more on
-//!   each thread lazily allocates one reusable 64 KiB thread-local scratch
-//!   block; without `std`, or during thread-local teardown after that block is
-//!   destroyed, that 64 KiB scratch sits on the stack instead):
-//!   [`convenience::hash`], [`throughput::hash`], [`throughput::hash_many`],
-//!   [`Hasher::update`](convenience::Hasher::update) and
+//! - **Strictly `#![no_std]`, zero `alloc`, zero threads**: this crate never
+//!   links `std` or `alloc`, never spawns threads, and never allocates from a
+//!   Rust global allocator.
+//! - **A [`Hasher`] is 26 KiB**; place it statically or box it in an outer
+//!   crate where stack size matters.
+//! - **Every call uses bounded stack buffers only**: [`convenience::hash`],
+//!   [`throughput::hash_blocks`], [`throughput::hash_many`], [`throughput::hash_each`],
+//!   [`throughput::update_each`], [`throughput::finalize_each`],
+//!   [`Hasher::update`](convenience::Hasher::update),
 //!   [`Hasher::finalize`](convenience::Hasher::finalize), and [`OutputReader`].
-//!   With `std`, `Hasher::update_reader` uses a 64 KiB stack buffer for the
-//!   first read (even on immediate EOF), and promotes to a 1 MiB heap buffer
-//!   once 65,536 bytes or more are read before EOF, freed when it returns.
-//!   `throughput::hash_each` (with `std`) keeps reusable per-thread `Vec`
-//!   storage for messages of 2 to 15 chunks (16 bytes per message and 32 bytes
-//!   per chunk of payload, plus `Vec` capacity): its first such collection and
-//!   a larger one grow that storage, and a repeated collection on a live
-//!   thread allocates nothing; during thread-local teardown after that storage
-//!   is destroyed, a collection with multi-chunk items falls back to
-//!   call-local `Vec`s.
-//! - **Grouped incremental calls** use bounded stack tables and tree buffers.
-//!   `throughput::update_each` (with `std`) allocates and frees nothing beyond
-//!   the one-time per-thread SME2 flat-walk scratch noted above if a fresh
-//!   thread hashes a whole 32 KiB+ piece on a 512-bit SME2 CPU.
-//! - **Once per process**: the startup self-test's buffers on the calling
-//!   thread's stack while it runs (plus the SME2 flat-walk scratch noted above
-//!   on 512-bit SME2 CPUs).
+//!   On AArch64 Linux/macOS hosts with 512-bit SME2, the first post-init whole
+//!   32 KiB+ flat walk on a thread lazily maps a 64 KiB page-aligned anonymous
+//!   POSIX region via `mmap`/`pthread_key` and unmaps it on thread exit
+//!   (falling back to a bounded stack scratch if unavailable or on bare-metal
+//!   targets — 8 KiB up to 64 KiB inputs, 64 KiB above).
+//! - **Once per process**: the startup self-test uses stack buffers on the
+//!   calling thread while it runs (it does not touch the per-thread SME2
+//!   flat-walk scratch, which is mapped on a thread's first post-init whole
+//!   32 KiB+ walk — or when `blake3-servil`'s `initialize_multithreaded`
+//!   prepares the calling thread or starts the SME2 worker — on a 512-bit SME2
+//!   CPU).
 //! - **Nothing is wiped**: this crate does not clear what it held from
 //!   memory, and offers no call that does. A key, the message bytes a
 //!   [`Hasher`] holds and the chaining values made from them stay in the
-//!   value, in the copies the kernels leave on the stack, and in the
-//!   storage a thread keeps (`hash_each`'s, above; on CPUs with SME2,
-//!   a 64 KiB block for the chaining values of the inputs the thread
-//!   hashes, keyed ones included), until something else overwrites
-//!   them. Official BLAKE3 offers `Zeroize` for its types.
+//!   value, in the copies the kernels leave on the stack, and on SME2 hosts in
+//!   the thread's 64 KiB flat-walk scratch block, until something else
+//!   overwrites them. Official BLAKE3 offers `Zeroize` for its types.
 //!
 //! # Panics
 //!
@@ -187,49 +174,51 @@
 //! [`throughput::left_len`]) do not load the platform. The check costs
 //! nothing: it is part of the platform load made when selecting kernels.
 //!
-//! `initialize` checks the build and the CPU before the process first
-//! hashes, in well under a millisecond. It runs the assembly kernels built
-//! for this machine on fixed inputs and compares the outputs with fixed
-//! values official BLAKE3 generated (on ARM64, all but the kernels for
-//! batches of short messages of unequal lengths). A mismatch stops the process, which no
-//! caller can catch: with `std` it writes a best-effort diagnostic directly to
-//! file descriptor 2 (bypassing Rust's stderr lock and skipping an
-//! already-full pipe) and aborts; without it, the CPU's trap instruction stops
-//! it. Other threads that call `initialize` meanwhile wait for it (parked via
-//! `std::sync::Once` under `std`; spinning without `std`, so `no_std` programs
-//! with strict fixed-priority scheduling should call `initialize` before
-//! starting higher-priority callers, and programs that `fork` should finish
-//! `initialize` before forking).
+//! `initialize` runs a minimal "outside-the-box" self-test before the process
+//! first hashes, well under a millisecond: one unified six-case chained pass
+//! (~5.5 KiB total input, shared across x86-64 and AArch64) exercises the
+//! scalar ALU, `.rodata` IV, active SIMD vector unit (NEON+SHA-3 / SSE4.1 /
+//! AVX2 / AVX-512), and on SME2 hosts the 512-bit streaming matrix unit plus
+//! live `rdsvl` check, comparing each folded result with reference values from
+//! official BLAKE3 1.8.7 (and checking compiled x86-64 `LZCNT`/`BMI1` features
+//! on the host CPU). Individual unrolled static assembly variants are proved by
+//! Z3 and verified by unit tests rather than exercised on every process start.
+//! A mismatch stops the process, which no
+//! caller can catch: on Linux and macOS it attempts a best-effort diagnostic
+//! directly to file descriptor 2 (arming a best-effort `alarm(1)` watchdog
+//! around `poll(0)` and `write`, skipping already-full or already-closed pipes,
+//! and disarming `alarm(0)` before aborting) and calls `abort()` (`SIGABRT`);
+//! on bare-metal targets (`target_os = "none"`) it executes a hardware trap
+//! (`ud2` / `brk #1`). Arming and disarming `alarm` takes over (and clears)
+//! any pre-existing process real-time alarm on Linux/macOS even when the write
+//! to fd 2 is skipped. Concurrent callers of `initialize` wait on a lock-free
+//! atomic barrier until verification completes (programs that `fork` should
+//! finish `initialize` before forking).
 //!
-//! # Cargo Features
+//! # Build requirements
 //!
-//! The `std` feature (the only feature enabled by default) enables the
-//! [`Write`] implementation and `Hasher::update_reader` for [`Hasher`],
-//! the [`Read`] and [`Seek`] implementations for [`OutputReader`], owned
-//! `Batch`/`Packed` builders, and the `hash_each`/`update_each` calls.
+//! This crate is strictly `#![no_std]` with zero `alloc` usage and zero Cargo
+//! features (no `std` or `alloc` feature flags). `std::io` adapters
+//! (`Hasher::update_reader`, `Write`, `OutputReader`'s `Read`/`Seek`),
+//! heap-allocated batch helpers (`Batch::new`, `Packed<N>`), and
+//! multithreading live in `blake3-servil`.
 //!
-//! All kernels are assembled directly by `rustc` via
+//! It runs on 64-bit little-endian x86-64 (Linux GNU/musl and bare-metal
+//! `x86_64-unknown-none`) and AArch64 (Linux GNU/musl, macOS, and bare-metal
+//! `aarch64-unknown-none`). All kernels are assembled directly by `rustc` via
 //! `core::arch::global_asm!` (no external C compiler or `cc` build dependency
-//! is required for the Rust libraries). This crate runs its assembly or not at
-//! all: for portable Rust or other targets, use official BLAKE3.
+//! is required). This crate runs its assembly or not at all: for portable Rust
+//! or other targets, use official BLAKE3.
 //!
 //! [BLAKE3]: https://blake3.io
-//! [`Read`]: https://doc.rust-lang.org/std/io/trait.Read.html
-//! [`Write`]: https://doc.rust-lang.org/std/io/trait.Write.html
-//! [`Seek`]: https://doc.rust-lang.org/std/io/trait.Seek.html
 
-#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(not(test), no_std)]
 // The Kani harnesses stub every kernel in one attribute macro (src/kani_proofs.rs).
 #![cfg_attr(kani, recursion_limit = "512")]
 
-// The tests use std in every build, the no_std one included.
-#[cfg(all(test, not(feature = "std")))]
-#[macro_use]
-extern crate std;
-
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 mod lifecycle_counts;
-#[cfg(all(test, feature = "std"))]
+#[cfg(test)]
 mod contract_tests;
 #[cfg(kani)]
 mod kani_proofs;
@@ -242,181 +231,65 @@ mod asm;
 mod block;
 pub mod convenience;
 mod ct;
-#[cfg(feature = "std")]
 mod each;
 pub mod throughput;
 
 mod platform;
 
-// Platform-specific implementations of the compression function. These
-// BLAKE3-specific cfg flags are set in build.rs.
-#[cfg(blake3_avx2_ffi)]
+// Platform-specific implementations of the compression function, gated on
+// `target_arch` (build.rs restricts supported targets to Tier 1 x86-64 Linux,
+// AArch64 Linux/macOS, and bare-metal, plus Tier 2 Windows x86-64/AArch64,
+// RISC-V 64-bit, and Arm Cortex-M).
+#[cfg(target_arch = "x86_64")]
 #[path = "ffi_avx2.rs"]
 mod avx2;
-#[cfg(blake3_avx512_ffi)]
+#[cfg(target_arch = "x86_64")]
 #[path = "ffi_avx512.rs"]
 mod avx512;
-#[cfg(all(blake3_avx512_ffi, target_os = "linux"))]
+#[cfg(target_arch = "x86_64")]
 #[path = "ffi_avx512_32.rs"]
 mod avx512_32;
-#[cfg(blake3_sse41_ffi)]
+#[cfg(target_arch = "x86_64")]
 #[path = "ffi_chunk_root.rs"]
 mod chunk_root;
-mod ffi_counter;
-#[cfg(all(feature = "std", blake3_avx512_ffi, target_os = "linux"))]
+#[cfg(target_arch = "x86_64")]
 mod ffi_output;
-#[cfg(all(feature = "std", blake3_neon))]
+#[cfg(target_arch = "aarch64")]
 #[path = "ffi_output_aarch64.rs"]
 mod ffi_output;
 mod ffi_packed;
-#[cfg(blake3_neon)]
+#[cfg(target_arch = "aarch64")]
 #[path = "ffi_neon_hybrid.rs"]
 mod neon_hybrid;
-#[cfg(blake3_sme2)]
+#[cfg(target_arch = "aarch64")]
 #[path = "ffi_sme2.rs"]
 mod sme2;
 // Whole chunks and a partial one in one pass, on x86-64 (generated by
 // tools/gen_x86.py, built with the SSE4.1 and AVX2 assembly).
-#[cfg(blake3_sse41_ffi)]
+#[cfg(target_arch = "arm")]
+#[path = "ffi_cortex_m.rs"]
+mod cortex_m;
+#[cfg(target_arch = "x86_64")]
 mod ffi_partial;
-#[cfg(blake3_sse41_ffi)]
+#[cfg(target_arch = "riscv64")]
+#[path = "ffi_riscv.rs"]
+mod riscv;
+#[cfg(target_arch = "x86_64")]
 #[path = "ffi_sse41.rs"]
 mod sse41;
 
-#[cfg(feature = "std")]
-mod io;
 mod many;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod output_common;
+#[cfg(target_arch = "x86_64")]
 mod pair;
 mod self_test;
 mod stack_vec;
+mod trace;
 mod tree;
 
-/// A kind of kernel or path a call ran, for the tests that check which
-/// path a call took. Each build notes the kinds it has.
-#[derive(Clone, Copy)]
-#[allow(dead_code)]
-pub(crate) enum Ran {
-    /// The call went to the pool.
-    Pool = 1,
-    /// The call wanted SME2 and another thread held the turn.
-    TurnTaken = 2,
-    /// A task's members, all of one length, ran side by side on that
-    /// length's multi-lane kernel (lanes::Task::run_equal_members).
-    EqualMembers = 4,
-    /// A task's members ran one at a time (lanes::Task::run_members).
-    MemberAlone = 8,
-    /// A batch of one-block messages ran on the kernels' table a run at a
-    /// time (many::hash_many_on's first path).
-    BlockRun = 16,
-    /// A batch's messages of 2 to 15 chunks ran across messages
-    /// (many::hash_across).
-    Across = 32,
-    /// A batch's messages ran one at a time (many::hash_long_or_single).
-    MessageAlone = 64,
-    /// A batch of messages of up to a chunk, two or more, ran on the
-    /// kernels' table a run at a time (many::hash_many_on's short path).
-    ShortRun = 128,
-    /// Whole chunks, parents, or x86-64 multi-block batches were hashed on a
-    /// wider kernel than their count, the spare lanes a copy of the last
-    /// (rounded_lanes / round_x86_blocks).
-    RoundedUp = 256,
-    /// A table's one-block inputs were copied into one buffer for SME2's
-    /// parent kernel (sme2::hash_many): a copy of the input that blocks
-    /// handed over as the one buffer they lie in do not take
-    /// (sme2::hash_block_run).
-    Gathered = 512,
-}
+pub(crate) use trace::*;
 
-#[cfg(all(test, feature = "std"))]
-std::thread_local! {
-    /// The kinds this thread's calls ran since the test last cleared it.
-    pub(crate) static RAN: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-    /// The lanes the rounded-up hash_many calls ran at since the test last
-    /// cleared it, as a mask of widths (4 | 8 = 12: both).
-    pub(crate) static ROUNDED_WIDTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    /// `(blocks, inputs.len())` recorded at `Platform::hash_many` and
-    /// `pair::hash_many_blocks`, for verifying actual kernel dispatch widths.
-    pub(crate) static KERNEL_HASH_MANY_CALLS: core::cell::RefCell<std::vec::Vec<(usize, usize)>> = const { core::cell::RefCell::new(std::vec::Vec::new()) };
-}
-
-#[cfg(all(test, feature = "std"))]
-#[inline(always)]
-pub(crate) fn record_hash_many_call(blocks: usize, count: usize) {
-    let _ = KERNEL_HASH_MANY_CALLS.try_with(|v| v.borrow_mut().push((blocks, count)));
-}
-
-/// Note that `kind` happened: in the tests' record, and nothing in any
-/// other build (some of which have no kernel to note).
-#[inline(always)]
-#[allow(dead_code)]
-pub(crate) fn ran(kind: Ran) {
-    #[cfg(all(test, feature = "std"))]
-    let _ = RAN.try_with(|r| r.set(r.get() | kind as u32));
-    let _ = kind;
-}
-
-/// The work the tests count, for a mutant that only costs work (BLAKE3
-/// #219): an exact count on the calling thread, the same on every machine,
-/// where the digests are the same either way.
-#[derive(Clone, Copy)]
-#[allow(dead_code)]
-pub(crate) enum Counted {
-    /// A round of hash_each_on's shared lanes: one hash_many call over the
-    /// k-th chunk of every message that has one.
-    EachRound = 0,
-    /// One root output block computed alone (Output::root_output_block):
-    /// OutputReader::fill's tails, where its whole blocks go to xof_many.
-    RootBlock = 1,
-    /// One group of short collection items hashed together by blocks.
-    ByBlocksCall = 2,
-    /// One x86-64 AVX-512/AVX2 finalize_each output dispatch turn (four or
-    /// more eligible counter-zero hashers).
-    OutputGroupTurn = 3,
-    /// One pass of update_each's held groups hashed together.
-    HeldPass = 4,
-    /// One update of a block or less staged as a padded block
-    /// (Hasher::update's path for an empty stage).
-    PaddedFirstBlock = 5,
-    /// One copy of bytes into a Hasher's stage (Hasher::stage): what an
-    /// update's whole groups skip.
-    Staged = 6,
-    /// One whole subtree cut into a row for the Hasher's stack.
-    Row = 7,
-    /// One `finalize` that hashed the staged bytes apart and read the
-    /// stack, the core not copied.
-    TailApart = 8,
-    /// One whole subtree a Hasher's update hashed on SME2's flat walk, to
-    /// its one chaining value (the Hasher's hook `subtree_cv`).
-    Flat = 9,
-    /// One multi-lane SIMD `Platform::hash_many` dispatch call (#497).
-    HashManyCall = 10,
-}
-
-#[cfg(all(test, feature = "std"))]
-std::thread_local! {
-    /// This thread's counts since the test last cleared them, by Counted.
-    pub(crate) static COUNTED: [core::cell::Cell<u64>; 11] = const { [const { core::cell::Cell::new(0) }; 11] };
-}
-
-/// Count one of `what`: in the tests' record, and nothing in any other
-/// build.
-#[inline(always)]
-#[allow(dead_code)]
-pub(crate) fn counted(what: Counted) {
-    #[cfg(all(test, feature = "std"))]
-    let _ = COUNTED.try_with(|c| c[what as usize].set(c[what as usize].get() + 1));
-    let _ = what;
-}
-
-#[cfg(all(test, feature = "std"))]
-std::thread_local! {
-    /// The assembly entry points this thread's calls ran since the test
-    /// last cleared it, by address.
-    pub(crate) static RAN_ENTRIES: core::cell::RefCell<std::collections::BTreeSet<usize>> = const { core::cell::RefCell::new(std::collections::BTreeSet::new()) };
-}
-
-/// Note that the assembly entry point at `entry` ran (in the tests'
-/// record; nothing in any other build).
 /// A group count handed to a kernel that loops over groups, checked
 /// against what its proof covers: the inductions over a group loop hold
 /// for up to 2^40 groups (`tools/verify/prove_*.py`, `ULE(g, 1 << 40)`).
@@ -441,14 +314,6 @@ pub(crate) fn proved_increment(blocks: usize, inputs: usize, width: usize) -> bo
     blocks == CHUNK_LEN / BLOCK_LEN || (blocks <= 2 && inputs <= 2 * width) || (inputs == 2 && width >= 8)
 }
 
-#[inline(always)]
-#[allow(dead_code)]
-pub(crate) fn ran_kernel(entry: *const ()) {
-    #[cfg(all(test, feature = "std"))]
-    let _ = RAN_ENTRIES.try_with(|r| r.borrow_mut().insert(entry as usize));
-    let _ = entry;
-}
-
 use core::cmp;
 use core::fmt;
 use platform::{MAX_SIMD_DEGREE, Platform};
@@ -457,7 +322,8 @@ use stack_vec::StackVec;
 /// This build's version: the crate's version, and for any build but a
 /// release's own commit, the commit built and, from a dirty tree, the Git
 /// tree id of its working tree, e.g. `0.8.0+dev.<commit>.dirty.<tree>`.
-/// `b3sum --version` and the C library's `b3_version()` print it.
+/// The C library's `b3_version()` prints it (the standalone
+/// `servil-software-factory/b3sum` tool prints its own build version).
 pub use blake3_servil_version::BUILD_VERSION;
 
 /// The number of bytes in a [`struct@Hash`], 32.
@@ -840,8 +706,7 @@ impl fmt::Debug for Hash {
 /// - `Debug` shows the error variant and its invalid byte or length.
 /// - `Display` describes the invalid byte or length without promising
 ///   stable wording.
-/// - `Error` (with `std`) lets a caller report the decoding failure as a
-///   standard error.
+/// - `Error` lets a caller report the decoding failure as a standard error.
 #[derive(Clone, Debug)]
 pub struct HexError(HexErrorInner);
 
@@ -868,65 +733,10 @@ impl fmt::Display for HexError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for HexError {}
+impl core::error::Error for HexError {}
 
-pub(crate) type Output = hasher::Output<Platform>;
-
-impl Clone for Output {
-    fn clone(&self) -> Self {
-        hasher::Output {
-            block: self.block,
-            input_chaining_value: self.input_chaining_value,
-            block_len: self.block_len,
-            counter: self.counter,
-            flags: self.flags,
-            platform: self.platform,
-        }
-    }
-}
-
-impl Output {
-    pub fn root_hash(&self) -> Hash {
-        debug_assert_eq!(self.counter, 0);
-        Hash(self.root_bytes())
-    }
-
-    fn root_output_block(&self) -> [u8; 2 * OUT_LEN] {
-        counted(Counted::RootBlock);
-        self.platform.compress_xof(&self.input_chaining_value, &self.block, self.block_len, self.counter, self.flags | ROOT)
-    }
-}
-
-type ChunkState = hasher::ChunkState<Platform>;
-
-impl hasher::Blocks for Platform {
-    #[inline(always)]
-    fn compress_in_place(&self, cv: &mut CVWords, block: &[u8; BLOCK_LEN], block_len: u8, counter: u64, flags: u8) {
-        Platform::compress_in_place(self, cv, block, block_len, counter, flags)
-    }
-
-    #[inline(always)]
-    fn compress_blocks(&self, cv: &mut CVWords, blocks: &[u8], count: usize, counter: u64, flags: u8, flags_start: u8) {
-        Platform::compress_blocks(self, cv, blocks, count, counter, flags, flags_start)
-    }
-}
-
-impl ChunkState {
-    // Try to avoid buffering as much as possible, by compressing directly from
-    // the input slice when full blocks are available (src/hasher.rs).
-    #[inline(always)]
-    fn update(&mut self, input: &[u8]) -> &mut Self {
-        self.absorb(input);
-        debug_assert!(self.count() <= CHUNK_LEN);
-        self
-    }
-}
-
-// IMPLEMENTATION NOTE
-// ===================
-/// Undocumented and unstable, for benchmarks only.
-#[doc(hidden)]
+/// Whether `hash_many` increments the chunk counter across inputs (`Yes` for
+/// chunks, `No` for parent nodes and root blocks).
 #[derive(Clone, Copy)]
 pub(crate) enum IncrementCounter {
     Yes,
@@ -954,12 +764,93 @@ impl IncrementCounter {
 /// its width first, then the rest rounded.
 ///
 /// On x86-64, every power of two from 4 through the platform's widest kernel
-/// is present in `lane_widths` (so powers of two never pad and larger powers
-/// of two divide evenly by the widest kernel). Taking `platform.hash_many`
-/// directly on powers of two keeps the 1 KiB scratch buffer and extra dispatch
-/// copies out of hot callers' stack frames and cold instruction cache lines
-/// (`#376`). Non-x86 architectures have no rounding tables and call
-/// `platform.hash_many` directly with no extra branch.
+/// is a native lane width (so powers of two never pad and larger powers of two
+/// divide evenly by the widest kernel). Taking `platform.hash_many` directly on
+/// powers of two keeps the 1 KiB scratch buffer and extra dispatch copies out
+/// of hot callers' stack frames and cold instruction cache lines (`#376`).
+/// Non-x86 architectures have no rounding tables and call `platform.hash_many`
+#[cfg(target_arch = "x86_64")]
+mod x86_round {
+    use super::*;
+
+    pub(crate) fn lane_widths(platform: Platform) -> &'static [usize] {
+        match platform {
+            Platform::SSE41 => &[4],
+            Platform::AVX2 => &[4, 8],
+            Platform::AVX512 => {
+                if platform::wide_avx512() {
+                    &[4, 8, 16, 32]
+                } else {
+                    &[4, 8, 16]
+                }
+            }
+        }
+    }
+
+    /// The lanes `count` whole inputs run on when the x86 kernels' cascade would
+    /// take two or more passes for them (3 -> 4, 5..=7 -> 8, 9..=15 -> 16,
+    /// 17..=31 -> 32 on wide AVX-512). Every power of two from 4 through the
+    /// platform's widest kernel is present in `lane_widths`.
+    pub(crate) fn rounded_lanes(platform: Platform, count: usize) -> Option<usize> {
+        if count <= 2 {
+            return None;
+        }
+        lane_widths(platform).iter().copied().find(|&w| w >= count).filter(|&w| w != count)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hash_many_rounded_slow<const N: usize>(
+        platform: Platform,
+        inputs: &[&[u8; N]],
+        key: &CVWords,
+        counter: u64,
+        increment_counter: IncrementCounter,
+        flags: u8,
+        flags_start: u8,
+        flags_end: u8,
+        out: &mut [u8],
+    ) {
+        let widest = *lane_widths(platform).last().expect("every x86-64 platform has non-empty lane widths");
+        let mut inputs = inputs;
+        let mut out = out;
+        let mut counter = counter;
+        if inputs.len() > widest && rounded_lanes(platform, inputs.len() % widest).is_some() {
+            while inputs.len() > widest {
+                let (head, rest) = inputs.split_at(widest);
+                let (head_out, rest_out) = out.split_at_mut(widest * OUT_LEN);
+                platform.hash_many(head, key, counter, increment_counter, flags, flags_start, flags_end, head_out);
+                if increment_counter.yes() {
+                    counter += widest as u64;
+                }
+                inputs = rest;
+                out = rest_out;
+            }
+        }
+        if let Some(lanes) = rounded_lanes(platform, inputs.len()) {
+            ran(Ran::RoundedUp);
+            let last = *inputs.last().expect("a count that rounds up is 3 or more");
+            let mut padded = StackVec::<&[u8; N], 32>::new();
+            padded.extend_from_slice(inputs);
+            while padded.len() < lanes {
+                padded.push(last);
+            }
+            #[cfg(test)]
+            ROUNDED_WIDTH.with(|w| w.set(w.get() | padded.len()));
+            let mut scratch = [0u8; 32 * OUT_LEN];
+            platform.hash_many(&padded, key, counter, increment_counter, flags, flags_start, flags_end, &mut scratch[..lanes * OUT_LEN]);
+            out[..inputs.len() * OUT_LEN].copy_from_slice(&scratch[..inputs.len() * OUT_LEN]);
+        } else {
+            platform.hash_many(inputs, key, counter, increment_counter, flags, flags_start, flags_end, out);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+use x86_round::*;
+
+/// directly with no extra branch.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hash_many_rounded<const N: usize>(
@@ -973,22 +864,37 @@ pub(crate) fn hash_many_rounded<const N: usize>(
     flags_end: u8,
     out: &mut [u8],
 ) {
-    #[cfg(blake3_sse41_ffi)]
-    ffi_partial::hash_many_rounded(platform, inputs, key, counter, increment_counter, flags, flags_start, flags_end, out);
-    #[cfg(not(blake3_sse41_ffi))]
+    #[cfg(target_arch = "x86_64")]
+    if inputs.len().is_power_of_two() {
+        platform.hash_many(inputs, key, counter, increment_counter, flags, flags_start, flags_end, out);
+    } else {
+        hash_many_rounded_slow(platform, inputs, key, counter, increment_counter, flags, flags_start, flags_end, out);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     platform.hash_many(inputs, key, counter, increment_counter, flags, flags_start, flags_end, out);
 }
 
-#[cfg(all(test, blake3_sse41_ffi))]
-use ffi_partial::{lane_widths, rounded_lanes};
+/// Intentional low-byte extraction for test byte patterns (wrapping is
+/// the point, unlike length/count narrowing which uses `u8::try_from`).
+#[cfg(test)]
+#[inline(always)]
+pub(crate) const fn low_byte(x: usize) -> u8 {
+    x.to_le_bytes()[0]
+}
+
+/// Intentional low-byte extraction from `platform::DETECTED`'s packed `u16`.
+#[inline(always)]
+pub(crate) const fn low_byte_u16(x: u16) -> u8 {
+    x.to_le_bytes()[0]
+}
 
 // Use SIMD parallelism to hash up to MAX_SIMD_DEGREE chunks at the same time
 // on a single thread. Write out the chunk chaining values and return the
 // number of chunks hashed. These chunks are never the root and never empty;
 // those cases use a different codepath.
 fn compress_chunks_parallel(input: &[u8], key: &CVWords, chunk_counter: u64, flags: u8, platform: Platform, out: &mut [u8]) -> usize {
-    debug_assert!(!input.is_empty(), "empty chunks below the root");
-    debug_assert!(input.len() <= MAX_SIMD_DEGREE * CHUNK_LEN);
+    assert!(!input.is_empty(), "empty chunks below the root");
+    assert!(input.len() <= MAX_SIMD_DEGREE * CHUNK_LEN, "compress_chunks_parallel exceeds MAX_SIMD_DEGREE chunks");
 
     let mut chunks_exact = input.chunks_exact(CHUNK_LEN);
     let mut chunks_array = StackVec::<&[u8; CHUNK_LEN], MAX_SIMD_DEGREE>::new();
@@ -997,29 +903,22 @@ fn compress_chunks_parallel(input: &[u8], key: &CVWords, chunk_counter: u64, fla
     }
     // A whole chunk and a partial one, on AVX2 or AVX-512: their first
     // blocks side by side (pair.rs).
+    #[cfg(target_arch = "x86_64")]
     if pair::takes(platform, input.len()) {
         out[..2 * OUT_LEN].copy_from_slice(&pair::parent(input, key, chunk_counter, flags, platform));
         return 2;
     }
     // Whole chunks that leave a lane spare, and a partial one: one pass,
     // the partial chunk in the spare lane.
-    #[cfg(blake3_sse41_ffi)]
+    #[cfg(target_arch = "x86_64")]
     if ffi_partial::try_hash_chunks_with_partial(platform, &chunks_array, chunks_exact.remainder(), key, chunk_counter, flags, out) {
         return chunks_array.len() + 1;
     }
     // Whole chunks and a partial one, on the NEON hybrids: where a q kernel
     // covers the count, the partial chunk runs on the scalar units beside
     // the whole chunks rather than after them.
-    #[cfg(blake3_neon)]
-    let hybrids = matches!(platform, Platform::NEON);
-    #[cfg(blake3_sme2)]
-    let hybrids = hybrids || matches!(platform, Platform::SME2);
-    #[cfg(blake3_neon)]
-    if !chunks_exact.remainder().is_empty()
-        && hybrids
-        && neon_hybrid::partial_pays(chunks_array.len(), chunks_exact.remainder().len())
-        && neon_hybrid::sha3_detected()
-    {
+    #[cfg(target_arch = "aarch64")]
+    if !chunks_exact.remainder().is_empty() && neon_hybrid::partial_pays(chunks_array.len(), chunks_exact.remainder().len()) && neon_hybrid::sha3_detected() {
         // Sound: `partial_pays` verified the chunk count and `sha3_detected()` verified SHA-3 support; `out` holds enough room for `chunks_array.len() + 1` CVs.
         unsafe {
             neon_hybrid::hash_chunks_with_partial(&chunks_array, chunks_exact.remainder(), key, chunk_counter, flags, CHUNK_START, CHUNK_END, out);
@@ -1047,35 +946,32 @@ fn compress_chunks_parallel(input: &[u8], key: &CVWords, chunk_counter: u64, fla
 // number of parents hashed. (If there's an odd input chaining value left over,
 // return it as an additional output.) These parents are never the root and
 // never empty; those cases use a different codepath.
-#[doc(hidden)]
 pub(crate) fn compress_parents_parallel(child_chaining_values: &[u8], key: &CVWords, flags: u8, platform: Platform, out: &mut [u8]) -> usize {
-    debug_assert_eq!(child_chaining_values.len() % OUT_LEN, 0, "wacky hash bytes");
+    assert_eq!(child_chaining_values.len() % OUT_LEN, 0, "chaining values are 32 bytes each");
     let num_children = child_chaining_values.len() / OUT_LEN;
-    debug_assert!(num_children >= 2, "not enough children");
-    debug_assert!(num_children <= 2 * MAX_SIMD_DEGREE, "too many");
+    assert!((2..=2 * MAX_SIMD_DEGREE).contains(&num_children), "compress_parents_parallel expects 2..=2*MAX_SIMD_DEGREE children");
 
-    let mut parents_exact = child_chaining_values.chunks_exact(BLOCK_LEN);
-    let mut parents_array = StackVec::<&[u8; BLOCK_LEN], MAX_SIMD_DEGREE>::new();
-    for parent in &mut parents_exact {
-        parents_array.push(parent.try_into().unwrap());
-    }
+    let (parent_blocks, remainder) = child_chaining_values.as_chunks::<BLOCK_LEN>();
+    let parents_so_far = parent_blocks.len();
     let flags = flags | PARENT;
-    #[cfg(blake3_sme2)]
+    #[cfg(target_arch = "aarch64")]
     let on_sme2 = matches!(platform, Platform::SME2);
-    #[cfg(not(blake3_sme2))]
+    #[cfg(not(target_arch = "aarch64"))]
     let on_sme2 = false;
     if on_sme2 {
-        // SME2's parent kernel reads a group of sixteen blocks through
-        // one pointer: the parents go to it as the run of memory they
-        // are, not as the table of borrows made above (which the other
-        // platforms take, and of which only the count is used here).
-        #[cfg(blake3_sme2)]
+        // SME2's parent kernel reads a contiguous run of 64-byte parent blocks
+        // directly, without constructing a pointer table.
+        #[cfg(target_arch = "aarch64")]
         // Sound: the platform is SME2 only where detection found SME2
         // with 512-bit streaming vectors.
         unsafe {
-            sme2::hash_block_run(child_chaining_values.as_chunks::<BLOCK_LEN>().0.as_flattened(), key, flags, out)
+            sme2::hash_block_run(parent_blocks.as_flattened(), key, flags, out)
         };
     } else {
+        let mut parents_array = StackVec::<&[u8; BLOCK_LEN], MAX_SIMD_DEGREE>::new();
+        for parent in parent_blocks {
+            parents_array.push(parent);
+        }
         hash_many_rounded(
             platform,
             &parents_array,
@@ -1090,70 +986,121 @@ pub(crate) fn compress_parents_parallel(child_chaining_values: &[u8], key: &CVWo
     }
 
     // If there's an odd child left over, it becomes an output.
-    let parents_so_far = parents_array.len();
-    if !parents_exact.remainder().is_empty() {
-        out[parents_so_far * OUT_LEN..][..OUT_LEN].copy_from_slice(parents_exact.remainder());
+    if !remainder.is_empty() {
+        out[parents_so_far * OUT_LEN..][..OUT_LEN].copy_from_slice(remainder);
         parents_so_far + 1
     } else {
         parents_so_far
     }
 }
 
-// Hash a subtree with the walk (src/tree.rs, `children`), condensing its
-// chaining values down to a single parent node. Don't compress that
-// last parent node, however. Instead, return its message bytes (the
-// concatenated chaining values of its children). This is necessary when the
-// first call to update() supplies a complete subtree, because the topmost
-// parent node of that subtree could end up being the root. It's also necessary
-// for extended output in the general case.
-//
-// This function is not used on inputs of 1 chunk or less. That's a
-// different codepath. Its arrays live in tree::root_children, out of line.
+// Hash a subtree with the walk (src/tree.rs, `children`), returning its two
+// child chaining values directly without flattening and splitting a 64-byte
+// block. This function is not used on inputs of 1 chunk or less.
 #[inline]
-#[doc(hidden)]
-pub(crate) fn compress_subtree_to_parent_node(input: &[u8], ahead: usize, key: &CVWords, chunk_counter: u64, flags: u8, platform: Platform) -> [u8; BLOCK_LEN] {
-    debug_assert!(input.len() > CHUNK_LEN);
+pub(crate) fn compress_subtree_to_parent_node(input: &[u8], ahead: usize, key: &CVWords, chunk_counter: u64, flags: u8, platform: Platform) -> [CVBytes; 2] {
+    assert!(input.len() > CHUNK_LEN, "compress_subtree_wide requires more than one chunk");
     let kernels = tree::PlatformKernels { key, flags, platform };
-    let [left, right] = tree::root_children(&kernels, input, ahead, chunk_counter);
-    let mut block = [0u8; BLOCK_LEN];
-    block[..OUT_LEN].copy_from_slice(&left);
-    block[OUT_LEN..].copy_from_slice(&right);
-    block
+    tree::root_children(&kernels, input, ahead, chunk_counter)
+}
+
+// The root hash of a single-block input (`<= 64` bytes), in one kernel call
+// without multi-block length arithmetic or 64-byte stack realignment; short
+// inputs zero-fill `padded` lazily only on the `< 64` arm so exact 64-byte
+// dynamic slices skip both 32-byte zeroing stores while preserving
+// shrink-wrapped `TreeHasher::hash(&[u8])` codegen (#586, #589).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn hash_one_block_root(input: &[u8], key: &CVWords, flags: u8) -> Hash {
+    assert!(input.len() <= BLOCK_LEN, "one block or less");
+    let mut padded;
+    let last: &[u8; BLOCK_LEN] = match input.try_into() {
+        Ok(full) => full,
+        Err(_) => {
+            padded = [0u8; BLOCK_LEN];
+            padded[..input.len()].copy_from_slice(input);
+            &padded
+        }
+    };
+    let mut out = [0u8; OUT_LEN];
+    // Sound: `blocks == 1`, so `c1u` selects `last` before loading and reads
+    // only the 64-byte `last` block and `key`, writing 32 bytes to `out`.
+    unsafe {
+        neon_hybrid::hash_chunk_unrolled(
+            last.as_ptr(),
+            1,
+            last,
+            u8::try_from(input.len()).expect("block <= 64"),
+            key,
+            0,
+            flags,
+            CHUNK_START,
+            CHUNK_END | ROOT,
+            &mut out,
+        );
+    }
+    Hash(out)
 }
 
 // The root hash of an input of one chunk or less, in one kernel call. The
 // whole blocks are read in place, the final one too when it is full; a
 // short final block (and the empty block for the empty input) is copied
-// into a zero-padded buffer, which is the copy ChunkState::update() makes
-// too. The scalar kernel runs on every AArch64 core, so this path needs no
-// platform check.
-#[cfg(blake3_neon)]
-#[inline]
+// into a zero-padded stack buffer only on the short-tail arm (so exact
+// 64/128/.../1024-byte dynamic slices avoid unnecessary zero-fill stores).
+// Kept out of line so general cold callers (`convenience::hash` and
+// `throughput::hash_multithreaded`) keep their small frames and I-cache
+// footprint. The scalar kernel runs on every AArch64 core, so this path
+// needs no platform check (#589).
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(never)]
 fn hash_one_chunk_root(input: &[u8], key: &CVWords, flags: u8) -> Hash {
-    debug_assert!(input.len() <= CHUNK_LEN);
+    assert!(input.len() <= CHUNK_LEN, "one chunk or less");
     let blocks = cmp::max(1, input.len().div_ceil(BLOCK_LEN));
     let whole = (blocks - 1) * BLOCK_LEN;
     let tail = &input[whole..];
-    /// The padded last block, 64-byte aligned as hasher::Output's is
-    /// (src/hasher.rs explains).
-    #[repr(align(64))]
-    struct Aligned64([u8; BLOCK_LEN]);
-    let padded;
+    let mut padded;
     let last: &[u8; BLOCK_LEN] = match tail.try_into() {
         Ok(full) => full,
         Err(_) => {
-            let mut block = Aligned64([0; BLOCK_LEN]);
-            block.0[..tail.len()].copy_from_slice(tail);
-            padded = block;
-            &padded.0
+            padded = [0u8; BLOCK_LEN];
+            padded[..tail.len()].copy_from_slice(tail);
+            &padded
         }
     };
-    let mut out = [0u8; OUT_LEN];
-    // Sound: `input` holds `(blocks - 1) * BLOCK_LEN` readable bytes before `tail`, `blocks` is in 1..=16, and `last` is 64 readable bytes.
-    unsafe {
-        neon_hybrid::hash_chunk(input.as_ptr(), blocks, last, tail.len().to_le_bytes()[0], key, 0, flags, CHUNK_START, CHUNK_END | ROOT, &mut out);
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let platform = crate::platform::Platform::detect_unchecked();
+        let mut cv = *key;
+        if blocks > 1 {
+            platform.compress_blocks(&mut cv, &input[..whole], blocks - 1, 0, flags, CHUNK_START);
+        }
+        let last_flags = flags | if blocks == 1 { CHUNK_START } else { 0 } | CHUNK_END | ROOT;
+        platform.compress_in_place(&mut cv, last, u8::try_from(tail.len()).expect("tail block <= 64"), 0, last_flags);
+        return Hash(crate::hasher::le_bytes(&cv));
     }
-    Hash(out)
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut out = [0u8; OUT_LEN];
+        // Sound: `blocks` is in 1..=16 and `last` is 64 readable bytes; when
+        // `blocks == 1`, `c1` selects `last` before loading and never reads
+        // `input.as_ptr()`; when `blocks >= 2`, `input` holds `(blocks - 1) * BLOCK_LEN`
+        // readable bytes before `tail`.
+        unsafe {
+            neon_hybrid::hash_chunk(
+                input.as_ptr(),
+                blocks,
+                last,
+                u8::try_from(tail.len()).expect("tail block <= 64"),
+                key,
+                0,
+                flags,
+                CHUNK_START,
+                CHUNK_END | ROOT,
+                &mut out,
+            );
+        }
+        Hash(out)
+    }
 }
 
 /// Run the startup self-test and detect the CPU: every program calls this
@@ -1172,22 +1119,263 @@ pub fn initialize() {
     self_test::ensure();
 }
 
-/// Scheduling and storage setup shared with `blake3-servil`'s workers.
-/// Hashing goes through the checked calls on `throughput::TreeHasher`.
+/// Internal cross-crate hooks shared solely with `blake3-servil`.
+/// Hashing goes through the checked calls on `throughput::TreeHasher`;
+/// no raw kernels, keys, flags, or `Platform` values cross this boundary (#460).
+///
+/// Positive control (opaque turn still exists):
+/// ```no_run
+/// blake3_servil_core::initialize();
+/// let turn = blake3_servil_core::__private::Sme2Turn::acquire();
+/// let _ = (turn.is_sme2(), turn.simd_degree(), blake3_servil_core::__private::has_sme2());
+/// ```
+///
+/// Retired platform/bypass and scattered hidden items cannot be named on the public surface:
+/// ```compile_fail,E0432
+/// use blake3_servil_core::thread_support::Sme2Turn;
+/// ```
+/// ```compile_fail,E0432
+/// use blake3_servil_core::__private::Platform;
+/// ```
+/// ```compile_fail,E0425
+/// let _ = blake3_servil_core::__private::MAX_SIMD_DEGREE;
+/// ```
+/// ```compile_fail,E0425
+/// let _ = blake3_servil_core::__private::slot_len(64);
+/// ```
+/// ```compile_fail,E0425
+/// let _ = blake3_servil_core::throughput::blocks_per(64);
+/// ```
+/// ```compile_fail,E0599
+/// use blake3_servil_core::throughput::Batch;
+/// let _ = Batch::in_place;
+/// ```
+/// ```compile_fail,E0624
+/// use blake3_servil_core::throughput::Part;
+/// let _ = Part::from_checked_slots;
+/// ```
+/// ```compile_fail,E0599
+/// use blake3_servil_core::throughput::TreeHasher;
+/// let _ = TreeHasher::hash_on;
+/// ```
+/// ```compile_fail,E0624
+/// use blake3_servil_core::throughput::TreeHasher;
+/// let _ = TreeHasher::subtree_cv_under;
+/// ```
+/// ```compile_fail,E0624
+/// use blake3_servil_core::throughput::TreeHasher;
+/// let _ = TreeHasher::try_hash_group;
+/// ```
+/// Signature-independent check that retired hidden methods stay absent on
+/// `TreeHasher` (any re-exposed inherent method shadows the trait constant
+/// and fails compilation with E0308 on both stable and nightly):
+/// ```
+/// use blake3_servil_core::throughput::TreeHasher;
+/// trait RetiredCheck {
+///     #[allow(non_upper_case_globals)]
+///     const hash_many_on: ();
+///     #[allow(non_upper_case_globals)]
+///     const try_hash_group_on: ();
+///     #[allow(non_upper_case_globals)]
+///     const try_hash_group: ();
+/// }
+/// impl RetiredCheck for TreeHasher {
+///     const hash_many_on: () = ();
+///     const try_hash_group_on: () = ();
+///     const try_hash_group: () = ();
+/// }
+/// let (): () = TreeHasher::hash_many_on;
+/// let (): () = TreeHasher::try_hash_group_on;
+/// let (): () = TreeHasher::try_hash_group;
+/// ```
+/// ```compile_fail,E0599
+/// use blake3_servil_core::throughput::TreeHasher;
+/// let _ = TreeHasher::subtree_cv_on;
+/// ```
+/// ```compile_fail,E0599
+/// use blake3_servil_core::throughput::TreeHasher;
+/// let _ = TreeHasher::subtree_halves_on;
+/// ```
+/// ```compile_fail,E0599
+/// use blake3_servil_core::throughput::TreeHasher;
+/// let _ = TreeHasher::last_cv_on;
+/// ```
 #[doc(hidden)]
-#[cfg(feature = "std")]
-pub mod thread_support {
-    pub use crate::each::prepare_thread as prepare_collection_thread;
-    pub use crate::many::{assert_slots, slot_len};
-    pub use crate::platform::{MAX_SIMD_DEGREE, Platform, Sme2Turn};
-    #[cfg(blake3_sme2)]
+pub mod __private {
+    pub use crate::many::assert_slots;
+    pub use crate::platform::Sme2Turn;
+    #[cfg(target_arch = "aarch64")]
     pub use crate::sme2::prepare_thread_scratch as prepare_sme2_scratch;
+
+    /// Unsafe supertrait guarding [`crate::throughput::Prepared`].
+    ///
+    /// Safe external code cannot implement this trait (`E0200`). It is
+    /// `#[doc(hidden)]` and shared with `blake3-servil`'s owning batch types;
+    /// any `unsafe impl` must uphold every invariant below or memory safety
+    /// (including in `blake3-servil`'s multithreaded `Pipeline`) is violated.
+    ///
+    /// # Safety
+    ///
+    /// Implementors must guarantee all of the following for
+    /// [`crate::throughput::Prepared::bytes`],
+    /// [`crate::throughput::Prepared::message_len`], and
+    /// [`crate::throughput::Prepared::slot`]:
+    /// - **Deterministic & immutable:** repeated calls on the same `&self`
+    ///   without intervening `&mut self` mutation return identical `slot`,
+    ///   `message_len`, and `bytes` slices (no interior mutability or
+    ///   concurrent aliasing writes while borrowed).
+    /// - **Valid layout:** `slot > 0` and `bytes.len() % slot == 0`, and
+    ///   either **block-padded** (`slot == blocks_per(message_len) * BLOCK_LEN`,
+    ///   with every trailing byte `slot_bytes[message_len..slot] == 0` whenever
+    ///   `message_len > 0` — note `[[u8; 64]]` satisfies this with zero
+    ///   trailing padding) or **tightly packed** (`slot == message_len` with
+    ///   `message_len` equal to `16` or `32`).
+    /// - **Address stability across moves (for `'static` / `Pipeline` batches):**
+    ///   any `'static` implementor whose backing bytes may be handed to
+    ///   `blake3-servil`'s `Pipeline::batch` must store its bytes in stable
+    ///   heap or static memory (never inline inside `Self`), so that raw
+    ///   pointers derived from `bytes()` remain valid and unchanged if `self`
+    ///   is moved into worker storage and back out in `Event::Batch`.
+    ///
+    /// Safe external code cannot implement this trait:
+    /// ```compile_fail,E0200
+    /// use blake3_servil_core::__private::PreparedSealed;
+    /// struct Evil;
+    /// impl PreparedSealed for Evil {}
+    /// ```
+    pub unsafe trait PreparedSealed {}
+
+    /// Blocks per message of `message_len` bytes (at least 1).
+    #[inline]
+    pub fn blocks_per(message_len: usize) -> usize {
+        crate::block::blocks_per(message_len)
+    }
+
+    /// Reconstruct a checked `Part` from raw slot-aligned bytes of a validated
+    /// `Prepared` batch (used by `blake3-servil`'s worker tasks; BLAKE3 #458).
+    ///
+    /// # Safety
+    ///
+    /// Same safety contract as `Part::from_checked_slots`.
+    #[inline]
+    pub unsafe fn part_from_checked_slots(bytes: &[u8], message_len: usize, slot: usize) -> crate::throughput::Part<'_> {
+        // Sound: caller upholds the slot-alignment and zero-padding contract.
+        unsafe { crate::throughput::Part::from_checked_slots(bytes, message_len, slot) }
+    }
+
+    /// Checked subtree CV under an already-held [`Sme2Turn`].
+    #[inline]
+    pub fn tree_subtree_cv_under(tree: &crate::throughput::TreeHasher, turn: &Sme2Turn, level: u32, index: u64, input: &[u8]) -> crate::throughput::Cv {
+        tree.subtree_cv_under(turn, level, index, input)
+    }
+
+    /// Internal subtree-halves helper for `blake3-servil` (`Pipeline` and
+    /// `update_multithreaded`; not part of the public `TreeHasher` API).
+    #[inline]
+    pub fn tree_subtree_halves(tree: &crate::throughput::TreeHasher, level: u32, index: u64, input: &[u8]) -> [crate::throughput::Cv; 2] {
+        tree.subtree_halves(level, index, input)
+    }
+
+    /// Internal subtree-callback update seam for `blake3-servil::throughput::update_multithreaded`
+    /// (not part of the public `Hasher` API).
+    #[inline]
+    pub fn hasher_update_with<'h>(
+        hasher: &'h mut crate::convenience::Hasher,
+        input: &[u8],
+        min_len: usize,
+        halves: &dyn Fn(&crate::throughput::TreeHasher, u32, u64, &[u8]) -> [crate::throughput::Cv; 2],
+    ) -> &'h mut crate::convenience::Hasher {
+        hasher.update_with(input, min_len, halves)
+    }
+
+    /// Try the whole-block lanes with separate readable inputs.
+    #[inline]
+    pub fn tree_try_hash_group<'a>(
+        tree: &crate::throughput::TreeHasher,
+        count: usize,
+        input: impl Fn(usize) -> &'a [u8],
+        output: impl FnMut(usize, [u8; crate::OUT_LEN]),
+    ) -> bool {
+        tree.try_hash_group(count, input, output)
+    }
+
+    /// Whether this process's detected platform uses a shared SME2 unit.
+    #[inline]
+    pub fn has_sme2() -> bool {
+        crate::platform::Platform::detect().is_sme2()
+    }
+
+    /// Encoded length hint carried by a `convenience::Hasher` (for
+    /// `blake3-servil`'s `Hasher::update_reader` buffer right-sizing).
+    #[inline(always)]
+    pub fn hasher_length_hint(hasher: &crate::convenience::Hasher) -> Option<u64> {
+        hasher.length_hint()
+    }
+
+    /// Best-effort diagnostic to fd 2 (delegates to `self_test::fail_stop_bytes`),
+    /// then `abort()` (`SIGABRT`) on Linux/macOS or a hardware trap on bare-metal.
+    /// Shared with `blake3-servil` so both crates use one fail-stop implementation.
+    #[cold]
+    pub fn fail_stop(why: &str) -> ! {
+        crate::self_test::fail_stop_bytes(why.as_bytes())
+    }
 }
 
-/// An alias to distinguish [`context_key`](throughput::context_key) outputs from other keys.
-/// It is a plain byte array, and so are its traits: its `Debug` prints the
-/// key, and its `==` promises no constant time.
-pub type ContextKey = [u8; KEY_LEN];
+/// A hashed key-derivation context returned by [`throughput::context_key`],
+/// for passing to [`Mode::DeriveKeyWith`].
+///
+/// Wrapping the 32-byte key in a distinct type prevents accidentally passing a
+/// raw `[u8; 32]` key or digest where a derived context key is required, and
+/// prevents constructing a `ContextKey` except via [`throughput::context_key`]:
+///
+/// ```compile_fail,E0308
+/// use blake3_servil_core::Mode;
+/// let raw = [0u8; 32];
+/// let _ = Mode::DeriveKeyWith(&raw);
+/// ```
+/// ```compile_fail,E0423
+/// use blake3_servil_core::ContextKey;
+/// let _ = ContextKey([0u8; 32]);
+/// ```
+/// ```compile_fail,E0624
+/// use blake3_servil_core::ContextKey;
+/// let _ = ContextKey::from_bytes([0u8; 32]);
+/// ```
+///
+/// `ContextKey` is `#[repr(transparent)]` over `[u8; KEY_LEN]`, so FFI wrappers
+/// (such as C bindings) may embed it in `#[repr(C)]` types or pass it across
+/// `extern "C"` boundaries while safe Rust callers still cannot forge one from
+/// arbitrary bytes.
+///
+/// # Trait implementations
+///
+/// - `Clone` copies the 32-byte context key.
+/// - `Copy` preserves the 32-byte context key without moving.
+/// - `Debug` prints `ContextKey([..])` without disclosing key bytes.
+/// - `Eq` treats two context keys as equal exactly when their 32 bytes match.
+/// - `PartialEq` compares the underlying 32 bytes (not constant-time).
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ContextKey([u8; KEY_LEN]);
+
+impl ContextKey {
+    /// The 32-byte derived context key.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
+
+    #[inline]
+    pub(crate) const fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl fmt::Debug for ContextKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ContextKey([..])")
+    }
+}
 
 /// Prepared BLAKE3 mode (immutable key words + domain flags), private so
 /// nothing outside `domain` can mutate them independently or pair non-IV
@@ -1212,8 +1400,10 @@ pub(crate) mod domain {
             match mode {
                 Mode::Plain => Self::plain(),
                 Mode::Keyed(key) => Self { key: platform::words_from_le_bytes_32(key), flags: KEYED_HASH },
-                Mode::DeriveKey(context) => Self { key: platform::words_from_le_bytes_32(&throughput::context_key(context)), flags: DERIVE_KEY_MATERIAL },
-                Mode::DeriveKeyWith(context_key) => Self { key: platform::words_from_le_bytes_32(context_key), flags: DERIVE_KEY_MATERIAL },
+                Mode::DeriveKey(context) => {
+                    Self { key: platform::words_from_le_bytes_32(throughput::context_key(context).as_bytes()), flags: DERIVE_KEY_MATERIAL }
+                }
+                Mode::DeriveKeyWith(context_key) => Self { key: platform::words_from_le_bytes_32(context_key.as_bytes()), flags: DERIVE_KEY_MATERIAL },
             }
         }
 
@@ -1227,7 +1417,6 @@ pub(crate) mod domain {
             self.flags
         }
 
-        #[cfg(any(feature = "std", blake3_sse41_ffi))]
         #[inline(always)]
         pub(crate) const fn is_plain(&self) -> bool {
             self.flags == 0
@@ -1296,9 +1485,8 @@ pub(crate) fn hash_serial(input: &[u8], key: &CVWords, flags: u8) -> Hash {
     hash_serial_from(Platform::detect(), input, key, flags, false)
 }
 
-/// [`hash_serial`] for a call now and then (`convenience`'s): its kernels'
-/// code prefetched first, where that helps a call whose code has left the
-/// caches (AGENTS, "Cold calls and warm calls, by their API").
+/// [`hash_serial`] for occasional cold calls (`convenience`): prefetches the
+/// kernel code first where that helps a call whose code has left the caches.
 #[inline]
 fn hash_serial_cold(input: &[u8], key: &CVWords, flags: u8) -> Hash {
     hash_serial_from(Platform::detect(), input, key, flags, true)
@@ -1317,11 +1505,11 @@ fn hash_serial_from(platform: Platform, input: &[u8], key: &CVWords, flags: u8, 
     // One comparison on the path of a chunk or less: everything else is
     // out of line, so that path's code stays as small as it was (a call
     // after other work fetches every line of it from DRAM).
-    #[cfg(all(blake3_neon, feature = "std"))]
+    #[cfg(target_arch = "aarch64")]
     if cold && (CHUNK_LEN + 1..PREFETCH_BELOW).contains(&input.len()) {
         prefetch_cold(input.len(), turn.platform(), false);
     }
-    #[cfg(not(all(blake3_neon, feature = "std")))]
+    #[cfg(not(target_arch = "aarch64"))]
     let _ = cold;
     hash_serial_on(input, key, flags, turn.platform())
 }
@@ -1342,13 +1530,13 @@ fn hash_serial_from(platform: Platform, input: &[u8], key: &CVWords, flags: u8, 
 /// dropped); a rolled four-lane NEON path for calls after a pause (1.3 KB,
 /// 1.2-1.5x slower: a four-lane NEON BLAKE3 is bound by its chains'
 /// latency, where the hybrids' integer lanes fill the idle issue slots).
-#[cfg(all(blake3_neon, feature = "std"))]
+#[cfg(target_arch = "aarch64")]
 const PREFETCH_BELOW: usize = 64 * 1024;
 
 /// Prefetch the kernels hashing `len` bytes runs, for a call now and then:
 /// a one-shot call's (prefetch_kernels), or with `fresh_hasher` a fresh
 /// Hasher's first update's (prefetch_update_kernels).
-#[cfg(all(blake3_neon, feature = "std"))]
+#[cfg(target_arch = "aarch64")]
 // Cold for layout: the path of a chunk or less falls through past its
 // call, on the lines it had before the call existed.
 #[cold]
@@ -1363,9 +1551,9 @@ fn prefetch_cold(len: usize, platform: Platform, fresh_hasher: bool) {
 
 /// Prefetch the code of the kernels hashing `len` bytes on `platform`
 /// runs: SME2's from 16 chunks, else the hybrids', chunks to root.
-#[cfg(all(blake3_neon, feature = "std"))]
+#[cfg(target_arch = "aarch64")]
 fn prefetch_kernels(len: usize, platform: Platform) {
-    #[cfg(blake3_sme2)]
+    #[cfg(target_arch = "aarch64")]
     if matches!(platform, Platform::SME2) && len >= SME2_SIZED_LEN {
         sme2::prefetch_code();
         // Below the flat walk, sixteen chunks' values merge on the hybrids.
@@ -1375,11 +1563,7 @@ fn prefetch_kernels(len: usize, platform: Platform) {
         return;
     }
     // Below 16 chunks the SME2 platform runs the hybrids too.
-    #[cfg(blake3_sme2)]
-    let hybrids = matches!(platform, Platform::NEON | Platform::SME2);
-    #[cfg(not(blake3_sme2))]
-    let hybrids = matches!(platform, Platform::NEON);
-    if hybrids && neon_hybrid::sha3_detected() {
+    if matches!(platform, Platform::NEON | Platform::SME2) && neon_hybrid::sha3_detected() {
         let total_chunks = len.div_ceil(CHUNK_LEN);
         let whole = (len / CHUNK_LEN).min(16);
         let partial = if whole == 16 { 0 } else { len % CHUNK_LEN };
@@ -1390,7 +1574,7 @@ fn prefetch_kernels(len: usize, platform: Platform) {
 /// Prefetch the code a fresh Hasher's update of `len` bytes runs: the
 /// subtrees its loop cuts (hasher::subtree_len from counter 0, up to the last
 /// chunk, which waits in the chunk state), each one's kernels.
-#[cfg(all(blake3_neon, feature = "std"))]
+#[cfg(target_arch = "aarch64")]
 fn prefetch_update_kernels(len: usize, platform: Platform) {
     if !neon_hybrid::sha3_detected() {
         return;
@@ -1399,7 +1583,6 @@ fn prefetch_update_kernels(len: usize, platform: Platform) {
     while left > CHUNK_LEN {
         let subtree = hasher::subtree_len(counter, left);
         let chunks = subtree / CHUNK_LEN;
-        #[cfg(blake3_sme2)]
         if matches!(platform, Platform::SME2) && chunks >= 16 {
             sme2::prefetch_code();
             if !sme2::flat_takes(subtree) {
@@ -1413,7 +1596,6 @@ fn prefetch_update_kernels(len: usize, platform: Platform) {
         counter += chunks as u64;
         left -= subtree;
     }
-    let _ = platform;
 }
 
 /// The smallest input the SME2 kernels take part in: one group of sixteen
@@ -1426,16 +1608,15 @@ pub(crate) const SME2_SIZED_BATCH: usize = 16;
 
 /// [`hash_serial`] with the tree's kernels chosen by the caller (a pool
 /// piece runs the NEON hybrids); one chunk or less runs the scalar kernel
-/// on every platform.
-#[inline]
-#[doc(hidden)]
+/// on every platform. Kept out of line so cold callers (`OneMessage|64 B`)
+/// stay compact instead of pulling `chunk_root` inline across call sites.
+#[inline(never)]
 pub(crate) fn hash_serial_on(input: &[u8], key: &CVWords, flags: u8, platform: Platform) -> Hash {
     Hash(tree::hash(&tree::PlatformKernels { key, flags, platform }, input))
 }
 
 /// [`hash_many`] in the mode of `key` and `flags`, on the calling thread.
 #[inline]
-#[doc(hidden)]
 pub(crate) fn hash_many_serial(input: &[u8], message_len: usize, slot: usize, key: &CVWords, flags: u8, out: &mut [[u8; OUT_LEN]]) {
     hash_many_serial_from(Platform::detect(), input, message_len, slot, key, flags, out);
 }
@@ -1444,12 +1625,12 @@ pub(crate) fn hash_many_serial(input: &[u8], message_len: usize, slot: usize, ke
 /// [`hash_serial_from`]).
 #[inline]
 fn hash_many_serial_from(platform: Platform, input: &[u8], message_len: usize, slot: usize, key: &CVWords, flags: u8, out: &mut [[u8; OUT_LEN]]) {
-    let turn = platform::Sme2Turn::take(platform, many::sme2_sized(message_len, out.len()));
+    let turn = platform::Sme2Turn::take(platform, many::sme2_sized(message_len, slot, out.len()));
     many::hash_many_on(input, message_len, slot, key, flags, out, turn.platform());
 }
 
 mod hasher;
-use hasher::CvStack;
+pub(crate) use hasher::{ChunkState, CvStack, Output};
 
 mod incremental;
 pub(crate) use incremental::*;
@@ -1469,13 +1650,12 @@ pub(crate) use incremental::*;
 /// security.
 ///
 /// Avoid relying on the secrecy of the output offset, that is, the number of output bytes read or
-/// the arguments to [`seek`](struct.OutputReader.html#method.seek) or
-/// [`set_position`](struct.OutputReader.html#method.set_position). [_Block-Cipher-Based Tree
-/// Hashing_ by Aldo Gunsing](https://eprint.iacr.org/2022/283) shows that an attacker who knows
-/// both the message and the key (if any) can easily determine the offset of an extended output.
-/// For comparison, AES-CTR has a similar property: if you know the key, you can decrypt a block
-/// from an unknown position in the output stream to recover its block index. Callers with strong
-/// secret keys aren't affected in practice, but secret offsets are a [design
+/// the argument to [`set_position`](struct.OutputReader.html#method.set_position).
+/// [_Block-Cipher-Based Tree Hashing_ by Aldo Gunsing](https://eprint.iacr.org/2022/283) shows
+/// that an attacker who knows both the message and the key (if any) can easily determine the offset
+/// of an extended output. For comparison, AES-CTR has a similar property: if you know the key, you
+/// can decrypt a block from an unknown position in the output stream to recover its block index.
+/// Callers with strong secret keys aren't affected in practice, but secret offsets are a [design
 /// smell](https://en.wikipedia.org/wiki/Design_smell) in any case.
 ///
 /// # Trait implementations
@@ -1483,10 +1663,6 @@ pub(crate) use incremental::*;
 /// - `Clone` reads the same output from the same position, with an
 ///   independent cursor.
 /// - `Debug` reports the position without disclosing the output or key.
-/// - `Read` (with `std`) advances by the bytes returned, stopping at
-///   position `u64::MAX`.
-/// - `Seek` (with `std`) moves within the same output, clamping past its
-///   end and refusing negative positions and seeks relative to the end.
 #[derive(Clone)]
 pub struct OutputReader {
     inner: Output,
@@ -1502,30 +1678,27 @@ impl OutputReader {
 
     // This helper function handles both the case where the output buffer is
     // shorter than one block, and the case where our position_within_block is
-    // non-zero.
-    fn fill_one_block(&mut self, buf: &mut &mut [u8]) {
+    // non-zero. Returns the remaining unfilled suffix of `buf`.
+    fn fill_one_block<'a>(&mut self, buf: &'a mut [u8]) -> &'a mut [u8] {
         if !self.cache_valid {
             self.cached_block = self.inner.root_output_block();
             self.cache_valid = true;
         }
         let output_bytes = &self.cached_block[self.position_within_block as usize..];
         let take = cmp::min(buf.len(), output_bytes.len());
-        buf[..take].copy_from_slice(&output_bytes[..take]);
+        let (head, tail) = buf.split_at_mut(take);
+        head.copy_from_slice(&output_bytes[..take]);
         self.position_within_block += u8::try_from(take).expect("take <= BLOCK_LEN");
         if usize::from(self.position_within_block) == BLOCK_LEN {
             self.inner.counter += 1;
             self.position_within_block = 0;
             self.cache_valid = false;
         }
-        // Advance the dest buffer. mem::take() is a borrowck workaround.
-        *buf = &mut core::mem::take(buf)[take..];
+        tail
     }
 
     /// Fill a buffer with output bytes and advance the position of the
-    /// `OutputReader`. It always fills the entire buffer. [`Read::read`]
-    /// does the same up to the output's end, and differs there: it reads
-    /// the bytes that are left and after them 0 bytes, where this call
-    /// panics (below).
+    /// `OutputReader`. It always fills the entire buffer.
     ///
     /// A partial output block is retained for subsequent short reads, so
     /// sequential reads don't recompute that block. Whole blocks continue
@@ -1537,10 +1710,7 @@ impl OutputReader {
     /// # Panics
     ///
     /// If `buf` asks for bytes past that end (after seeking near it), in
-    /// every build: the position cannot count them. [`Read::read`] reads
-    /// up to the end instead, and then gives 0 bytes.
-    ///
-    /// [`Read::read`]: #method.read
+    /// every build: the position cannot count them.
     pub fn fill(&mut self, mut buf: &mut [u8]) {
         if buf.is_empty() {
             return;
@@ -1552,7 +1722,7 @@ impl OutputReader {
 
         // If we're partway through a block, try to get to a block boundary.
         if self.position_within_block != 0 {
-            self.fill_one_block(&mut buf);
+            buf = self.fill_one_block(buf);
             if buf.is_empty() {
                 return;
             }
@@ -1563,34 +1733,34 @@ impl OutputReader {
         // nothing, which test_fill_computes_each_block_once counts.
         let full_blocks = buf.len() / BLOCK_LEN;
         let full_blocks_len = full_blocks * BLOCK_LEN;
+        // Debug-only: structural postcondition of the partial-block branch above
+        // (either we filled to boundary or `buf` became empty, so `full_blocks == 0`).
         debug_assert!(full_blocks == 0 || self.position_within_block == 0);
+        let (full, rest) = buf.split_at_mut(full_blocks_len);
         self.inner.platform.xof_many(
             &self.inner.input_chaining_value,
             &self.inner.block,
             self.inner.block_len,
             self.inner.counter,
             self.inner.flags | ROOT,
-            &mut buf[..full_blocks_len],
+            full,
         );
         self.inner.counter += full_blocks as u64;
-        buf = &mut buf[full_blocks_len..];
 
-        if !buf.is_empty() {
-            debug_assert!(buf.len() < BLOCK_LEN);
-            self.fill_one_block(&mut buf);
-            debug_assert!(buf.is_empty());
+        if !rest.is_empty() {
+            // Debug-only: `rest` is the remainder after dividing by `BLOCK_LEN`.
+            debug_assert!(rest.len() < BLOCK_LEN);
+            let tail = self.fill_one_block(rest);
+            // Debug-only: `fill_one_block` consumes all `< BLOCK_LEN` bytes of a fresh block.
+            debug_assert!(tail.is_empty());
         }
     }
 
-    /// Return the current read position in the output stream. This is
-    /// equivalent to [`Seek::stream_position`], except that it doesn't return
-    /// a `Result`. The position of a new `OutputReader` starts at 0, and each
-    /// call to [`fill`] or [`Read::read`] moves the position forward by the
-    /// number of bytes read.
+    /// Return the current read position in the output stream. The position of a
+    /// new `OutputReader` starts at 0, and each call to [`fill`] moves the
+    /// position forward by the number of bytes read.
     ///
-    /// [`Seek::stream_position`]: #method.stream_position
     /// [`fill`]: #method.fill
-    /// [`Read::read`]: #method.read
     pub fn position(&self) -> u64 {
         self.inner.counter * BLOCK_LEN as u64 + self.position_within_block as u64
     }
@@ -1601,12 +1771,7 @@ impl OutputReader {
         u64::MAX - self.position()
     }
 
-    /// Seek to a new read position in the output stream. This is equivalent to
-    /// calling [`Seek::seek`] with [`SeekFrom::Start`], except that it doesn't
-    /// return a `Result`.
-    ///
-    /// [`Seek::seek`]: #method.seek
-    /// [`SeekFrom::Start`]: https://doc.rust-lang.org/std/io/enum.SeekFrom.html
+    /// Seek to a new read position in the output stream.
     pub fn set_position(&mut self, position: u64) {
         self.position_within_block = u8::try_from(position % BLOCK_LEN as u64).expect("remainder < 64");
         self.inner.counter = position / BLOCK_LEN as u64;
@@ -1618,36 +1783,5 @@ impl OutputReader {
 impl fmt::Debug for OutputReader {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("OutputReader").field("position", &self.position()).finish()
-    }
-}
-
-#[cfg(feature = "std")]
-impl std::io::Read for OutputReader {
-    #[inline]
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        // Up to the output's end, where a read gives 0 bytes as a file's
-        // does.
-        let len = usize::try_from(cmp::min(buf.len() as u64, self.remaining())).expect("bounded by buf.len()");
-        self.fill(&mut buf[..len]);
-        Ok(len)
-    }
-}
-
-#[cfg(feature = "std")]
-impl std::io::Seek for OutputReader {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        let max_position = u64::MAX as i128;
-        let target_position: i128 = match pos {
-            std::io::SeekFrom::Start(x) => x as i128,
-            std::io::SeekFrom::Current(x) => self.position() as i128 + x as i128,
-            std::io::SeekFrom::End(_) => {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek from end not supported"));
-            }
-        };
-        if target_position < 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before start"));
-        }
-        self.set_position(u64::try_from(cmp::min(target_position, max_position)).expect("non-negative and <= u64::MAX"));
-        Ok(self.position())
     }
 }

@@ -14,11 +14,46 @@ bound hands a kernel a call outside its contract, for:
 - each of the walk's steps on the real dispatch (`PlatformKernels`):
   `chunks` at every shape it dispatches on, `parents` at every count the
   walk can pass, and `chunk_root` and `parent_root`;
-- the incremental `Hasher`: its update loop (`feed`, `fill` and the
-  stack of chaining values) at every SIMD degree, its chunk state, its
-  output reader at any position, and its mode flags.
+- the incremental `Hasher`: its chunk state, its output reader at any
+  position, its mode flags, and a few piece sequences end to end.
 
 The batch and `throughput` APIs and the AArch64 kernels are next.
+
+## Since the merge with upstream of December 18, 2026
+
+The merge of `servil-software-factory/BLAKE3` at `29d47be6` changed the
+code under these harnesses, and this note with it:
+
+- **The `Hasher`'s update loop is no longer proved at every SIMD
+  degree.** Upstream deleted the traits it was generic over (`Chunk`,
+  `Parent`, `Feed`, `Nodes`), and the stand-in over them (`Steps`,
+  `StepChunk`: the 29 `hasher_core_D_S` harnesses, and their control)
+  went with them. The loop now takes `Kernels<'_, H>` and a concrete
+  `ChunkState`; a stand-in for that has not been written. The nine
+  end-to-end piece sequences still drive the loop on each CPU.
+- **The output reader is driven through `fill`,** since the core crate
+  has no `std` and so no `Read`. `fill` stops a read past the output's
+  end in every build, so the reader harnesses assume the length asked
+  for is left (`remaining`), from any position.
+- **`ChunkState::absorb` is `update`.**
+- **AVX2's output has a kernel of its own**
+  (`blake3_servil_xof_many_avx2`, groups of 8 blocks), now with a
+  stand-in. `avx2_extended_output` runs the wrapper's shapes, and the
+  AVX2 reader is driven through `fill` at a concrete offset
+  (`avx2_fill_N`), as AVX-512's is. The kernel's proof runs listed
+  group counts and its wrapper passes any; nothing here closes that.
+- **The zero-block output path is not covered.** From 8 blocks of
+  output, an empty root block of zeros takes `xof_many_zero_on` and its
+  packed kernels. The output harnesses assume a block length of 1 to
+  64, and a stand-in for that function fails any harness that reaches
+  it. Left in, CBMC built the path for every reader harness and ran out
+  of memory.
+- **The wrappers' dispatch changed** (new kernels: counter-tweak, chain,
+  range, Merkle, 32-lane packed). The harnesses' bounds below were
+  chosen for the dispatch before the merge. A kernel without a stub on
+  a reached path fails its harness on the merged code too, but "every count the dispatch tells apart" has not been
+  derived again from the new code.
+- The times and memory below were measured before the merge.
 
 ## How it works
 
@@ -61,20 +96,11 @@ call only inside those terms. Then `PlatformKernels`' own methods are
 proved, on the real dispatch and stubs, for every call inside them. A
 few lengths are also run end to end as a cross-check.
 
-**The `Hasher` the same way.** Its update loop is generic over traits
-(`Chunk`, `Parent`, `Feed`, `Nodes`), so it's proved over a stand-in
-(`Steps`, `StepChunk`) that asserts each trait method's terms:
-
-- a chunk takes at most its room, and advances only when empty;
-- `parents` takes an even count of 2 to 2 × `MAX_SIMD_DEGREE` children,
-  with room for each parent;
-- a subtree is a power of two whole chunks, its counter a multiple of
-  its size.
-
-Then what the real traits reach is proved on the real dispatch:
-`parents` at every count the stack's rows pass, the chunk state's
-`absorb`, and the output reader. A few piece sequences are also run end
-to end, on each CPU.
+**The `Hasher`'s parts.** What its update loop reaches is proved on the
+real dispatch: `parents` at every count the stack's rows pass, the chunk
+state's `update`, and the output reader. A few piece sequences are also
+run end to end, on each CPU. (Before the merge with upstream the loop
+itself was proved over a stand-in for its traits; see above.)
 
 **Every harness ends in a cover** (`reached`), and `check.py` passes a
 harness only if Kani reports that cover satisfied: its end was reached
@@ -95,7 +121,8 @@ that count. A larger one costs time and adds no shape.
 | `sse41_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on SSE4.1 | up to 9 inputs: two groups of 4 and one more | 12–13 s each |
 | `avx2_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on AVX2 | up to 17 inputs: two groups of 8 and one more | 27–32 s each |
 | `avx512_one_block`, `_fifteen_blocks`, `_whole_chunks` | `hash_many` on AVX-512 | 0, 1, 15, 16, 17, 31, 32 and 33 inputs: the wrapper branches by the wide kernels' 32 (chunks) and 16 (parents), and by the remainder | narrow 15, 15, 16 s; wide 360, 16, 25 s |
-| `sse41_extended_output`, `avx2_extended_output` | `xof_many` | up to 3 blocks: these compress one block at a time | 19 and 22 s |
+| `sse41_extended_output` | `xof_many` | up to 3 blocks: it compresses one block at a time | 19 s |
+| `avx2_extended_output` | `xof_many` on AVX2 | 0, 1, 2, 7, 8, 9, 10, 16 and 17 blocks: its kernel takes groups of 8, and the rest is none, one block, or 2 to 7 through a buffer | 13 s |
 | `avx512_extended_output` | `xof_many` on AVX-512 | 0, 1, 31, 32 and 33 blocks: its kernel takes up to 32 a call | 8–9 s on each CPU |
 | `walk_degree_2` … `_32` | `tree::hash` over `Terms`, at degrees 2, 4, 8, 16 and 32 | 13 lengths each: none, a byte, a chunk and one more, a degree and one more, two, three and four degrees and one more, and mid-chunk ends | 18, 31, 56, 136, 372 s |
 | `sse41_chunks_W_B`, `avx2_…`, `avx512_…` | `PlatformKernels::chunks` | W whole chunks (every count to the degree on SSE4.1 and AVX2; on AVX-512, 0 to 9, 15 to 17, 31 and 32) and a partial chunk of B blocks (none, 1 to 6, 9, 10, 13, 14, 16): every count the dispatch tells apart | 48 SSE4.1, 96 AVX2 and 168 AVX-512 shapes (twice: narrow and wide); 1–9 s each (177 s in all), 1–20 s (720 s) and 1–46 s (3229 s) |
@@ -103,10 +130,10 @@ that count. A larger one costs time and adds no shape.
 | `sse41_chunk_root`, `avx2_…`, `avx512_…` | `PlatformKernels::chunk_root` | none needed: any length up to a chunk, any mode flags (its padding loop always runs 4 times) | 2–3 s each |
 | `sse41_parent_root`, `avx2_…`, `avx512_…` | `PlatformKernels::parent_root` | none needed: any two children | 1 s each |
 | `sse41_tree_…`, `avx2_tree_…`, `avx512_tree_…` | `tree::hash` end to end, on the real dispatch | 19 lengths, on each CPU | 1–23 s each (121 s in all), 1–28 s (146 s) and 1–51 s (331 s over both CPUs) |
-| `hasher_core_D_S` | `fill`, `feed`, the stack's merges and rows, `final_node` and `above`, over `Steps`, at degrees D = 0, 4, 8, 16 and 32 | 6 piece sequences S: pieces within a chunk, whole chunks, 16 KiB groups, a ragged group, mixed groups (each then a tail from a group boundary), and halving subtrees from 8 MiB down (every degree but 32: there CBMC takes 13 GB, alone, and the rows it reaches are the same code at every width) | 29 shapes; 5–512 s each (1555 s in all) |
 | `sse41_parents_10` … `_64`, `avx2_parents_18` … `_64` | `PlatformKernels::parents` at the counts the `Hasher`'s rows pass | every even count past 2 × degree, to 64 | 28 and 24 counts; with the walk's counts, 1–6 s each (104 s in all) and 1–7 s (135 s) |
-| `sse41_absorb`, `avx2_…`, `avx512_…` | `ChunkState::absorb`, then the chunk's output, its chaining value and root | two pieces of any length within a chunk's room, any counter and mode flags (three pieces reached 9.4 GB, and add no shape) | 119–136 s each |
-| `sse41_reader_N`, `avx2_reader_N` | `OutputReader`'s `read`, from any position (`set_position`), the output's end included | N = 1, 64 and 191 bytes: a byte, a block, and a block and the most past it | 21–27 s each |
+| `sse41_absorb`, `avx2_…`, `avx512_…` | `ChunkState::update`, then the chunk's output, its chaining value and root | two pieces of any length within a chunk's room, any counter and mode flags (three pieces reached 9.4 GB, and add no shape) | 119–136 s each |
+| `sse41_reader_N` | `OutputReader::fill`, from any position (`set_position`) that leaves the output the bytes asked for | N = 1, 64 and 191 bytes: a byte, a block, and a block and the most past it | 21–27 s each |
+| `avx2_fill_N` | `OutputReader::fill` on AVX2, from any block counter with room, at a concrete offset in the block | 0, 1, 2, 9 and 10 whole blocks to `xof_many` | 3 s or less each |
 | `avx512_fill_N` | `OutputReader::fill` on AVX-512, from any block counter with room, at a concrete offset in the block | 0, 1, 2, 32 and 33 whole blocks to `xof_many` | 3 s or less each |
 | `domain_flags` | the flags each `Mode` gives the `Hasher` | the plain, keyed and `DeriveKeyWith` modes, any key | 2 s |
 | `hasher_S::sse41`, `::sse41_keyed`, `::avx2`, `::avx512_narrow`, `::avx512_wide` | the `Hasher` end to end: `update`, `finalize` after each piece, then 64 bytes of `finalize_xof` | 9 piece sequences S: nothing, a partial block (a byte, and 63), a block and a byte in one piece and two, a chunk and a byte, the stage reaching its boundary from two pieces, a group and a byte, and a byte before a group | 13–123 s each (1808 s in all) |
@@ -123,8 +150,9 @@ number (2^54 chunks).
 Every harness cuts its inputs and outputs from the end of their buffers,
 so an access past a slice's end is reported (see "Found along the way").
 
-The full run (`python3 tools/verify/kani/check.py`) is 880 harnesses,
-then the seven controls. On a 4-CPU x86-64 VM, two at a time, it took
+The full run (`python3 tools/verify/kani/check.py`) is 853 harnesses,
+then the six controls. Before the merge, at 880 harnesses and seven
+controls, on a 4-CPU x86-64 VM, two at a time, it took
 3.5 hours from an empty cache. The harnesses are 3 hours of CPU time,
 so about half that on the clock; the rest is the listing and the
 controls, each of which compiles the crate again with its fault in. It
@@ -165,7 +193,7 @@ three things:
    both of these allow:
    - half the CPUs;
    - the available memory at 6 GB each.
-3. It runs the seven controls.
+3. It runs the six controls.
 
 It reports each harness's time and ends with
 `all harnesses verified and every control caught`, exiting 0. Any other
@@ -194,8 +222,7 @@ Kani's reports"): an upper bound now, and not measured for the
 | `_root` | 8 | 13 s | 0.5 GB |
 | `_tree_` | 76 | 598 s | 5.2 GB (SSE4.1 and AVX2; AVX-512 3.2 GB) |
 | `walk_` | 5 | 613 s | 3.7 GB |
-| `hasher_core` | 29 | 1,555 s | not measured |
-| `hasher_` without `hasher_core`, `absorb`, `reader`, `fill`, `domain_flags` | 65 | 2,340 s | not measured |
+| `hasher_` without `absorb`, `reader`, `fill`, `domain_flags` | 65 | 2,340 s | not measured |
 | the rest: `compress`, `hash_many`, extended output | 17 | 633 s | 4.5 GB (`avx512_one_block::wide`; the others 1.1 GB or less) |
 
 So a machine with 8 GB runs the parts with a measured figure one
@@ -225,8 +252,6 @@ the failure it names:
 - **The chunk root's padding reads one byte past its input.** Kani
   reports the copy's source as unreadable. This control fails only
   because the input is cut from the end of its buffer (below).
-- **The `Hasher`'s row narrowing hands `parents` one child short.** The
-  stand-in's terms fail: "parents: an even count of children".
 - **The chunk state compresses one block past its input.** The
   wrapper's check fails: `blocks.len() >= count * BLOCK_LEN`.
 - **A harness assumes what can't be** (`assume(false)`), so everything
@@ -384,10 +409,11 @@ that comparison.
 - **The x86-64 callers above `Platform`:** the batch and `throughput`
   entry points, and with them `Mode::DeriveKey`, which hashes its
   context through `hash_serial` before the `Hasher` starts.
-- **The `Hasher`'s halving sequence at degree 32,** in the set: it
-  verifies alone, with CBMC at 13 GB.
+- **The `Hasher`'s update loop at every SIMD degree,** over a stand-in
+  for `Kernels<'_, H>`: proved before the merge with upstream over the
+  traits upstream then deleted, and not since.
 - **The kernels those callers reach, which aren't stubbed yet:** the
-  output kernels (`output16`, `output8`), packed and counter.
+  output kernels (`output16`, `output8`), packed, counter-tweak, chain, range and Merkle.
 - **AArch64:** NEON and SME2, the same way, once x86-64 is done.
 - **The run's place:** `check.py` with the long proofs
   (`tools/verify/long-proofs.sh`), in `tools/audit.py` as a long check,

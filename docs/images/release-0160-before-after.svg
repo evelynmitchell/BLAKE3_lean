@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="636" viewBox="0 0 1280 636" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect width="1280" height="636" fill="#ffffff"/>
+<text x="36" y="40" font-size="22" font-weight="700" fill="#111827">BLAKE3-Servil 0.16.0 vs. 0.15.0 — Before &amp; After</text>
+<text x="36" y="64" font-size="13.5" fill="#4b5563">Shorter bars are better · Measured on x86-64 &amp; AArch64 hosts and bare-metal Arm Cortex-M33 / M55</text>
+<rect x="952" y="25" width="14" height="14" rx="3" fill="#94a3b8"/>
+<text x="972" y="37" font-size="13" font-weight="600" fill="#334155">0.15.0 (before)</text>
+<rect x="1100" y="25" width="14" height="14" rx="3" fill="#7c3aed"/>
+<text x="1120" y="37" font-size="13" font-weight="600" fill="#111827">0.16.0 (after)</text>
+<line x1="36" y1="80" x2="1244" y2="80" stroke="#e5e7eb" stroke-width="1"/>
+<rect x="36" y="94" width="590" height="476" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<rect x="654" y="94" width="590" height="476" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="56" y="122" font-size="16" font-weight="700" fill="#111827">x86-64 &amp; AArch64 Latency</text>
+<text x="56" y="142" font-size="12.5" fill="#475569">Relative time (0.15.0 = 100%) · ← faster</text>
+<line x1="316.0" y1="156" x2="316.0" y2="538" stroke="#94a3b8" stroke-width="1"/>
+<text x="316.0" y="554" font-size="11" font-weight="500" fill="#475569" text-anchor="middle">0%</text>
+<line x1="366.0" y1="156" x2="366.0" y2="538" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="366.0" y="554" font-size="11" font-weight="500" fill="#475569" text-anchor="middle">25%</text>
+<line x1="416.0" y1="156" x2="416.0" y2="538" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="416.0" y="554" font-size="11" font-weight="500" fill="#475569" text-anchor="middle">50%</text>
+<line x1="466.0" y1="156" x2="466.0" y2="538" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="466.0" y="554" font-size="11" font-weight="500" fill="#475569" text-anchor="middle">75%</text>
+<line x1="516.0" y1="156" x2="516.0" y2="538" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="516.0" y="554" font-size="11" font-weight="500" fill="#475569" text-anchor="middle">100%</text>
+<text x="304" y="177" font-size="12.5" font-weight="700" fill="#0f172a" text-anchor="end">Merkle path · Ryzen 7 9700X</text>
+<text x="304" y="194" font-size="11.5" fill="#475569" text-anchor="end">42 levels · Zen 5 (native)</text>
+<rect x="316" y="166" width="200.0" height="12" rx="2.5" fill="#94a3b8"/>
+<rect x="316" y="181" width="98.2" height="15" rx="3" fill="#7c3aed"/>
+<rect x="530" y="166" width="64" height="20" rx="10" fill="#ede9fe"/>
+<text x="562" y="180" font-size="12" font-weight="700" fill="#5b21b6" text-anchor="middle">-50.9%</text>
+<text x="530" y="200" font-size="11" font-weight="500" fill="#334155">0.49x time</text>
+<text x="304" y="231" font-size="12.5" font-weight="700" fill="#0f172a" text-anchor="end">64 B packed batch · EPYC 9255</text>
+<text x="304" y="248" font-size="11.5" fill="#475569" text-anchor="end">n = 32 trunc16 · Zen 5 (native)</text>
+<rect x="316" y="220" width="200.0" height="12" rx="2.5" fill="#94a3b8"/>
+<rect x="316" y="235" width="110.8" height="15" rx="3" fill="#7c3aed"/>
+<rect x="530" y="220" width="64" height="20" rx="10" fill="#ede9fe"/>
+<text x="562" y="234" font-size="12" font-weight="700" fill="#5b21b6" text-anchor="middle">-44.6%</text>
+<text x="530" y="254" font-size="11" font-weight="500" fill="#334155">0.55x time</text>
+<text x="304" y="285" font-size="12.5" font-weight="700" fill="#0f172a" text-anchor="end">64 B packed batch · Ryzen 7 9700X</text>
+<text x="304" y="302" font-size="11.5" fill="#475569" text-anchor="end">n = 32 trunc16 · Zen 5 (native)</text>
+<rect x="316" y="274" width="200.0" height="12" rx="2.5" fill="#94a3b8"/>
+<rect x="316" y="289" width="113.8" height="15" rx="3" fill="#7c3aed"/>
+<rect x="530" y="274" width="64" height="20" rx="10" fill="#ede9fe"/>
+<text x="562" y="288" font-size="12" font-weight="700" fill="#5b21b6" text-anchor="middle">-43.1%</text>
+<text x="530" y="308" font-size="11" font-weight="500" fill="#334155">0.57x time</text>
+<text x="304" y="339" font-size="12.5" font-weight="700" fill="#0f172a" text-anchor="end">AVX-512 varlen chains · EPYC 9255</text>
+<text x="304" y="356" font-size="11.5" fill="#475569" text-anchor="end">32-lane · Zen 5 (native)</text>
+<rect x="316" y="328" width="200.0" height="12" rx="2.5" fill="#94a3b8"/>
+<rect x="316" y="343" width="140.2" height="15" rx="3" fill="#7c3aed"/>
+<rect x="530" y="328" width="64" height="20" rx="10" fill="#ede9fe"/>
+<text x="562" y="342" font-size="12" font-weight="700" fill="#5b21b6" text-anchor="middle">-29.9%</text>
+<text x="530" y="362" font-size="11" font-weight="500" fill="#334155">0.70x time</text>
+<text x="304" y="393" font-size="12.5" font-weight="700" fill="#0f172a" text-anchor="end">Merkle path · AmpereOne</text>
+<text x="304" y="410" font-size="11.5" fill="#475569" text-anchor="end">42 levels · AArch64 (VM)</text>
+<rect x="316" y="382" width="200.0" height="12" rx="2.5" fill="#94a3b8"/>
+<rect x="316" y="397" width="143.0" height="15" rx="3" fill="#7c3aed"/>
+<rect x="530" y="382" width="64" height="20" rx="10" fill="#ede9fe"/>
+<text x="562" y="396" font-size="12" font-weight="700" fill="#5b21b6" text-anchor="middle">-28.5%</text>
+<text x="530" y="416" font-size="11" font-weight="500" fill="#334155">0.72x time</text>
+<text x="304" y="447" font-size="12.5" font-weight="700" fill="#0f172a" text-anchor="end">64 B packed batch · AmpereOne</text>
+<text x="304" y="464" font-size="11.5" fill="#475569" text-anchor="end">n = 1024 trunc16 · AArch64 (VM)</text>
+<rect x="316" y="436" width="200.0" height="12" rx="2.5" fill="#94a3b8"/>
+<rect x="316" y="451" width="169.0" height="15" rx="3" fill="#7c3aed"/>
+<rect x="530" y="436" width="64" height="20" rx="10" fill="#ede9fe"/>
+<text x="562" y="450" font-size="12" font-weight="700" fill="#5b21b6" text-anchor="middle">-15.5%</text>
+<text x="530" y="470" font-size="11" font-weight="500" fill="#334155">0.85x time</text>
+<text x="304" y="501" font-size="12.5" font-weight="700" fill="#0f172a" text-anchor="end">Counter-range (16 B) · EPYC 7443</text>
+<text x="304" y="518" font-size="11.5" fill="#475569" text-anchor="end">Round-0 hoist · Zen 3 (native)</text>
+<rect x="316" y="490" width="200.0" height="12" rx="2.5" fill="#94a3b8"/>
+<rect x="316" y="505" width="187.2" height="15" rx="3" fill="#7c3aed"/>
+<rect x="530" y="490" width="64" height="20" rx="10" fill="#ede9fe"/>
+<text x="562" y="504" font-size="12" font-weight="700" fill="#5b21b6" text-anchor="middle">-6.4%</text>
+<text x="530" y="524" font-size="11" font-weight="500" fill="#334155">0.94x time</text>
+<text x="674" y="122" font-size="16" font-weight="700" fill="#111827">Bare-Metal Arm Cortex-M Footprint</text>
+<text x="674" y="142" font-size="12.5" fill="#475569">Stack / RAM &amp; Flash in KiB · ← smaller</text>
+<line x1="902.0" y1="160" x2="902.0" y2="532" stroke="#94a3b8" stroke-width="1"/>
+<text x="902.0" y="548" font-size="11" font-weight="500" fill="#475569" text-anchor="middle">0 KiB</text>
+<line x1="954.0" y1="160" x2="954.0" y2="532" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="954.0" y="548" font-size="11" font-weight="500" fill="#475569" text-anchor="middle">20 KiB</text>
+<line x1="1006.0" y1="160" x2="1006.0" y2="532" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="1006.0" y="548" font-size="11" font-weight="500" fill="#475569" text-anchor="middle">40 KiB</text>
+<line x1="1058.0" y1="160" x2="1058.0" y2="532" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="1058.0" y="548" font-size="11" font-weight="500" fill="#475569" text-anchor="middle">60 KiB</text>
+<line x1="1110.0" y1="160" x2="1110.0" y2="532" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="1110.0" y="548" font-size="11" font-weight="500" fill="#475569" text-anchor="middle">80 KiB</text>
+<line x1="674" y1="410" x2="1224" y2="410" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="890" y="181" font-size="12.5" font-weight="700" fill="#0f172a" text-anchor="end">initialize() peak stack</text>
+<text x="890" y="198" font-size="11.5" fill="#475569" text-anchor="end">Cortex-M33 &amp; M55</text>
+<rect x="902" y="170" width="134.4" height="13" rx="2.5" fill="#94a3b8"/>
+<rect x="902" y="186" width="17.4" height="16" rx="3" fill="#7c3aed"/>
+<rect x="1124" y="170" width="64" height="20" rx="10" fill="#ede9fe"/>
+<text x="1156" y="184" font-size="12" font-weight="700" fill="#5b21b6" text-anchor="middle">-87.0%</text>
+<text x="1124" y="205" font-size="11" font-weight="500" fill="#334155">51.7 → 6.7 KiB</text>
+<text x="890" y="239" font-size="12.5" font-weight="700" fill="#0f172a" text-anchor="end">Hasher struct · Cortex-M33</text>
+<text x="890" y="256" font-size="11.5" fill="#475569" text-anchor="end">Thumb-2 scalar</text>
+<rect x="902" y="228" width="70.2" height="13" rx="2.5" fill="#94a3b8"/>
+<rect x="902" y="244" width="9.1" height="16" rx="3" fill="#7c3aed"/>
+<rect x="1124" y="228" width="64" height="20" rx="10" fill="#ede9fe"/>
+<text x="1156" y="242" font-size="12" font-weight="700" fill="#5b21b6" text-anchor="middle">-87.0%</text>
+<text x="1124" y="263" font-size="11" font-weight="500" fill="#334155">27.0 → 3.5 KiB</text>
+<text x="890" y="297" font-size="12.5" font-weight="700" fill="#0f172a" text-anchor="end">probe_hasher peak stack</text>
+<text x="890" y="314" font-size="11.5" fill="#475569" text-anchor="end">Cortex-M33 (Thumb-2)</text>
+<rect x="902" y="286" width="99.6" height="13" rx="2.5" fill="#94a3b8"/>
+<rect x="902" y="302" width="16.9" height="16" rx="3" fill="#7c3aed"/>
+<rect x="1124" y="286" width="64" height="20" rx="10" fill="#ede9fe"/>
+<text x="1156" y="300" font-size="12" font-weight="700" fill="#5b21b6" text-anchor="middle">-83.0%</text>
+<text x="1124" y="321" font-size="11" font-weight="500" fill="#334155">38.3 → 6.5 KiB</text>
+<text x="890" y="355" font-size="12.5" font-weight="700" fill="#0f172a" text-anchor="end">Hasher struct · Cortex-M55</text>
+<text x="890" y="372" font-size="11.5" fill="#475569" text-anchor="end">4-lane Helium MVE</text>
+<rect x="902" y="344" width="70.2" height="13" rx="2.5" fill="#94a3b8"/>
+<rect x="902" y="360" width="16.9" height="16" rx="3" fill="#7c3aed"/>
+<rect x="1124" y="344" width="64" height="20" rx="10" fill="#ede9fe"/>
+<text x="1156" y="358" font-size="12" font-weight="700" fill="#5b21b6" text-anchor="middle">-75.9%</text>
+<text x="1124" y="379" font-size="11" font-weight="500" fill="#334155">27.0 → 6.5 KiB</text>
+<text x="890" y="435" font-size="12.5" font-weight="700" fill="#0f172a" text-anchor="end">Firmware Flash · Cortex-M55</text>
+<text x="890" y="452" font-size="11.5" fill="#475569" text-anchor="end">.text + .rodata (MVE)</text>
+<rect x="902" y="424" width="193.4" height="13" rx="2.5" fill="#94a3b8"/>
+<rect x="902" y="440" width="145.9" height="16" rx="3" fill="#7c3aed"/>
+<rect x="1124" y="424" width="64" height="20" rx="10" fill="#ede9fe"/>
+<text x="1156" y="438" font-size="12" font-weight="700" fill="#5b21b6" text-anchor="middle">-24.6%</text>
+<text x="1124" y="459" font-size="11" font-weight="500" fill="#334155">72.7 → 54.8 KiB</text>
+<text x="890" y="493" font-size="12.5" font-weight="700" fill="#0f172a" text-anchor="end">Firmware Flash · Cortex-M33</text>
+<text x="890" y="510" font-size="11.5" fill="#475569" text-anchor="end">.text + .rodata (Thumb-2)</text>
+<rect x="902" y="482" width="94.4" height="13" rx="2.5" fill="#94a3b8"/>
+<rect x="902" y="498" width="73.8" height="16" rx="3" fill="#7c3aed"/>
+<rect x="1124" y="482" width="64" height="20" rx="10" fill="#ede9fe"/>
+<text x="1156" y="496" font-size="12" font-weight="700" fill="#5b21b6" text-anchor="middle">-21.9%</text>
+<text x="1124" y="517" font-size="11" font-weight="500" fill="#334155">35.5 → 27.7 KiB</text>
+<text x="36" y="596" font-size="12" fill="#475569">Native x86-64 (Ryzen 7 9700X, EPYC 9255 [30 GB/s MC / 8.63 GB/s SC], EPYC 7443) · AArch64 (AmpereOne VM)</text>
+<text x="36" y="616" font-size="12" fill="#475569">Bare-metal Cortex-M: thumbv8m.main-none-eabi{,hf} (LLVM-lld --gc-sections) · 12 Z3-proved Cortex-M kernels · 2026-12-06</text>
+<text x="1244" y="616" font-size="12" font-weight="600" fill="#334155" text-anchor="end">github.com/servil-software-factory/BLAKE3</text>
+</svg>

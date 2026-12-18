@@ -4,40 +4,13 @@
 //! select grouping, allocation, or dispatch.
 #[cfg(test)]
 use crate::hasher;
-use crate::{BLOCK_LEN, CHUNK_END, CHUNK_LEN, CHUNK_START, Hasher, OUT_LEN, ROOT, platform::Platform};
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(crate) struct Input<'a> {
-    block: &'a [u8; BLOCK_LEN],
-    cv: &'a [u32; 8],
-    len: u8,
-    flags: u8,
-}
-const _: () = {
-    assert!(core::mem::size_of::<Input<'static>>() == 24);
-    assert!(core::mem::offset_of!(Input<'static>, block) == 0);
-    assert!(core::mem::offset_of!(Input<'static>, cv) == 8);
-    assert!(core::mem::offset_of!(Input<'static>, len) == 16);
-    assert!(core::mem::offset_of!(Input<'static>, flags) == 17);
-};
-
-impl<'a> Input<'a> {
-    /// A descriptor, its length a block at most, as BLAKE3's block length
-    /// is (`output8` is proved for a lane of any length,
-    /// prove_output_aarch64.py; the x86-64 kernels for 0 to 64 bytes).
-    #[inline(always)]
-    pub(crate) fn new(block: &'a [u8; BLOCK_LEN], cv: &'a [u32; 8], len: u8, flags: u8) -> Self {
-        assert!(usize::from(len) <= BLOCK_LEN, "a descriptor of {len} bytes: a block at most");
-        Input { block, cv, len, flags }
-    }
-}
+#[cfg(test)]
+use crate::output_common::self_test_shape;
+pub(crate) use crate::output_common::{Input, input};
+use crate::{BLOCK_LEN, CHUNK_LEN, Hasher, OUT_LEN, platform::Platform};
 
 unsafe extern "C" {
     fn blake3_servil_neon_output8(inputs: *const Input<'_>, out: *mut u8, groups: u64);
-}
-#[cfg(blake3_sme2)]
-unsafe extern "C" {
     fn blake3_servil_sme2_chunks_keyed(
         chunks: *const *const u8,
         counters: *const u64,
@@ -51,29 +24,9 @@ unsafe extern "C" {
 #[cfg(test)]
 pub(crate) fn lanes(platform: Platform) -> usize {
     match platform {
-        #[cfg(blake3_sme2)]
         Platform::SME2 => 16,
         Platform::NEON => 8,
     }
-}
-
-/// A whole message whose root is one compression away: still in its first
-/// chunk, with no staged suffix or stacked subtree, its final block already
-/// padded by ChunkState; or a block or less waiting in the stage, padded
-/// there (`Stage::first_block`). Other states keep Hasher's existing path.
-pub(crate) fn input(hasher: &Hasher) -> Option<Input<'_>> {
-    let c = hasher.chunk_state();
-    if c.chunk_counter() != 0 {
-        return None;
-    }
-    let staged = hasher.staged_len();
-    if staged == 0 {
-        let (block, cv, len, flags) = c.output_parts();
-        return Some(Input::new(block, cv, len, flags + ROOT));
-    }
-    const WHOLE_ROOT_FLAGS: u8 = CHUNK_START + CHUNK_END + ROOT;
-    (staged <= BLOCK_LEN && c.count() == 0)
-        .then(|| Input::new(hasher.stage_first_block(), c.cv(), staged.to_le_bytes()[0], hasher.domain().flags() + WHOLE_ROOT_FLAGS))
 }
 
 /// Hash all full 8-lane NEON groups of independent counter-zero compressions
@@ -88,7 +41,7 @@ pub(crate) fn hash_groups_arm(inputs: &[Input<'_>], out: &mut [[u8; OUT_LEN]]) -
     assert!(groups <= 16, "output8 is proved for up to 16 groups");
     if groups > 0 {
         crate::ran_kernel(blake3_servil_neon_output8 as *const ());
-        // Sound: `blake3_neon` guarantees AArch64 NEON; `inputs` holds
+        // Sound: `target_arch = "aarch64"` guarantees AArch64 NEON; `inputs` holds
         // `8 * groups` valid descriptors and `out` has exact room.
         unsafe { blake3_servil_neon_output8(inputs.as_ptr(), out.as_mut_ptr().cast(), groups as u64) };
     }
@@ -124,7 +77,6 @@ fn held_groups_in<const S: usize, const MAX_PARENTS: usize>(hashers: &mut [Hashe
     //    keyed/mixed stages together with zero key comparisons; on NEON (or if
     //    SME2 is busy / declined on nonzero TPIDR2_EL0 reserved bytes), each
     //    stage runs at full 16-chunk NEON width.
-    #[cfg(blake3_sme2)]
     let leaves_done = {
         let turn = crate::platform::Sme2Turn::take(platform, true);
         if matches!(turn.platform(), Platform::SME2) {
@@ -164,28 +116,8 @@ fn held_groups_in<const S: usize, const MAX_PARENTS: usize>(hashers: &mut [Hashe
             false
         }
     };
-    #[cfg(not(blake3_sme2))]
-    let leaves_done = {
-        let _ = platform;
-        false
-    };
     if !leaves_done {
-        for (k, &i) in held.iter().enumerate() {
-            let h = &hashers[i];
-            let (counter, bytes) = h.held_group().expect("a held group");
-            let refs: [&[u8; CHUNK_LEN]; PER] = core::array::from_fn(|j| bytes[j * CHUNK_LEN..(j + 1) * CHUNK_LEN].try_into().unwrap());
-            let domain = h.domain();
-            Platform::NEON.hash_many(
-                &refs,
-                domain.key(),
-                counter,
-                crate::IncrementCounter::Yes,
-                domain.flags(),
-                CHUNK_START,
-                CHUNK_END,
-                level[k * PER..(k + 1) * PER].as_flattened_mut(),
-            );
-        }
+        crate::each::hash_held_leaves_serial(hashers, held, Platform::NEON, level);
     }
 
     // 2. Four parent levels across all `n` stages (<= 128 parents per level) on NEON output8.
@@ -200,7 +132,7 @@ fn held_groups_in<const S: usize, const MAX_PARENTS: usize>(hashers: &mut [Hashe
                 level.as_flattened()[j * BLOCK_LEN..(j + 1) * BLOCK_LEN].try_into().unwrap(),
                 domain.key(),
                 u8::try_from(BLOCK_LEN).unwrap(),
-                domain.flags() + crate::PARENT,
+                domain.flags() | crate::PARENT,
             ));
         }
         let done = hash_groups_arm(inputs.as_slice(), &mut next[..count]);
@@ -213,63 +145,76 @@ fn held_groups_in<const S: usize, const MAX_PARENTS: usize>(hashers: &mut [Hashe
         core::mem::swap(&mut level, &mut next);
     }
 
-    for (k, &i) in held.iter().enumerate() {
-        let (counter, _) = hashers[i].held_group().unwrap();
-        let mut result = [0u8; BLOCK_LEN];
-        if counter == 0 {
-            // Four swaps leave each final parent's two children in next.
-            result.copy_from_slice(next[2 * k..2 * k + 2].as_flattened());
-        } else {
-            result[..OUT_LEN].copy_from_slice(&level[k]);
+    crate::each::commit_held_groups(hashers, held, level, next);
+}
+
+/// Out-of-line AArch64 batch finalizer called by `each::finalize_each` for
+/// multi-hasher calls, keeping empty and singleton calls free of the 128-slot
+/// batch stack frame.
+#[inline(never)]
+pub(crate) fn finalize_each(hashers: &mut [Hasher], which: &[usize], out: &mut [[u8; OUT_LEN]]) {
+    const FINALIZE_BATCH: usize = 128;
+    const { assert!(FINALIZE_BATCH <= u8::MAX as usize) };
+    let platform = Platform::detect();
+    for (w_chunk, o_chunk) in which.chunks(FINALIZE_BATCH).zip(out.chunks_mut(FINALIZE_BATCH)) {
+        let mut plain = crate::stack_vec::StackVec::<u8, FINALIZE_BATCH>::new();
+        let mut keyed = crate::stack_vec::StackVec::<u8, FINALIZE_BATCH>::new();
+        let mut rest = crate::stack_vec::StackVec::<u8, FINALIZE_BATCH>::new();
+        for (k, &i) in w_chunk.iter().enumerate() {
+            let k = u8::try_from(k).expect("window index < TABLE (128)");
+            if hashers[i].is_plain_single_chunk_staged() {
+                plain.push(k);
+            } else if input(&hashers[i]).is_some() {
+                keyed.push(k);
+            } else {
+                rest.push(k);
+            }
         }
-        hashers[i].take_held(&result);
+        if plain.len() >= 2 {
+            for part in plain.as_slice().chunks(crate::each::BY_BLOCKS_AT_ONCE) {
+                let bytes: crate::stack_vec::StackVec<&[u8], { crate::each::BY_BLOCKS_AT_ONCE }> =
+                    part.iter().map(|&k| hashers[w_chunk[usize::from(k)]].staged_bytes()).collect();
+                let mut digests = [[0u8; OUT_LEN]; crate::each::BY_BLOCKS_AT_ONCE];
+                crate::each::hash_by_blocks(&bytes, crate::IV, 0, &mut digests[..part.len()], platform);
+                for (&k, digest) in part.iter().zip(&digests) {
+                    o_chunk[usize::from(k)] = *digest;
+                }
+            }
+        } else {
+            crate::each::finalize_indices_serial(hashers, w_chunk, plain.as_slice(), o_chunk);
+        }
+        let done = if keyed.len() >= 8 {
+            let mut inputs = crate::stack_vec::StackVec::<Input<'_>, FINALIZE_BATCH>::new();
+            for &k in keyed.as_slice() {
+                inputs.push(input(&hashers[w_chunk[usize::from(k)]]).unwrap());
+            }
+            let mut digests = [[0u8; OUT_LEN]; FINALIZE_BATCH];
+            let done = hash_groups_arm(inputs.as_slice(), &mut digests[..keyed.len()]);
+            for (&k, digest) in keyed.as_slice()[..done].iter().zip(&digests[..done]) {
+                o_chunk[usize::from(k)] = *digest;
+            }
+            done
+        } else {
+            0
+        };
+        crate::each::finalize_indices_serial(hashers, w_chunk, &keyed.as_slice()[done..], o_chunk);
+        crate::each::finalize_indices_serial(hashers, w_chunk, rest.as_slice(), o_chunk);
+        for &i in w_chunk {
+            hashers[i].reset();
+        }
     }
 }
 
-const SELF_TEST_EXPECTED: u64 = 0x153e0dfbeac2bb44;
-#[cfg(blake3_sme2)]
+#[cfg(all(test, target_arch = "aarch64"))]
 const CHUNKS_KEYED_SELF_TEST_EXPECTED: u64 = 0x199d_615f_c41e_830b;
 
-/// Planted corruption selector for subprocess fail-stop tests:
-/// 1 = corrupt last output byte of NEON `output8`,
-/// 2 = corrupt last output byte of SME2 `chunks_keyed`.
-#[cfg(test)]
-pub(crate) static PLANTED_WRONG_OUTPUT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-fn self_test_shape(mut hash: impl FnMut(&[Input<'_>; 16], &mut [[u8; OUT_LEN]])) -> u64 {
-    let mut lens: [u8; 16] = [0, 1, 31, 63, 64, 7, 32, 55, 3, 15, 48, 60, 2, 33, 62, 64];
-    let flags: [u8; 16] = core::array::from_fn(|i| {
-        let shape = [3u8, 2, 4][i % 3];
-        if shape == 4 {
-            lens[i] = 64;
-        }
-        shape + [0u8, 16, 32, 64][i % 4]
-    });
-    let cvs: [[u32; 8]; 16] = core::array::from_fn(|i| {
-        let i = u32::try_from(i).unwrap();
-        core::array::from_fn(|w| {
-            let w = u32::try_from(w).unwrap();
-            (0x1234abcdu32.wrapping_add(i * 0x9e37).wrapping_add(w * 0x1020304)).wrapping_mul(0x85ebca6b)
-        })
-    });
-    let blocks: [[u8; 64]; 16] =
-        core::array::from_fn(|i| core::array::from_fn(|j| if j < lens[i] as usize { ((i * 37 + j * 17) ^ 0x5a).to_le_bytes()[0] } else { 0 }));
-    let inputs = core::array::from_fn(|i| Input { block: &blocks[i], cv: &cvs[i], len: lens[i], flags: flags[i] + if (i / 4) % 2 == 0 { ROOT } else { 0 } });
-    let mut out = [[0u8; OUT_LEN]; 16];
-    hash(&inputs, &mut out);
-    crate::self_test::fold(out.as_flattened())
-}
-
-#[cfg(blake3_sme2)]
+#[cfg(all(test, target_arch = "aarch64"))]
 #[inline(never)]
 fn chunks_keyed_self_test_shape(mut hash: impl FnMut(&[[u8; CHUNK_LEN]; 32], &[u64; 2], &[[u32; 8]; 2], &[u8; 2], &mut [[u8; OUT_LEN]; 32])) -> u64 {
-    // Initialize the 32 KiB input table in place (avoiding `core::array::from_fn`'s
-    // duplicate 32 KiB temporary on the stack) so startup fits easily in a 128 KiB
-    // thread stack (#509).
     let mut chunks = [[0u8; CHUNK_LEN]; 32];
     for (c, chunk) in chunks.iter_mut().enumerate() {
         for (b, byte) in chunk.iter_mut().enumerate() {
-            *byte = ((c * 37 + b * 17 + (b >> 6)) ^ 0x5a).to_le_bytes()[0];
+            *byte = crate::low_byte((c * 37 + b * 17 + (b >> 6)) ^ 0x5a);
         }
     }
     let counters = [u64::from(u32::MAX) - 5, 0x0000_0003_0000_0007];
@@ -286,44 +231,6 @@ fn chunks_keyed_self_test_shape(mut hash: impl FnMut(&[[u8; CHUNK_LEN]; 32], &[u
     crate::self_test::fold(out.as_flattened())
 }
 
-#[inline(never)]
-pub(crate) fn self_test(platform: Platform) -> usize {
-    let neon_answer = self_test_shape(|inputs, out| {
-        crate::ran_kernel(blake3_servil_neon_output8 as *const ());
-        // Sound: `blake3_neon` guarantees AArch64 NEON; `inputs` and `out` hold 16 entries (2 groups of 8).
-        unsafe { blake3_servil_neon_output8(inputs.as_ptr(), out.as_mut_ptr().cast(), 2) };
-        #[cfg(test)]
-        if PLANTED_WRONG_OUTPUT.load(core::sync::atomic::Ordering::Relaxed) == 1 {
-            out[15][OUT_LEN - 1] = !out[15][OUT_LEN - 1];
-        }
-    });
-    if neon_answer != SELF_TEST_EXPECTED {
-        crate::self_test::fail(format_args!("blake3-servil startup self-test failed: independent counter-zero compressions"));
-    }
-
-    #[cfg(blake3_sme2)]
-    if matches!(platform, Platform::SME2) {
-        let chunks_answer = chunks_keyed_self_test_shape(|chunks, counters, keys, flags, out| {
-            let ptrs: [*const u8; 32] = core::array::from_fn(|i| chunks[i].as_ptr());
-            // Sound: `Platform::SME2` verified SME2; 32 readable chunks, 2 groups, exact output room.
-            let svl = unsafe { blake3_servil_sme2_chunks_keyed(ptrs.as_ptr(), counters.as_ptr(), keys.as_ptr(), flags.as_ptr(), out.as_mut_ptr().cast(), 2) };
-            assert_eq!(svl, 16, "SME2 chunks_keyed self-test declined");
-            crate::ran_kernel(blake3_servil_sme2_chunks_keyed as *const ());
-            #[cfg(test)]
-            if PLANTED_WRONG_OUTPUT.load(core::sync::atomic::Ordering::Relaxed) == 2 {
-                out[31][OUT_LEN - 1] = !out[31][OUT_LEN - 1];
-            }
-        });
-        if chunks_answer != CHUNKS_KEYED_SELF_TEST_EXPECTED {
-            crate::self_test::fail(format_args!("blake3-servil startup self-test failed: SME2 keyed chunks"));
-        }
-        return 2;
-    }
-    #[cfg(not(blake3_sme2))]
-    let _ = platform;
-    1
-}
-
 #[cfg(test)]
 pub(crate) fn entry() -> *const () {
     blake3_servil_neon_output8 as *const ()
@@ -332,19 +239,11 @@ pub(crate) fn entry() -> *const () {
 pub(crate) fn entry8() -> *const () {
     blake3_servil_neon_output8 as *const ()
 }
-#[cfg(test)]
-pub(crate) fn entries_neon() -> [(&'static str, *const ()); 1] {
-    [("blake3_servil_neon_output8", blake3_servil_neon_output8 as *const ())]
-}
-#[cfg(all(test, blake3_sme2))]
+#[cfg(all(test, target_arch = "aarch64"))]
 pub(crate) fn entry_chunks_keyed() -> *const () {
     blake3_servil_sme2_chunks_keyed as *const ()
 }
-#[cfg(all(test, blake3_sme2))]
-pub(crate) fn entries_sme2() -> [(&'static str, *const ()); 1] {
-    [("blake3_servil_sme2_chunks_keyed", blake3_servil_sme2_chunks_keyed as *const ())]
-}
-#[cfg(all(test, blake3_sme2))]
+#[cfg(all(test, target_arch = "aarch64"))]
 pub(crate) unsafe fn call_sme2_chunks_keyed(
     chunks: *const *const u8,
     counters: *const u64,
@@ -360,6 +259,7 @@ pub(crate) unsafe fn call_sme2_chunks_keyed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CHUNK_END, CHUNK_START, output_common::SELF_TEST_EXPECTED};
 
     #[test]
     fn startup_answers_match_independent_compression() {
@@ -383,7 +283,7 @@ mod tests {
             }),
             answer
         );
-        #[cfg(blake3_sme2)]
+        #[cfg(target_arch = "aarch64")]
         {
             let ref_chunks = chunks_keyed_self_test_shape(|chunks, counters, keys, flags, out| {
                 for g in 0..2 {
@@ -417,83 +317,35 @@ mod tests {
         crate::initialize();
         for at_end in [false, true] {
             let answer = self_test_shape(|inputs, out| {
-                let mut blocks: Vec<_> = (0..16).map(|_| Guarded::new(64, at_end)).collect();
-                let mut cvs: Vec<_> = (0..16).map(|_| Guarded::new(32, at_end)).collect();
+                let blocks: Vec<_> = (0..16)
+                    .map(|i| {
+                        let mut g = Guarded::new(64, at_end);
+                        g.bytes().copy_from_slice(inputs[i].block);
+                        g.read_only()
+                    })
+                    .collect();
+                let cvs: Vec<_> = (0..16)
+                    .map(|i| {
+                        let mut g = Guarded::new(32, at_end);
+                        g.bytes().copy_from_slice(&hasher::le_bytes(inputs[i].cv));
+                        g.read_only()
+                    })
+                    .collect();
                 let mut table = Guarded::new(core::mem::size_of_val(inputs), at_end);
                 let table_ptr = table.bytes().as_mut_ptr().cast::<Input<'_>>();
                 for i in 0..16 {
-                    blocks[i].bytes().copy_from_slice(inputs[i].block);
-                    cvs[i].bytes().copy_from_slice(&hasher::le_bytes(inputs[i].cv));
-                    let block = unsafe { &*blocks[i].bytes().as_ptr().cast::<[u8; 64]>() };
-                    let cv = unsafe { &*cvs[i].bytes().as_ptr().cast::<[u32; 8]>() };
-                    unsafe { table_ptr.add(i).write(Input { block, cv, len: inputs[i].len, flags: inputs[i].flags }) };
+                    let block: &[u8; 64] = blocks[i].as_bytes().try_into().unwrap();
+                    let cv = unsafe { &*cvs[i].as_bytes().as_ptr().cast::<[u32; 8]>() };
+                    unsafe { table_ptr.add(i).write(Input::new(block, cv, inputs[i].len, inputs[i].flags)) };
                 }
-                for page in blocks.iter_mut().chain(cvs.iter_mut()) {
-                    page.read_only();
-                }
-                table.read_only();
-                let descriptors = unsafe { &*table_ptr.cast::<[Input<'_>; 16]>() };
+                let table = table.read_only();
+                let descriptors = unsafe { &*table.as_ptr().cast::<[Input<'_>; 16]>() };
                 let mut output = Guarded::new(16 * OUT_LEN, at_end);
-                let guarded_out = output.bytes().as_chunks_mut::<OUT_LEN>().0;
+                let guarded_out = output.digests();
                 assert_eq!(hash_groups_arm(descriptors, guarded_out), 16);
                 out.copy_from_slice(guarded_out);
             });
             assert_eq!(answer, SELF_TEST_EXPECTED, "guard placement at_end={at_end}");
-        }
-    }
-
-    #[test]
-    fn startup_covers_each_supported_platform() {
-        crate::initialize();
-        for platform in crate::test::every_platform() {
-            let expected_width = match platform {
-                #[cfg(blake3_sme2)]
-                Platform::SME2 => 16,
-                Platform::NEON => 8,
-            };
-            assert_eq!(lanes(platform), expected_width, "lanes({platform:?})");
-            crate::RAN_ENTRIES.with(|r| r.borrow_mut().clear());
-            let checked = self_test(platform);
-            let sme2 = expected_width == 16;
-            assert_eq!(checked, if sme2 { 2 } else { 1 }, "startup families on {platform:?}");
-            let entries = crate::RAN_ENTRIES.with(|r| r.borrow().clone());
-            assert!(entries.contains(&(entry8() as usize)), "eight-lane NEON startup on {platform:?}");
-            #[cfg(blake3_sme2)]
-            assert_eq!(entries.contains(&(entry_chunks_keyed() as usize)), sme2, "SME2 chunks_keyed startup on {platform:?}");
-        }
-    }
-
-    #[test]
-    fn self_test_aborts_on_wrong_output() {
-        const ENV: &str = "BLAKE3_SERVIL_TEST_ARM_OUTPUT_FAIL";
-        if let Ok(case) = std::env::var(ENV) {
-            let platform = Platform::detect_unchecked();
-            let code = match case.as_str() {
-                "neon" => 1,
-                "sme2" => 2,
-                other => panic!("unexpected case {other}"),
-            };
-            PLANTED_WRONG_OUTPUT.store(code, core::sync::atomic::Ordering::Relaxed);
-            self_test(platform);
-            std::process::exit(0);
-        }
-        let exe = std::env::current_exe().expect("test binary path");
-        let mut cases: Vec<(&str, &str)> = vec![("neon", "independent counter-zero compressions")];
-        #[cfg(blake3_sme2)]
-        if matches!(Platform::detect_unchecked(), Platform::SME2) {
-            cases.push(("sme2", "SME2 keyed chunks"));
-        }
-        for (case, want_msg) in cases {
-            let out = std::process::Command::new(&exe)
-                .arg("--exact")
-                .arg("ffi_output::tests::self_test_aborts_on_wrong_output")
-                .arg("--nocapture")
-                .env(ENV, case)
-                .output()
-                .expect("spawn fail-stop child");
-            assert!(!out.status.success(), "case {case} must fail-stop, got {:?}", out.status);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(stderr.contains(want_msg), "case {case} stderr missing {want_msg:?}: {stderr}");
         }
     }
 
@@ -620,23 +472,41 @@ mod tests {
 
     /// Small keyed turns (`<= 4` stages) use `HeldWorkspace<4>` (3 KiB) so
     /// worker threads with compact stacks succeed without overflow (#336).
+    /// Each hasher starts half-staged off-stack so completing all `n` stages in
+    /// one `update_each` turn genuinely enters `held_groups_in::<4, 32>` rather
+    /// than bypassing staging via the zero-boundary whole-stage shortcut.
     #[test]
     fn small_stack_handles_three_and_four_keyed_stages() {
         crate::initialize();
+        let half = crate::STAGE_LEN / 2;
         for n in [3usize, 4] {
+            let keys: Vec<[u8; 32]> = (0..n).map(|i| [i as u8 + 1; 32]).collect();
+            let payload = vec![0x3Cu8; crate::STAGE_LEN];
+            let mut hashers: Vec<_> = keys
+                .iter()
+                .map(|k| {
+                    let mut h = Hasher::new(crate::Mode::Keyed(k), None);
+                    h.update(&payload[..half]);
+                    h
+                })
+                .collect();
+            let expected: Vec<[u8; OUT_LEN]> = keys.iter().map(|k| crate::test::official::hash(crate::Mode::Keyed(k), &payload)).collect();
+            let second_half = payload[half..].to_vec();
             let handle = std::thread::Builder::new()
                 .stack_size(24 * 1024)
                 .spawn(move || {
-                    let keys: Vec<[u8; 32]> = (0..n).map(|i| [i as u8 + 1; 32]).collect();
-                    let mut hashers: Vec<_> = keys.iter().map(|k| Hasher::new(crate::Mode::Keyed(k), None)).collect();
-                    let payload = vec![0x3Cu8; crate::STAGE_LEN];
-                    let pieces: Vec<(usize, &[u8])> = (0..n).map(|i| (i, payload.as_slice())).collect();
+                    crate::RAN_ENTRIES.with(|r| r.borrow_mut().clear());
+                    let pieces: Vec<(usize, &[u8])> = (0..n).map(|i| (i, second_half.as_slice())).collect();
                     crate::each::update_each(&mut hashers, &pieces);
+                    assert!(
+                        crate::RAN_ENTRIES.with(|r| r.borrow().contains(&(entry() as usize))),
+                        "n={n} half-staged keyed turn must reach held_groups_in::<4, 32> and invoke the independent output kernel"
+                    );
                     let which: Vec<usize> = (0..n).collect();
                     let mut out = vec![[0u8; OUT_LEN]; n];
                     crate::each::finalize_each(&mut hashers, &which, &mut out);
                     for i in 0..n {
-                        assert_eq!(out[i], crate::test::official::hash(crate::Mode::Keyed(&keys[i]), &payload));
+                        assert_eq!(out[i], expected[i]);
                     }
                 })
                 .expect("spawn 24 KiB stack thread");

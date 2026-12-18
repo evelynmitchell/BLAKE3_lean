@@ -41,14 +41,15 @@ _CET_ENDBR
         movq xmm14, rax
         mov rax, 0x0c0f0e0d080b0a09
         pinsrq xmm14, rax, 1
+        mov rax, 0xbb67ae856a09e667
+        movq xmm10, rax
+        mov rax, 0xa54ff53a3c6ef372
+        pinsrq xmm10, rax, 1
         mov ecx, 1
         test r9, r9
         jz 3f
 2:
-        mov rax, 0xbb67ae856a09e667
-        movq xmm2, rax
-        mov rax, 0xa54ff53a3c6ef372
-        pinsrq xmm2, rax, 1
+        movdqa xmm2, xmm10
         mov eax, r11d
         or eax, ecx
         shl rax, 32
@@ -144,10 +145,7 @@ _CET_ENDBR
         dec r9
         jnz 2b
 3:
-        mov rax, 0xbb67ae856a09e667
-        movq xmm2, rax
-        mov rax, 0xa54ff53a3c6ef372
-        pinsrq xmm2, rax, 1
+        movdqa xmm2, xmm10
         mov eax, r11d
         or eax, ecx
         or eax, 10
@@ -255,14 +253,15 @@ _CET_ENDBR
         and r9d, 0xff
         vmovups xmm0, xmmword ptr [rsi]
         vmovups xmm1, xmmword ptr [rsi+0x10]
+        mov rax, 0xbb67ae856a09e667
+        vmovq xmm10, rax
+        mov rax, 0xa54ff53a3c6ef372
+        vpinsrq xmm10, xmm10, rax, 1
         mov ecx, 1
         test r9, r9
         jz 3f
 2:
-        mov rax, 0xbb67ae856a09e667
-        vmovq xmm2, rax
-        mov rax, 0xa54ff53a3c6ef372
-        vpinsrq xmm2, xmm2, rax, 1
+        vmovdqa xmm2, xmm10
         mov eax, r11d
         or eax, ecx
         shl rax, 32
@@ -346,10 +345,7 @@ _CET_ENDBR
         dec r9
         jnz 2b
 3:
-        mov rax, 0xbb67ae856a09e667
-        vmovq xmm2, rax
-        mov rax, 0xa54ff53a3c6ef372
-        vpinsrq xmm2, xmm2, rax, 1
+        vmovdqa xmm2, xmm10
         mov eax, r11d
         or eax, ecx
         or eax, 10

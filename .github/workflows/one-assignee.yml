@@ -1,14 +1,13 @@
 # Every open issue and pull request has one assignee, the person whose move
-# is next (AGENTS.md). tools/one_assignee.py assigns whoever a "Next move:"
+# is next (CONTRIBUTING.md). tools/one_assignee.py assigns whoever a "Next move:"
 # line names (or replies when that fails), assigns the author to an item
-# left with none, and asks when there are several.
+# left with none, and asks when there are several. PRs use issue comments
+# for handoffs and the scheduled sweep for missing or multiple assignees.
 name: one assignee
 on:
   issue_comment:
     types: [created, edited]
   issues:
-    types: [opened, reopened, unassigned, assigned]
-  pull_request_target:
     types: [opened, reopened, unassigned, assigned]
   schedule:
     - cron: "17 6 * * *"

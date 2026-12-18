@@ -20,18 +20,23 @@ blake3_servil_avx512_p32:
     push rbp
 .cfi_def_cfa_offset 16
 .cfi_offset rbp, -16
-    mov rbp, rsp
-.cfi_def_cfa_register rbp
     push rbx
+.cfi_def_cfa_offset 24
 .cfi_offset rbx, -24
     push r12
+.cfi_def_cfa_offset 32
 .cfi_offset r12, -32
     push r13
+.cfi_def_cfa_offset 40
 .cfi_offset r13, -40
     push r14
+.cfi_def_cfa_offset 48
 .cfi_offset r14, -48
     push r15
+.cfi_def_cfa_offset 56
 .cfi_offset r15, -56
+    mov rbp, rsp
+.cfi_def_cfa_register rbp
     and rsp, -64
     sub rsp, 2368
     mov BYTE PTR [rsp], 0
@@ -719,19 +724,25 @@ blake3_servil_avx512_p32:
     vshufi32x4 zmm12, zmm9, zmm8, 221
     vmovdqu32 ZMMWORD PTR [r15 + 960], zmm12
     vzeroupper
-    lea rsp, [rbp - 40]
+    mov rsp, rbp
+.cfi_def_cfa_register rsp
     pop r15
+.cfi_def_cfa_offset 48
 .cfi_restore r15
     pop r14
+.cfi_def_cfa_offset 40
 .cfi_restore r14
     pop r13
+.cfi_def_cfa_offset 32
 .cfi_restore r13
     pop r12
+.cfi_def_cfa_offset 24
 .cfi_restore r12
     pop rbx
+.cfi_def_cfa_offset 16
 .cfi_restore rbx
     pop rbp
-.cfi_def_cfa rsp, 8
+.cfi_def_cfa_offset 8
 .cfi_restore rbp
     ret
 .cfi_endproc
@@ -747,18 +758,23 @@ blake3_servil_avx512_p16:
     push rbp
 .cfi_def_cfa_offset 16
 .cfi_offset rbp, -16
-    mov rbp, rsp
-.cfi_def_cfa_register rbp
     push rbx
+.cfi_def_cfa_offset 24
 .cfi_offset rbx, -24
     push r12
+.cfi_def_cfa_offset 32
 .cfi_offset r12, -32
     push r13
+.cfi_def_cfa_offset 40
 .cfi_offset r13, -40
     push r14
+.cfi_def_cfa_offset 48
 .cfi_offset r14, -48
     push r15
+.cfi_def_cfa_offset 56
 .cfi_offset r15, -56
+    mov rbp, rsp
+.cfi_def_cfa_register rbp
     and rsp, -64
     sub rsp, 256
     mov BYTE PTR [rsp], 0
@@ -1206,19 +1222,25 @@ blake3_servil_avx512_p16:
     vshufi32x4 zmm4, zmm1, zmm0, 221
     vmovdqu32 ZMMWORD PTR [r15 + 448], zmm4
     vzeroupper
-    lea rsp, [rbp - 40]
+    mov rsp, rbp
+.cfi_def_cfa_register rsp
     pop r15
+.cfi_def_cfa_offset 48
 .cfi_restore r15
     pop r14
+.cfi_def_cfa_offset 40
 .cfi_restore r14
     pop r13
+.cfi_def_cfa_offset 32
 .cfi_restore r13
     pop r12
+.cfi_def_cfa_offset 24
 .cfi_restore r12
     pop rbx
+.cfi_def_cfa_offset 16
 .cfi_restore rbx
     pop rbp
-.cfi_def_cfa rsp, 8
+.cfi_def_cfa_offset 8
 .cfi_restore rbp
     ret
 .cfi_endproc

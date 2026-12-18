@@ -3,8 +3,10 @@ handles and aliases, atomic single-assignee replacement, bot error replies, and
 which calls an event leads to (against a stand-in for GitHub)."""
 
 import os
+from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import one_assignee as oa
@@ -188,8 +190,46 @@ class Events(unittest.TestCase):
         # Reopened after Sam took it over: the body's old line must not hand it back to Devon.
         result, calls, _ = self.run_event("issues", {"action": "reopened", "issue": item}, assignees=("samshackleton-tech",))
         self.assertEqual((result, calls), ((False, None), []))
-        pull = dict(item, number=11)
-        self.assertEqual(self.run_event("pull_request_target", {"action": "reopened", "pull_request": pull})[1], [])
+
+    def test_workflow_uses_comments_not_pr_events(self):
+        path = Path(__file__).resolve().parents[1] / ".github/workflows/one-assignee.yml"
+        events = path.read_text().split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        names = {line.partition(":")[0].strip() for line in events.splitlines()
+                 if line.startswith("  ") and not line.startswith("   ") and not line.lstrip().startswith("#")}
+        self.assertEqual(names, {"issues", "issue_comment", "schedule", "workflow_dispatch"})
+
+    def test_pr_handoff_uses_a_collaborator_comment_not_the_body(self):
+        pull = {"number": 7, "body": "Next move: Devon.", "user": {"login": "johnservil"},
+                "author_association": "MEMBER"}
+        for event in ("pull_request_target", "pull_request"):
+            for action in ("opened", "reopened", "assigned", "unassigned"):
+                result, calls, _ = self.run_event(event, {"action": action, "pull_request": pull})
+                self.assertEqual((result, calls), ((True, None), []))
+        comment = self.comment("Next move: Sam.")
+        comment["issue"]["pull_request"] = {}
+        result, _, writes = self.run_event("issue_comment", comment)
+        self.assertEqual(result, (True, 7))
+        self.assertEqual(writes, [("PATCH", "o/r/issues/7", {"assignees": ["samshackleton-tech"]})])
+
+    def test_sweep_handles_pr_with_no_assignee_without_replaying_body(self):
+        pull = {"number": 7, "pull_request": {}, "assignees": [], "user": {"login": "johnservil"},
+                "body": "Next move: Devon."}
+        assigned = dict(pull, number=8, assignees=[{"login": "devonjonte"}])
+        many = dict(pull, number=9, assignees=[{"login": "devonjonte"}, {"login": "johnservil"}])
+        for event in ("schedule", "workflow_dispatch", "", "pull_request_target", "pull_request"):
+            env = {"GITHUB_TOKEN": "test", "GITHUB_EVENT_NAME": event, "GITHUB_EVENT_PATH": ""}
+            replies = [[pull, assigned, many], {}, {}, {}, []]
+            with patch.dict(os.environ, env), patch.object(sys, "argv", ["test", "o/r"]), patch.object(oa, "call", side_effect=replies) as api:
+                oa.main()
+            if event.startswith("pull_request"):
+                api.assert_not_called()
+                continue
+            writes = [c.args[1:] for c in api.call_args_list if c.args[1] != "GET"]
+            self.assertEqual(writes, [
+                ("POST", "https://api.github.com/repos/o/r/issues/7/assignees", {"assignees": ["johnservil"]}),
+                ("POST", "https://api.github.com/repos/o/r/issues/7/comments", {"body": oa.NONE}),
+                ("POST", "https://api.github.com/repos/o/r/issues/9/comments", {"body": oa.MANY}),
+            ])
 
 
 if __name__ == "__main__":
