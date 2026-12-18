@@ -270,14 +270,17 @@ fn any_platform() -> Platform {
 
 x86_harness! {
     /// One compression in place and its 64-byte output, on each platform,
-    /// with any length, counter and flags.
+    /// with any length a block has (the methods' own precondition, which
+    /// upstream asserts since the merge), any counter and flags.
     fn compress() {
         let platform = any_platform();
         on_cpu(platform, None);
         let mut cv = *IV;
         let block = [0u8; BLOCK_LEN];
-        platform.compress_in_place(&mut cv, &block, kani::any(), kani::any(), kani::any());
-        let _ = platform.compress_xof(&cv, &block, kani::any(), kani::any(), kani::any());
+        let (len, xof_len): (u8, u8) = kani::any();
+        kani::assume(usize::from(len) <= BLOCK_LEN && usize::from(xof_len) <= BLOCK_LEN);
+        platform.compress_in_place(&mut cv, &block, len, kani::any(), kani::any());
+        let _ = platform.compress_xof(&cv, &block, xof_len, kani::any(), kani::any());
     }
 }
 
