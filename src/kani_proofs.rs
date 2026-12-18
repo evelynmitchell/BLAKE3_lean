@@ -157,6 +157,21 @@ unsafe extern "C" fn xof_many(cv: *const u32, block: *const u8, _block_len: u8, 
     }
 }
 
+/// AVX2 `xof_many` (prove_packed_x86.py `prove_avx2_xof_many`): `groups`
+/// groups of 8 blocks. Its proof runs listed group counts and its wrapper
+/// passes any, which no check here closes.
+unsafe extern "C" fn xof_many_avx2(cv: *const u32, block: *const u8, len_flags: u64, _counter: u64, groups: usize, out: *mut u8) {
+    assert!(len_flags as u8 as usize <= BLOCK_LEN, "xof_many_avx2: a block's length at most");
+    unsafe {
+        reads(cv.cast(), 32);
+        reads(block, BLOCK_LEN);
+        for i in 0..groups {
+            // Sound: a stub's write, which Kani checks is in bounds.
+            out.add(i * 8 * BLOCK_LEN).cast::<[u8; 8 * BLOCK_LEN]>().write_unaligned(kani::any());
+        }
+    }
+}
+
 /// The chunk root (prove_x86.py `chunk_root`): `whole` 0 to 15 blocks
 /// before the last, no CHUNK_START in the flags (`flags & 0xFE`).
 unsafe extern "C" fn chunk_root(input: *const u8, _key: *const u32, last: *const u8, packed: u64, out: *mut u8) {
@@ -184,6 +199,7 @@ macro_rules! x86_harness {
         #[kani::stub(crate::sse41::ffi::blake3_servil_compress_xof_sse41, compress_xof)]
         #[kani::stub(crate::sse41::ffi::blake3_servil_hash_many_sse41, hash_many_sse41)]
         #[kani::stub(crate::avx2::ffi::blake3_servil_hash_many_avx2, hash_many_avx2)]
+        #[kani::stub(crate::avx2::ffi::blake3_servil_xof_many_avx2, xof_many_avx2)]
         #[kani::stub(crate::avx512::ffi::blake3_servil_compress_in_place_avx512, compress_in_place)]
         #[kani::stub(crate::avx512::ffi::blake3_servil_compress_xof_avx512, compress_xof)]
         #[kani::stub(crate::avx512::ffi::blake3_servil_hash_many_avx512, hash_many_avx512)]
@@ -352,26 +368,19 @@ fn extended<const MAX: usize>(platform: Platform) {
     platform.xof_many(IV, &[0u8; BLOCK_LEN], kani::any(), counter, kani::any(), out[..blocks].as_flattened_mut());
 }
 
-// SSE4.1 and AVX2 compress one block at a time: three blocks are every
-// shape. AVX-512 calls its kernel for up to 32: one more needs a second call.
+// SSE4.1 compresses one block at a time: three blocks are every shape.
 x86_harness! {
     fn sse41_extended_output() {
         extended::<3>(Platform::SSE41);
     }
 }
 
-x86_harness! {
-    fn avx2_extended_output() {
-        extended::<3>(Platform::AVX2);
-    }
-}
-
-/// Platform::xof_many on AVX-512 at exactly `blocks` blocks.
-fn extended_exactly(blocks: usize) {
+/// Platform::xof_many on `platform` at exactly `blocks` blocks.
+fn extended_exactly(platform: Platform, blocks: usize) {
     let mut out = [[0u8; BLOCK_LEN]; 33];
     let counter: u64 = kani::any();
     kani::assume(counter <= u64::MAX / BLOCK_LEN as u64);
-    Platform::AVX512.xof_many(IV, &[0u8; BLOCK_LEN], kani::any(), counter, kani::any(), out[..blocks].as_flattened_mut());
+    platform.xof_many(IV, &[0u8; BLOCK_LEN], kani::any(), counter, kani::any(), out[..blocks].as_flattened_mut());
 }
 
 // AVX-512's wrapper branches on the count only by its kernel's 32 blocks
@@ -381,7 +390,20 @@ avx512_harness! {
     avx512_extended_output, |cpu| {
         on_cpu(Platform::AVX512, cpu);
         for blocks in [0, 1, 31, 32, 33] {
-            extended_exactly(blocks);
+            extended_exactly(Platform::AVX512, blocks);
+        }
+    }
+}
+
+// AVX2's wrapper branches on the count by its kernel's groups of 8 blocks
+// and the rest: no rest, one block (SSE4.1's `compress_xof`), and 2 to 7
+// (a group into a buffer, its start copied). None, each rest's ends, one
+// and two groups, and a group with each kind of rest are every shape.
+x86_harness! {
+    fn avx2_extended_output() {
+        on_cpu(Platform::AVX2, None);
+        for blocks in [0, 1, 2, 7, 8, 9, 10, 16, 17] {
+            extended_exactly(Platform::AVX2, blocks);
         }
     }
 }
@@ -1268,17 +1290,17 @@ fn reader_at(platform: Platform, cpu: Option<u8>, len: usize) {
     reader.fill(&mut buf()[READ_MAX - len..]);
 }
 
-/// AVX-512's `xof_many` loops by its count, so a length bounded by what
+/// AVX-512's `xof_many` loops by its count (and AVX2's by its groups), so a length bounded by what
 /// the output has left, from a position left open, unwinds to the bound:
 /// CBMC ran out of memory at every length. Here `fill` reads `len` bytes
 /// from any block counter that leaves room for them, `offset` bytes into
 /// its block. The two are set apart, as `set_position` leaves them:
 /// through it, the offset (an open position modulo 64) stayed open to
 /// CBMC, and so did `xof_many`'s count.
-fn fill_at(cpu: Option<u8>, offset: u8, len: usize) {
+fn fill_at(platform: Platform, cpu: Option<u8>, offset: u8, len: usize) {
     let counter: u64 = kani::any();
     kani::assume(counter <= (u64::MAX - u64::from(offset) - len as u64) / BLOCK_LEN as u64);
-    let mut reader = any_reader(Platform::AVX512, cpu, counter);
+    let mut reader = any_reader(platform, cpu, counter);
     reader.position_within_block = offset;
     reader.fill(&mut buf()[READ_MAX - len..]);
 }
@@ -1311,7 +1333,7 @@ macro_rules! avx512_reader_harnesses {
     ($($name:ident: $offset:expr, $len:expr;)*) => {
         $(avx512_harness! {
             $name, |cpu| {
-                fill_at(cpu, $offset, $len);
+                fill_at(Platform::AVX512, cpu, $offset, $len);
             }
         })*
     };
@@ -1323,9 +1345,28 @@ reader_harnesses! {
     sse41_reader_1: Platform::SSE41, 1;
     sse41_reader_64: Platform::SSE41, 64;
     sse41_reader_191: Platform::SSE41, 3 * BLOCK_LEN - 1;
-    avx2_reader_1: Platform::AVX2, 1;
-    avx2_reader_64: Platform::AVX2, 64;
-    avx2_reader_191: Platform::AVX2, 3 * BLOCK_LEN - 1;
+}
+
+macro_rules! avx2_reader_harnesses {
+    ($($name:ident: $offset:expr, $len:expr;)*) => {
+        $(x86_harness! {
+            fn $name() {
+                fill_at(Platform::AVX2, None, $offset, $len);
+            }
+        })*
+    };
+}
+
+// AVX2's `xof_many` takes groups of 8 blocks (upstream's
+// `blake3_servil_xof_many_avx2`), so its reader is driven as AVX-512's
+// is: a tail, one block, two after a partial block (the kernel's buffer),
+// a group and a block, and ten after a partial block.
+avx2_reader_harnesses! {
+    avx2_fill_1: 0, 1;
+    avx2_fill_64: 0, BLOCK_LEN;
+    avx2_fill_191: 1, 3 * BLOCK_LEN - 1;
+    avx2_fill_576: 0, 9 * BLOCK_LEN;
+    avx2_fill_703: 1, 11 * BLOCK_LEN - 1;
 }
 
 // The whole blocks `fill` hands `xof_many`: none (a tail), one, two after
