@@ -158,16 +158,15 @@ unsafe extern "C" fn xof_many(cv: *const u32, block: *const u8, _block_len: u8, 
 }
 
 /// AVX2 `xof_many` (prove_packed_x86.py `prove_avx2_xof_many`): `groups`
-/// groups of 8 blocks. Its proof runs listed group counts and its wrapper
-/// passes any, which no check here closes.
-unsafe extern "C" fn xof_many_avx2(cv: *const u32, block: *const u8, len_flags: u64, _counter: u64, groups: usize, out: *mut u8) {
-    assert!(len_flags as u8 as usize <= BLOCK_LEN, "xof_many_avx2: a block's length at most");
+/// groups of 8 blocks, any block length and flags. Its proof runs listed
+/// group counts and its wrapper passes any, which no check here closes.
+unsafe extern "C" fn xof_many_avx2(cv: *const u32, block: *const u8, _len_flags: u64, _counter: u64, groups: usize, out: *mut u8) {
     unsafe {
         reads(cv.cast(), 32);
         reads(block, BLOCK_LEN);
-        for i in 0..groups {
+        for i in 0..groups * 8 {
             // Sound: a stub's write, which Kani checks is in bounds.
-            out.add(i * 8 * BLOCK_LEN).cast::<[u8; 8 * BLOCK_LEN]>().write_unaligned(kani::any());
+            out.add(i * BLOCK_LEN).cast::<[u8; BLOCK_LEN]>().write_unaligned(kani::any());
         }
     }
 }
